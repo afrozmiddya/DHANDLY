@@ -76,7 +76,9 @@ export interface CreateOrderResult {
 
 function shouldUseLocalStore(): boolean {
   const status = getIntegrationStatus();
-  if (status.supabaseAdminConfigured) return false;
+  const schemaMissing = (globalThis as { __dhandlySupabaseSchemaMissing?: boolean })
+    .__dhandlySupabaseSchemaMissing;
+  if (status.supabaseAdminConfigured && !schemaMissing) return false;
   if (status.localDemoEnabled) return true;
   if (process.env.NODE_ENV === "test") return true;
   throw new DhandlyError(

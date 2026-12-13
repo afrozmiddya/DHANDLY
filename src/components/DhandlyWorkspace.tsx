@@ -9,6 +9,7 @@ import {
   CalendarCheck,
   FileText,
   LayoutDashboard,
+  LogOut,
   Menu,
   Package,
   Receipt,
@@ -176,14 +177,27 @@ export function DhandlyWorkspace() {
             );
           })}
         </nav>
-        <div className="p-3 border-t border-slate-200 text-[11px] text-slate-500 space-y-1">
-          <div className="font-medium text-slate-700 truncate">{shop.name}</div>
+        <div className="p-3 border-t border-slate-200 text-[11px] text-slate-500 space-y-2">
           <div>
-            Mode:{" "}
-            <span className={mode === "supabase" ? "text-emerald-700 font-medium" : "text-amber-700 font-medium"}>
-              {mode === "supabase" ? "Supabase Live" : "Local Synthetic Demo"}
-            </span>
+            <div className="font-medium text-slate-700 truncate">{shop.name}</div>
+            <div>
+              Mode:{" "}
+              <span className={mode === "supabase" ? "text-emerald-700 font-medium" : "text-amber-700 font-medium"}>
+                {mode === "supabase" ? "Supabase Live" : "Local Synthetic Demo"}
+              </span>
+            </div>
           </div>
+          <button
+            type="button"
+            onClick={async () => {
+              await fetch("/api/auth/logout", { method: "POST" });
+              window.location.href = "/login";
+            }}
+            className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            Sign Out
+          </button>
         </div>
       </aside>
 

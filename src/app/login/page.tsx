@@ -26,9 +26,10 @@ export default function LoginPage() {
     setMessage(null);
     try {
       if (mode === "signin") {
-        const { error } = await supabase.auth.signInWithPassword({ email, password });
+        const { data, error } = await supabase.auth.signInWithPassword({ email, password });
         if (error) throw error;
-        window.location.href = "/";
+        const role = data.user?.app_metadata?.role;
+        window.location.href = role === "admin" ? "/admin" : "/";
       } else {
         const { error } = await supabase.auth.signUp({
           email,

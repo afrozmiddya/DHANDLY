@@ -9,6 +9,8 @@ export interface Shop {
   address: string | null;
   currency: string;
   geniffy_space_id: string;
+  status?: "active" | "suspended" | "deactivated";
+  is_active?: boolean;
   created_at: string;
   updated_at: string;
 }

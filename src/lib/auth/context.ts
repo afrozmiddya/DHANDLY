@@ -12,6 +12,81 @@ export interface ShopContext {
   mode: "supabase" | "local_demo";
 }
 
+export interface AdminContext {
+  userId: string;
+  userEmail: string;
+  role: "admin";
+  mode: "supabase" | "local_demo";
+}
+
+function isMissingSchemaError(message?: string): boolean {
+  if (!message) return false;
+  return (
+    message.includes("schema cache") ||
+    message.includes("does not exist") ||
+    message.includes("relation")
+  );
+}
+
+export async function requireAdminContext(): Promise<AdminContext> {
+  const status = getIntegrationStatus();
+
+  if (!status.supabaseConfigured) {
+    if (process.env.NODE_ENV === "test") {
+      return {
+        userId: DEMO_USER_ID,
+        userEmail: "afrozmiddya573@gmail.com",
+        role: "admin",
+        mode: "local_demo",
+      };
+    }
+    throw new DhandlyError("Authentication requires Supabase configuration.", "UNAUTHORIZED");
+  }
+
+  const supabase = await createSupabaseServerClient();
+  if (!supabase) {
+    throw new DhandlyError("Supabase client unavailable", "CONFIG_ERROR");
+  }
+
+  const {
+    data: { user },
+    error: userError,
+  } = await supabase.auth.getUser();
+
+  if (userError || !user) {
+    throw new DhandlyError("Please sign in to access the admin console.", "UNAUTHORIZED");
+  }
+
+  // Strictly check app_metadata.role (immutable by end-users; only service_role can set it)
+  const appRole = user.app_metadata?.role;
+  if (appRole !== "admin") {
+    const admin = createSupabaseAdminClient();
+    if (admin) {
+      const { data: adminRow } = await admin
+        .from("platform_admins")
+        .select("user_id")
+        .eq("user_id", user.id)
+        .maybeSingle();
+      if (adminRow) {
+        return {
+          userId: user.id,
+          userEmail: user.email || "",
+          role: "admin",
+          mode: "supabase",
+        };
+      }
+    }
+    throw new DhandlyError("Forbidden: Admin privileges required.", "FORBIDDEN");
+  }
+
+  return {
+    userId: user.id,
+    userEmail: user.email || "",
+    role: "admin",
+    mode: "supabase",
+  };
+}
+
 export async function requireShopContext(requestedShopId?: string | null): Promise<ShopContext> {
   const status = getIntegrationStatus();
 
@@ -19,6 +94,9 @@ export async function requireShopContext(requestedShopId?: string | null): Promi
     if (status.localDemoEnabled || process.env.NODE_ENV === "test") {
       const targetShopId = requestedShopId || DEMO_SHOP_ID;
       const ds = getOrCreateShopDataset(targetShopId);
+      if (ds.shop.is_active === false || ds.shop.status === "deactivated") {
+        throw new DhandlyError("This shop account has been deactivated by an administrator.", "FORBIDDEN");
+      }
       return {
         userId: DEMO_USER_ID,
         userEmail: "owner@maatara.demo",
@@ -52,7 +130,6 @@ export async function requireShopContext(requestedShopId?: string | null): Promi
     throw new DhandlyError("Supabase service role key missing", "CONFIG_ERROR");
   }
 
-  // Resolve shop membership for the authenticated user
   let membershipQuery = admin
     .from("shop_members")
     .select("shop_id, role, shops(*)")
@@ -63,7 +140,29 @@ export async function requireShopContext(requestedShopId?: string | null): Promi
   }
 
   const { data: memberships, error: memError } = await membershipQuery.limit(1);
+
   if (memError) {
+    // If Supabase Auth succeeded but DB tables haven't been migrated yet and local demo is enabled,
+    // bind the authenticated user to an isolated local shop dataset while preserving real Auth.
+    if (isMissingSchemaError(memError.message) && status.localDemoEnabled) {
+      (globalThis as { __dhandlySupabaseSchemaMissing?: boolean }).__dhandlySupabaseSchemaMissing = true;
+      const targetShopId = requestedShopId || DEMO_SHOP_ID;
+      const ds = getOrCreateShopDataset(
+        targetShopId,
+        user.user_metadata?.shop_name || "Maa Tara Store",
+        user.id
+      );
+      if (ds.shop.is_active === false || ds.shop.status === "deactivated") {
+        throw new DhandlyError("This shop account has been deactivated by an administrator.", "FORBIDDEN");
+      }
+      return {
+        userId: user.id,
+        userEmail: user.email || "",
+        shop: ds.shop,
+        role: "owner",
+        mode: "local_demo",
+      };
+    }
     throw new DhandlyError(memError.message, "FORBIDDEN");
   }
 
@@ -71,7 +170,6 @@ export async function requireShopContext(requestedShopId?: string | null): Promi
     if (requestedShopId) {
       throw new DhandlyError("You do not have access to this shop.", "FORBIDDEN");
     }
-    // Auto-provision default shop for newly signed-up owner
     const slug = `shop-${user.id.slice(0, 8)}`;
     const shopName = user.user_metadata?.shop_name || "My Neighbourhood Store";
     const { data: newShop, error: shopErr } = await admin
@@ -112,6 +210,10 @@ export async function requireShopContext(requestedShopId?: string | null): Promi
 
   const membership = memberships[0];
   const shop = membership.shops as unknown as Shop;
+
+  if (shop.is_active === false || shop.status === "deactivated" || shop.status === "suspended") {
+    throw new DhandlyError("This shop account is currently inactive. Contact platform admin.", "FORBIDDEN");
+  }
 
   return {
     userId: user.id,

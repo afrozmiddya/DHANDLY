@@ -94,6 +94,8 @@ function seedDefaultShop(store: Map<string, ShopDataset>) {
     address: "14B Rashbehari Avenue, Kolkata",
     currency: "INR",
     geniffy_space_id: `shop_${DEMO_SHOP_ID}`,
+    status: "active",
+    is_active: true,
     created_at: now,
     updated_at: now,
   };
@@ -448,6 +450,38 @@ export function getOrCreateShopDataset(shopId: string, shopName = "My Shop", own
 export function resetLocalDemoStore() {
   globalForStore.__dhandlyLocalStore = new Map();
   seedDefaultShop(globalForStore.__dhandlyLocalStore);
+}
+
+export function listAllLocalShops() {
+  const store = getStoreMap();
+  return Array.from(store.values()).map((ds) => ({
+    shop: ds.shop,
+    customerCount: ds.customers.length,
+    orderCount: ds.orders.length,
+    invoiceCount: ds.invoices.length,
+    productCount: ds.products.length,
+  }));
+}
+
+export function setLocalShopStatus(
+  shopId: string,
+  status: "active" | "suspended" | "deactivated"
+) {
+  const ds = getStoreMap().get(shopId);
+  if (!ds) return null;
+  ds.shop.status = status;
+  ds.shop.is_active = status === "active";
+  ds.shop.updated_at = new Date().toISOString();
+  return ds.shop;
+}
+
+export function listAllLocalActivityLogs(limit = 50): ActivityLog[] {
+  const store = getStoreMap();
+  const all: ActivityLog[] = [];
+  for (const ds of store.values()) {
+    all.push(...ds.activityLogs);
+  }
+  return all.sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, limit);
 }
 
 export function computeCustomerBalances(dataset: ShopDataset): CustomerWithBalance[] {

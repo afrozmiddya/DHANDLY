@@ -109,13 +109,34 @@ export async function retrieveScopedMemory(
     const client = clientFactory(env.geniffyApiKey);
     const space = client.space(params.spaceId);
 
-    const rawBriefing = await space.briefing({
-      project: params.customerId ? buildCustomerProjectLabel(params.customerId) : undefined,
-      cue: params.customerName ? `${params.customerName} ${params.query}` : params.query,
-      budgetChars: 2400,
-    });
+    const projectLabel = params.customerId
+      ? buildCustomerProjectLabel(params.customerId)
+      : undefined;
+    const cueText = params.customerName ? `${params.customerName} ${params.query}` : params.query;
 
-    const scopedText = filterScopedMemories(String(rawBriefing || ""), params.customerId);
+    let rawText = "";
+    try {
+      rawText = String(
+        (await space.briefing({
+          project: projectLabel,
+          cue: cueText,
+          budgetChars: 2400,
+        })) || ""
+      );
+    } catch {
+      rawText = "";
+    }
+
+    if (!rawText.trim() && space.context) {
+      rawText = String(
+        (await space.context(cueText, {
+          limit: 6,
+          labels: projectLabel ? { project: projectLabel } : undefined,
+        })) || ""
+      );
+    }
+
+    const scopedText = filterScopedMemories(rawText, params.customerId);
 
     return {
       used: true,
