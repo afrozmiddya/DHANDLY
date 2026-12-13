@@ -1,0 +1,606 @@
+# Product Blueprint
+## Chat-first Business Management SaaS
+
+**Buildathon Track:** PS-02 — Digital Khata for Neighbourhood Retail  
+**Working product name:** Not finalized  
+**Product category:** AI-powered Business Management SaaS  
+**Primary market:** Small retailers, wholesalers and distributors in India
+
+---
+
+## 1. Product Vision
+
+Build a business management platform where shop owners can operate their entire business through a natural-language AI assistant.
+
+Instead of navigating forms and manually entering records, the owner gives instructions through text or voice.
+
+Examples:
+
+- "Add 20 kg basmati rice at ₹80 per kg."
+- "Rahul ordered 5 kg rice and 2 kg sugar."
+- "Rahul paid ₹500 today."
+- "Show me all customers who have pending payments."
+- "What were today's total sales?"
+- "Prepare tomorrow's delivery list."
+- "Same order as last week, but add 2 kg atta."
+
+The assistant understands the instruction, retrieves relevant business context, validates the requested operation, executes it and updates the database.
+
+The application maintains separate pages for customers, products, orders, invoices, payments, inventory, expenses and reports.
+
+**Core philosophy: The owner communicates. The system operates.**
+
+## 2. The Problem
+
+Small retailers and wholesalers often receive orders through:
+
+- WhatsApp
+- Instagram
+- Phone calls
+- Walk-in customers
+- Website enquiries
+- Direct messages
+
+These orders are recorded in notebooks, spreadsheets or different applications.
+
+This creates problems:
+
+1. Customer information gets scattered.
+2. Orders are missed or incorrectly recorded.
+3. Payment dues are difficult to track.
+4. Stock records become outdated.
+5. Previous customer orders are difficult to retrieve.
+6. Invoices and expenses require manual entry.
+7. Shop owners spend time managing software instead of managing their business.
+
+## 3. The Solution
+
+A unified chat-first business management system.
+
+The AI assistant acts as the primary operating interface, while structured modules provide visibility and control over the underlying records.
+
+The owner should be able to perform most routine business operations without manually opening individual modules.
+
+## 4. Target Users
+
+**Initial target:** Wholesale and distribution businesses.
+
+Secondary target markets:
+
+- Grocery stores
+- Local retail shops
+- Home kitchens
+- Small distributors
+- Clothing and electronics retailers
+- Other businesses that manage repeat customers and credit.
+
+The initial implementation should focus on one shop and its daily order-to-payment workflow.
+
+## 5. Application Architecture
+
+### Frontend
+
+- Next.js App Router
+- TypeScript
+- Tailwind CSS
+- Responsive design
+- Component-based dashboard
+- Chat-first interaction interface
+
+### Backend
+
+- Next.js server-side API routes
+- TypeScript business action engine
+- Zod input validation
+- Server-side AI integration
+- Transaction-safe database operations
+
+### Database and Authentication
+
+Recommended: Supabase.
+
+- PostgreSQL database
+- Supabase Authentication
+- Row Level Security
+- Business-level tenant isolation
+- Structured financial records
+- Database migrations
+
+### AI Layer
+
+- Vercel AI SDK or a comparable tool-calling implementation
+- Gemini or another available model provider
+- Structured tool calls
+- Zod validation
+- Server-side execution
+
+The model provider should remain replaceable rather than being hardwired into the entire application.
+
+### Persistent Memory
+
+Geniffy TypeScript SDK.
+
+- One primary memory space per shop.
+- Separate customer identities and customer-specific memory entries.
+- Shop rules and business preferences.
+- Previous orders and customer preferences.
+- Payment promises and follow-up context.
+- Context retrieval before relevant AI actions.
+- Corrections when information changes.
+
+Geniffy is not the financial ledger. PostgreSQL remains the authoritative source for invoices, payments, stock and balances.
+
+### Deployment
+
+- Vercel for the application.
+- Supabase for database and authentication.
+- Geniffy for persistent memory.
+- AI provider API for language understanding.
+
+Free tiers can be used during development, subject to their current limits.
+
+---
+
+## 6. Core Application Modules
+
+### A. AI Business Assistant
+
+The main interface.
+
+Capabilities:
+
+- Understand natural-language instructions.
+- Understand business terminology.
+- Identify customers and products.
+- Retrieve relevant customer history.
+- Create and update business records.
+- Execute multiple related operations.
+- Ask questions when information is missing.
+- Confirm sensitive operations.
+- Show action results and notifications.
+
+### B. Customer Management
+
+- Automatically create customer profiles.
+- Search existing customers.
+- Store names and phone numbers.
+- Maintain order history.
+- Track outstanding balances.
+- Store customer preferences.
+- Retrieve previous orders.
+- Prepare payment reminder drafts.
+
+### C. Product Management
+
+- Add products through chat.
+- Update product prices.
+- Manage product categories.
+- Track available stock.
+- Set units of measurement.
+- Configure low-stock thresholds.
+- Search and retrieve products.
+
+### D. Order Management
+
+- Create orders through chat.
+- Identify customers.
+- Add multiple products.
+- Calculate order totals.
+- Track order status.
+- Track delivery status.
+- Retrieve repeat orders.
+- Maintain order history.
+
+### E. Invoice Management
+
+- Generate invoices automatically.
+- Assign unique invoice numbers.
+- Store invoice line items.
+- Record tax and discounts where applicable.
+- Retrieve invoices.
+- Track paid, partially paid and unpaid invoices.
+- Export invoices.
+
+### F. Payment and Digital Khata
+
+- Record cash payments.
+- Record digital payments.
+- Support partial payments.
+- Calculate outstanding balances.
+- Track payment dates.
+- Maintain customer account history.
+- Prepare reminder drafts.
+
+### G. Inventory Management
+
+- Track stock movements.
+- Update stock after confirmed orders.
+- Handle returns and adjustments.
+- Show low-stock products.
+- Retrieve stock history.
+
+### H. Expense Management
+
+- Record expenses through chat.
+- Categorise expenses.
+- Store expense dates and amounts.
+- Retrieve expense history.
+- Generate expense summaries.
+
+### I. Reports and Analytics
+
+- Daily sales.
+- Monthly sales.
+- Total outstanding payments.
+- Customer-wise dues.
+- Product-wise sales.
+- Inventory status.
+- Expense summaries.
+- Estimated gross profit where cost data is available.
+
+### J. Notifications and Activity
+
+- Order successfully recorded.
+- Invoice generated.
+- Payment recorded.
+- Stock updated.
+- Low-stock alert.
+- Missing information warning.
+- Pending action notification.
+- Daily delivery and collection summary.
+
+---
+
+## 7. AI Action Engine
+
+This is the most important technical component.
+
+The AI must not directly write arbitrary database queries.
+
+Instead, it receives a controlled set of business tools.
+
+### Example action registry
+
+| Tool | Purpose |
+|---|---|
+| customer.create | Create a customer |
+| customer.search | Find a customer |
+| product.create | Add a product |
+| product.update | Change product information |
+| product.search | Find products |
+| order.create | Create an order |
+| order.repeat | Reconstruct a previous order |
+| invoice.create | Generate an invoice |
+| payment.record | Record a payment |
+| expense.create | Record an expense |
+| inventory.get | Retrieve stock |
+| report.sales | Calculate sales |
+| report.dues | Retrieve outstanding payments |
+| reminder.draft | Prepare a reminder |
+
+### Execution pipeline
+
+1. Receive the owner's message.
+2. Identify the authenticated shop.
+3. Retrieve relevant Geniffy context.
+4. Send the message and context to the AI.
+5. Identify the requested action.
+6. Validate arguments using Zod.
+7. Check customer and product identities.
+8. Retrieve authoritative prices and stock.
+9. Ask for clarification or confirmation if necessary.
+10. Execute the operation in a database transaction.
+11. Save the relevant interaction to Geniffy.
+12. Record the action in the activity log.
+13. Return a clear result to the owner.
+14. Update the interface and notification feed.
+
+### Critical safety rules
+
+- Never invent product prices.
+- Never invent customer phone numbers.
+- Never assume which customer is intended when identification is ambiguous.
+- Never calculate outstanding dues from AI memory.
+- Never silently issue refunds or delete financial records.
+- Never update stock without a valid transaction.
+- Prevent duplicate operations when requests are retried.
+- Maintain an audit trail for important actions.
+
+---
+
+## 8. Database Structure
+
+Recommended initial PostgreSQL tables:
+
+| Table | Purpose |
+|---|---|
+| shops | Business accounts |
+| shop_members | Users and roles |
+| customers | Customer records |
+| products | Product catalogue |
+| categories | Product categories |
+| orders | Customer orders |
+| order_items | Products within orders |
+| invoices | Invoice headers |
+| invoice_items | Invoice line items |
+| payments | Payment transactions |
+| expenses | Business expenses |
+| stock_movements | Inventory ledger |
+| reminders | Payment and delivery follow-ups |
+| conversations | Chat sessions |
+| chat_messages | Conversation history |
+| activity_logs | Business operation history |
+| business_settings | Shop configuration |
+
+Every business record must be associated with a shop ID.
+
+Use PostgreSQL Row Level Security and server-side authorization to prevent one shop from accessing another shop's data.
+
+Use a stock movement ledger instead of treating a manually editable quantity as the only inventory record.
+
+Financial calculations must use structured database records, not language-model output.
+
+---
+
+## 9. Geniffy Integration Strategy
+
+Geniffy must be integrated into the main product experience.
+
+### Memory organisation
+
+Primary shop memory:
+
+- Shop operating rules.
+- Delivery policies.
+- Business preferences.
+- Customer-related context.
+- Important business commitments.
+
+Customer separation:
+
+- Every customer has a stable customer ID.
+- Customer-specific memory entries must carry that ID.
+- Retrieval must be scoped to the selected customer.
+- Customer records must never be mixed in the AI prompt.
+- Financial balances and transaction histories are always retrieved from PostgreSQL.
+
+### Memory workflow
+
+**First interaction**
+
+The owner records a customer order.
+
+The system saves the relevant interaction and customer context.
+
+**Later interaction**
+
+The owner says:
+
+"Same as last week, plus 2 kg atta."
+
+The system retrieves the relevant shop and customer context.
+
+It identifies the previous order, reconstructs the new draft and checks the current product catalogue and stock.
+
+The owner reviews and confirms the order.
+
+**Correction**
+
+If the owner says:
+
+"Rahul has paid the remaining ₹450."
+
+The application records the payment in PostgreSQL and updates relevant customer memory so future interactions do not rely on outdated payment context.
+
+### Required Geniffy demonstration
+
+1. Save a customer's order and payment history.
+2. Close or restart the application.
+3. Return in a later session.
+4. Ask for the customer's previous order.
+5. Retrieve the relevant memory.
+6. Create a new order based on the retrieved context.
+
+The product must demonstrably become more useful because it remembers.
+
+---
+
+## 10. Buildathon MVP
+
+The MVP is deliberately smaller than the complete SaaS.
+
+### Must build
+
+1. Shop registration and authentication.
+2. Chat-first dashboard.
+3. AI action engine.
+4. Customer creation and search.
+5. Product creation and search.
+6. Order creation.
+7. Automatic invoice generation.
+8. Full and partial payment recording.
+9. Customer outstanding balances.
+10. Basic stock updates.
+11. Customer and order history.
+12. Geniffy persistent memory.
+13. Daily delivery and collection list.
+14. Clear action notifications.
+
+### Must demonstrate
+
+A shop owner receives an order from a customer.
+
+The owner types:
+
+"Rahul ordered 5 kg rice and 2 kg sugar. He paid ₹500."
+
+The system:
+
+- Identifies or creates Rahul.
+- Identifies both products.
+- Retrieves their current prices.
+- Checks stock.
+- Calculates the total.
+- Creates the order.
+- Generates the invoice.
+- Records ₹500 payment.
+- Calculates the outstanding amount.
+- Updates inventory.
+- Shows a success notification.
+
+Later, the owner types:
+
+"Rahul wants the same order as last time, plus 2 kg atta."
+
+The system retrieves relevant previous order context and prepares the new order.
+
+This second interaction is the essential Geniffy memory moment.
+
+### Synthetic demonstration data
+
+Use test customers, products and transactions.
+
+Do not upload real customers' personal or financial data to the Buildathon demonstration.
+
+---
+
+## 11. Development Roadmap
+
+### Phase 1 — Foundation
+
+- Create repository.
+- Configure Next.js.
+- Set up Supabase.
+- Implement authentication.
+- Create tenant-aware database schema.
+- Configure environment variables.
+- Connect Antigravity to Geniffy MCP.
+
+### Phase 2 — AI Assistant
+
+- Implement chat UI.
+- Configure model provider.
+- Create tool registry.
+- Implement validation.
+- Implement action execution.
+- Implement confirmations and error handling.
+
+### Phase 3 — Core Business Modules
+
+- Customers.
+- Products.
+- Orders.
+- Invoices.
+- Payments.
+- Inventory.
+
+### Phase 4 — Persistent Memory
+
+- Install Geniffy SDK.
+- Configure shop memory spaces.
+- Implement customer-specific memory separation.
+- Recall context before relevant actions.
+- Save orders, payments and promises.
+- Demonstrate cross-session retrieval.
+
+### Phase 5 — Dashboard
+
+- Customers page.
+- Products page.
+- Orders page.
+- Invoices page.
+- Payments page.
+- Inventory page.
+- Expenses page.
+- Reports page.
+- Activity and notifications.
+
+### Phase 6 — Testing and Submission
+
+- Test end-to-end workflows.
+- Test database isolation.
+- Test duplicate action prevention.
+- Test ambiguous instructions.
+- Test payment and stock calculations.
+- Test Geniffy memory persistence.
+- Deploy application.
+- Prepare README and architecture documentation.
+- Record the three-minute demonstration.
+
+---
+
+## 12. Full SaaS Expansion Roadmap
+
+After the Buildathon MVP, expand the platform with:
+
+- WhatsApp Business API integration.
+- Instagram messaging integration where supported.
+- Voice input and Bengali language support.
+- Automated order capture.
+- Supplier management.
+- Purchase orders.
+- Advanced inventory management.
+- GST-ready invoicing workflows.
+- Expense and profit analysis.
+- Staff accounts and permissions.
+- Multi-branch operations.
+- Delivery management.
+- Customer payment reminders.
+- Business reports.
+- Data export and backups.
+- Subscription billing.
+- Mobile-friendly PWA.
+
+Do not promise automated social messaging integration until official API access, permissions and webhook handling are implemented.
+
+---
+
+## 13. Product Success Metrics
+
+Measure real improvements rather than claiming AI accuracy without evidence.
+
+- Time required to record an order.
+- Percentage of orders successfully processed.
+- Number of manual steps avoided.
+- Customer identification accuracy.
+- Duplicate order rate.
+- Invoice calculation accuracy.
+- Payment reconciliation accuracy.
+- Stock consistency.
+- Successful cross-session memory retrieval.
+- Number of repeat orders reconstructed correctly.
+
+---
+
+## 14. Product Positioning
+
+**Category:** AI-powered Business Management SaaS.
+
+**Primary message:**
+
+"Manage your entire business through one conversation."
+
+**Supporting message:**
+
+"Customers, orders, invoices, inventory, payments and reports — organised automatically through an AI business assistant."
+
+**Long-term vision:**
+
+A business operating system that makes sophisticated business management accessible to small shops without requiring owners to learn complicated software.
+
+---
+
+## 15. Non-Negotiable Development Principles
+
+1. Chat must execute real operations, not merely generate suggestions.
+2. PostgreSQL is the source of truth for business transactions.
+3. Geniffy must meaningfully improve the product's memory.
+4. Each shop's data must remain isolated.
+5. Customer-specific context must never leak across customers.
+6. Financial actions must be validated and auditable.
+7. Every successful action must produce clear feedback.
+8. Separate pages must display real database records.
+9. Buildathon scope must remain small enough to finish and test.
+10. Existing projects or code must not be passed off as new Buildathon work. Disclose any pre-existing work and use synthetic test data.
+
+**Final development objective: Build a dependable chat-first Digital Khata that demonstrates a complete order-to-payment workflow and persistent customer memory, then evolve it into a broader Business OS SaaS.**

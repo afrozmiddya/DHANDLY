@@ -1,0 +1,1311 @@
+import { randomUUID } from "node:crypto";
+import { getIntegrationStatus } from "@/lib/env";
+import { createSupabaseAdminClient } from "@/lib/supabase/server";
+import {
+  computeCustomerBalances,
+  DEMO_SHOP_ID,
+  getOrCreateShopDataset,
+  type GeniffyMemoryRef,
+  type LocalChatMessage,
+  type LocalConversation,
+} from "@/lib/db/local-store";
+import type {
+  ActivityLog,
+  BusinessSettings,
+  Customer,
+  CustomerWithBalance,
+  Expense,
+  Invoice,
+  Order,
+  OrderItem,
+  Payment,
+  Product,
+  Reminder,
+  Shop,
+  StockMovement,
+} from "@/lib/types";
+
+export class DhandlyError extends Error {
+  constructor(
+    message: string,
+    public readonly code:
+      | "UNAUTHORIZED"
+      | "FORBIDDEN"
+      | "NOT_FOUND"
+      | "VALIDATION"
+      | "INSUFFICIENT_STOCK"
+      | "CONFLICT"
+      | "CONFIG_ERROR" = "VALIDATION"
+  ) {
+    super(message);
+    this.name = "DhandlyError";
+  }
+}
+
+export interface CreateOrderInput {
+  shopId: string;
+  customerId: string;
+  items: Array<{ productId: string; quantity: number }>;
+  paymentAmount?: number;
+  paymentMethod?: "cash" | "upi" | "bank_transfer" | "card" | "other";
+  deliveryDate?: string;
+  notes?: string;
+  source?: "chat" | "manual" | "repeat";
+  idempotencyKey?: string;
+}
+
+export interface CreateOrderResult {
+  orderId: string;
+  orderNumber: string;
+  invoiceId: string;
+  invoiceNumber: string;
+  paymentId: string | null;
+  totalAmount: number;
+  paidAmount: number;
+  invoiceStatus: "unpaid" | "partial" | "paid";
+  items: Array<{
+    productId: string;
+    productName: string;
+    unit: string;
+    quantity: number;
+    unitPrice: number;
+    lineTotal: number;
+  }>;
+  customerOutstanding: number;
+}
+
+function shouldUseLocalStore(): boolean {
+  const status = getIntegrationStatus();
+  if (status.supabaseAdminConfigured) return false;
+  if (status.localDemoEnabled) return true;
+  if (process.env.NODE_ENV === "test") return true;
+  throw new DhandlyError(
+    "Supabase is not configured. Set NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY in .env.local (or set DHANDLY_ALLOW_LOCAL_DEMO=true for local synthetic demo).",
+    "CONFIG_ERROR"
+  );
+}
+
+function getAdmin() {
+  const client = createSupabaseAdminClient();
+  if (!client) {
+    throw new DhandlyError("Supabase admin client unavailable", "CONFIG_ERROR");
+  }
+  return client;
+}
+
+export async function getShopById(shopId: string): Promise<Shop | null> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    return ds.shop;
+  }
+  const db = getAdmin();
+  const { data } = await db.from("shops").select("*").eq("id", shopId).maybeSingle();
+  return data;
+}
+
+export async function listCustomers(shopId: string, query?: string): Promise<CustomerWithBalance[]> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    const balances = computeCustomerBalances(ds);
+    if (!query) return balances;
+    const q = query.trim().toLowerCase();
+    return balances.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        (c.phone && c.phone.toLowerCase().includes(q))
+    );
+  }
+  const db = getAdmin();
+  let req = db
+    .from("customer_balances_v")
+    .select("*")
+    .eq("shop_id", shopId)
+    .order("name", { ascending: true });
+  if (query) {
+    req = req.or(`name.ilike.%${query}%,phone.ilike.%${query}%`);
+  }
+  const { data, error } = await req;
+  if (error) throw new Error(error.message);
+
+  const { data: custRows } = await db.from("customers").select("*").eq("shop_id", shopId);
+  const custMap = new Map((custRows || []).map((c) => [c.id, c]));
+
+  return (data || []).map((row) => {
+    const base = custMap.get(row.customer_id);
+    return {
+      id: row.customer_id,
+      shop_id: row.shop_id,
+      name: row.name,
+      phone: row.phone,
+      address: base?.address ?? null,
+      notes: base?.notes ?? null,
+      credit_limit: Number(base?.credit_limit ?? 0),
+      created_at: base?.created_at ?? new Date().toISOString(),
+      updated_at: base?.updated_at ?? new Date().toISOString(),
+      total_billed: Number(row.total_billed ?? 0),
+      total_paid: Number(row.total_paid ?? 0),
+      outstanding_balance: Number(row.outstanding_balance ?? 0),
+    };
+  });
+}
+
+export async function createCustomer(
+  shopId: string,
+  input: { name: string; phone?: string; address?: string; notes?: string }
+): Promise<Customer> {
+  const cleanName = input.name.trim();
+  if (!cleanName) throw new DhandlyError("Customer name is required", "VALIDATION");
+
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    const existing = ds.customers.find(
+      (c) => c.name.toLowerCase() === cleanName.toLowerCase()
+    );
+    if (existing) return existing;
+    const now = new Date().toISOString();
+    const cust: Customer = {
+      id: randomUUID(),
+      shop_id: shopId,
+      name: cleanName,
+      phone: input.phone?.trim() || null,
+      address: input.address?.trim() || null,
+      notes: input.notes?.trim() || null,
+      credit_limit: 0,
+      created_at: now,
+      updated_at: now,
+    };
+    ds.customers.push(cust);
+    return cust;
+  }
+
+  const db = getAdmin();
+  const { data, error } = await db
+    .from("customers")
+    .insert({
+      shop_id: shopId,
+      name: cleanName,
+      phone: input.phone?.trim() || null,
+      address: input.address?.trim() || null,
+      notes: input.notes?.trim() || null,
+    })
+    .select("*")
+    .single();
+  if (error) throw new Error(error.message);
+  return data;
+}
+
+export async function listProducts(shopId: string, query?: string): Promise<Product[]> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    if (!query) return ds.products;
+    const q = query.trim().toLowerCase();
+    return ds.products.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        (p.sku && p.sku.toLowerCase().includes(q))
+    );
+  }
+  const db = getAdmin();
+  let req = db.from("products").select("*").eq("shop_id", shopId).order("name", { ascending: true });
+  if (query) {
+    req = req.or(`name.ilike.%${query}%,sku.ilike.%${query}%`);
+  }
+  const { data, error } = await req;
+  if (error) throw new Error(error.message);
+  return (data || []).map((p) => ({
+    ...p,
+    price: Number(p.price),
+    cost_price: Number(p.cost_price ?? 0),
+    stock_qty: Number(p.stock_qty),
+    low_stock_threshold: Number(p.low_stock_threshold),
+  }));
+}
+
+export async function createProduct(
+  shopId: string,
+  input: {
+    name: string;
+    unit?: string;
+    price: number;
+    costPrice?: number;
+    stockQty?: number;
+    lowStockThreshold?: number;
+    sku?: string;
+  }
+): Promise<Product> {
+  if (input.price < 0) throw new DhandlyError("Price cannot be negative", "VALIDATION");
+  const stockQty = input.stockQty ?? 0;
+  if (stockQty < 0) throw new DhandlyError("Stock cannot be negative", "VALIDATION");
+
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    const now = new Date().toISOString();
+    const product: Product = {
+      id: randomUUID(),
+      shop_id: shopId,
+      category_id: null,
+      name: input.name.trim(),
+      sku: input.sku?.trim() || null,
+      unit: input.unit?.trim() || "kg",
+      price: Number(input.price.toFixed(2)),
+      cost_price: Number((input.costPrice ?? 0).toFixed(2)),
+      stock_qty: stockQty,
+      low_stock_threshold: input.lowStockThreshold ?? 5,
+      is_active: true,
+      created_at: now,
+      updated_at: now,
+    };
+    ds.products.push(product);
+    if (stockQty > 0) {
+      ds.stockMovements.unshift({
+        id: randomUUID(),
+        shop_id: shopId,
+        product_id: product.id,
+        product_name: product.name,
+        movement_type: "purchase",
+        quantity_delta: stockQty,
+        balance_after: stockQty,
+        reference_type: "product_create",
+        reference_id: product.id,
+        notes: "Initial stock",
+        created_at: now,
+      });
+    }
+    return product;
+  }
+
+  const db = getAdmin();
+  const { data, error } = await db
+    .from("products")
+    .insert({
+      shop_id: shopId,
+      name: input.name.trim(),
+      sku: input.sku?.trim() || null,
+      unit: input.unit?.trim() || "kg",
+      price: input.price,
+      cost_price: input.costPrice ?? 0,
+      stock_qty: stockQty,
+      low_stock_threshold: input.lowStockThreshold ?? 5,
+    })
+    .select("*")
+    .single();
+  if (error) throw new Error(error.message);
+
+  if (stockQty > 0) {
+    await db.from("stock_movements").insert({
+      shop_id: shopId,
+      product_id: data.id,
+      movement_type: "purchase",
+      quantity_delta: stockQty,
+      balance_after: stockQty,
+      reference_type: "product_create",
+      reference_id: data.id,
+      notes: "Initial stock",
+    });
+  }
+  return {
+    ...data,
+    price: Number(data.price),
+    cost_price: Number(data.cost_price ?? 0),
+    stock_qty: Number(data.stock_qty),
+    low_stock_threshold: Number(data.low_stock_threshold),
+  };
+}
+
+export async function updateProduct(
+  shopId: string,
+  productId: string,
+  input: {
+    price?: number;
+    addStock?: number;
+    lowStockThreshold?: number;
+    notes?: string;
+  }
+): Promise<Product> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    const product = ds.products.find((p) => p.id === productId);
+    if (!product) throw new DhandlyError("Product not found in shop", "NOT_FOUND");
+    if (input.price !== undefined) {
+      if (input.price < 0) throw new DhandlyError("Price cannot be negative", "VALIDATION");
+      product.price = Number(input.price.toFixed(2));
+    }
+    if (input.lowStockThreshold !== undefined) {
+      product.low_stock_threshold = input.lowStockThreshold;
+    }
+    if (input.addStock !== undefined && input.addStock !== 0) {
+      const nextStock = product.stock_qty + input.addStock;
+      if (nextStock < 0) throw new DhandlyError("Stock cannot drop below zero", "INSUFFICIENT_STOCK");
+      product.stock_qty = nextStock;
+      ds.stockMovements.unshift({
+        id: randomUUID(),
+        shop_id: shopId,
+        product_id: product.id,
+        product_name: product.name,
+        movement_type: input.addStock > 0 ? "purchase" : "adjustment",
+        quantity_delta: input.addStock,
+        balance_after: nextStock,
+        reference_type: "manual_adjustment",
+        reference_id: product.id,
+        notes: input.notes || "Stock updated",
+        created_at: new Date().toISOString(),
+      });
+    }
+    product.updated_at = new Date().toISOString();
+    return product;
+  }
+
+  const db = getAdmin();
+  const { data: existing, error: fetchErr } = await db
+    .from("products")
+    .select("*")
+    .eq("id", productId)
+    .eq("shop_id", shopId)
+    .maybeSingle();
+  if (fetchErr || !existing) throw new DhandlyError("Product not found in shop", "NOT_FOUND");
+
+  const nextPrice = input.price !== undefined ? input.price : Number(existing.price);
+  const nextThreshold =
+    input.lowStockThreshold !== undefined
+      ? input.lowStockThreshold
+      : Number(existing.low_stock_threshold);
+  const delta = input.addStock ?? 0;
+  const nextStock = Number(existing.stock_qty) + delta;
+  if (nextStock < 0) throw new DhandlyError("Stock cannot drop below zero", "INSUFFICIENT_STOCK");
+
+  const { data: updated, error: updErr } = await db
+    .from("products")
+    .update({
+      price: nextPrice,
+      low_stock_threshold: nextThreshold,
+      stock_qty: nextStock,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", productId)
+    .eq("shop_id", shopId)
+    .select("*")
+    .single();
+  if (updErr) throw new Error(updErr.message);
+
+  if (delta !== 0) {
+    await db.from("stock_movements").insert({
+      shop_id: shopId,
+      product_id: productId,
+      movement_type: delta > 0 ? "purchase" : "adjustment",
+      quantity_delta: delta,
+      balance_after: nextStock,
+      reference_type: "manual_adjustment",
+      reference_id: productId,
+      notes: input.notes || "Stock updated",
+    });
+  }
+
+  return {
+    ...updated,
+    price: Number(updated.price),
+    cost_price: Number(updated.cost_price ?? 0),
+    stock_qty: Number(updated.stock_qty),
+    low_stock_threshold: Number(updated.low_stock_threshold),
+  };
+}
+
+export async function createOrderTransaction(input: CreateOrderInput): Promise<CreateOrderResult> {
+  if (input.items.length === 0) {
+    throw new DhandlyError("Order must contain at least one item", "VALIDATION");
+  }
+  if (input.paymentAmount !== undefined && input.paymentAmount < 0) {
+    throw new DhandlyError("Payment amount cannot be negative", "VALIDATION");
+  }
+
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(input.shopId);
+    if (input.idempotencyKey && ds.idempotencyKeys.has(input.idempotencyKey)) {
+      return ds.idempotencyKeys.get(input.idempotencyKey) as unknown as CreateOrderResult;
+    }
+
+    const customer = ds.customers.find((c) => c.id === input.customerId);
+    if (!customer) throw new DhandlyError("Customer not found in shop", "NOT_FOUND");
+
+    // Validate all products & stock BEFORE mutating anything (atomic check)
+    const resolvedItems: Array<{
+      product: Product;
+      quantity: number;
+      lineTotal: number;
+    }> = [];
+
+    for (const item of input.items) {
+      if (item.quantity <= 0) {
+        throw new DhandlyError("Quantity must be greater than zero", "VALIDATION");
+      }
+      const product = ds.products.find((p) => p.id === item.productId);
+      if (!product) {
+        throw new DhandlyError(`Product ${item.productId} not found in shop`, "NOT_FOUND");
+      }
+      if (product.stock_qty < item.quantity) {
+        throw new DhandlyError(
+          `Insufficient stock for ${product.name} (available: ${product.stock_qty} ${product.unit}, requested: ${item.quantity} ${product.unit})`,
+          "INSUFFICIENT_STOCK"
+        );
+      }
+      resolvedItems.push({
+        product,
+        quantity: item.quantity,
+        lineTotal: Number((item.quantity * product.price).toFixed(2)),
+      });
+    }
+
+    const now = new Date().toISOString();
+    const today = input.deliveryDate || now.slice(0, 10);
+    const orderId = randomUUID();
+    const invoiceId = randomUUID();
+    const suffix = orderId.slice(0, 6).toUpperCase();
+    const orderNumber = `ORD-${today.replace(/-/g, "")}-${suffix}`;
+    const invoiceNumber = `INV-${today.replace(/-/g, "")}-${suffix}`;
+
+    const totalAmount = Number(
+      resolvedItems.reduce((sum, i) => sum + i.lineTotal, 0).toFixed(2)
+    );
+    const paidAmount = Number((input.paymentAmount ?? 0).toFixed(2));
+
+    const orderItems: OrderItem[] = resolvedItems.map(({ product, quantity, lineTotal }) => {
+      const newStock = Number((product.stock_qty - quantity).toFixed(3));
+      product.stock_qty = newStock;
+      product.updated_at = now;
+
+      ds.stockMovements.unshift({
+        id: randomUUID(),
+        shop_id: input.shopId,
+        product_id: product.id,
+        product_name: product.name,
+        movement_type: "sale",
+        quantity_delta: -quantity,
+        balance_after: newStock,
+        reference_type: "order",
+        reference_id: orderId,
+        notes: `Order ${orderNumber}`,
+        created_at: now,
+      });
+
+      return {
+        id: randomUUID(),
+        shop_id: input.shopId,
+        order_id: orderId,
+        product_id: product.id,
+        product_name: product.name,
+        unit: product.unit,
+        quantity,
+        unit_price: product.price,
+        line_total: lineTotal,
+        created_at: now,
+      };
+    });
+
+    const order: Order = {
+      id: orderId,
+      shop_id: input.shopId,
+      customer_id: customer.id,
+      customer_name: customer.name,
+      order_number: orderNumber,
+      status: "confirmed",
+      delivery_status: "scheduled",
+      delivery_date: today,
+      subtotal: totalAmount,
+      tax_amount: 0,
+      discount_amount: 0,
+      total_amount: totalAmount,
+      notes: input.notes || null,
+      source: input.source || "chat",
+      created_at: now,
+      updated_at: now,
+      items: orderItems,
+    };
+
+    const invoiceStatus: "unpaid" | "partial" | "paid" =
+      paidAmount >= totalAmount ? "paid" : paidAmount > 0 ? "partial" : "unpaid";
+
+    const invoice: Invoice = {
+      id: invoiceId,
+      shop_id: input.shopId,
+      customer_id: customer.id,
+      customer_name: customer.name,
+      order_id: orderId,
+      invoice_number: invoiceNumber,
+      status: invoiceStatus,
+      subtotal: totalAmount,
+      tax_amount: 0,
+      discount_amount: 0,
+      total_amount: totalAmount,
+      paid_amount: Math.min(paidAmount, totalAmount),
+      due_date: today,
+      created_at: now,
+      updated_at: now,
+    };
+
+    let paymentId: string | null = null;
+    if (paidAmount > 0) {
+      paymentId = randomUUID();
+      ds.payments.unshift({
+        id: paymentId,
+        shop_id: input.shopId,
+        customer_id: customer.id,
+        customer_name: customer.name,
+        invoice_id: invoiceId,
+        order_id: orderId,
+        amount: paidAmount,
+        method: input.paymentMethod || "cash",
+        reference: null,
+        notes: `Payment with order ${orderNumber}`,
+        paid_at: now,
+        created_at: now,
+      });
+    }
+
+    ds.orders.unshift(order);
+    ds.orderItems.push(...orderItems);
+    ds.invoices.unshift(invoice);
+
+    const custBal = computeCustomerBalances(ds).find((b) => b.id === customer.id);
+
+    const result: CreateOrderResult = {
+      orderId,
+      orderNumber,
+      invoiceId,
+      invoiceNumber,
+      paymentId,
+      totalAmount,
+      paidAmount,
+      invoiceStatus,
+      items: orderItems.map((i) => ({
+        productId: i.product_id,
+        productName: i.product_name,
+        unit: i.unit,
+        quantity: i.quantity,
+        unitPrice: i.unit_price,
+        lineTotal: i.line_total,
+      })),
+      customerOutstanding: custBal?.outstanding_balance ?? Math.max(totalAmount - paidAmount, 0),
+    };
+
+    if (input.idempotencyKey) {
+      ds.idempotencyKeys.set(input.idempotencyKey, result as unknown as Record<string, unknown>);
+    }
+
+    return result;
+  }
+
+  const db = getAdmin();
+  const { data, error } = await db.rpc("create_order_tx", {
+    p_shop_id: input.shopId,
+    p_customer_id: input.customerId,
+    p_items: input.items.map((i) => ({ product_id: i.productId, quantity: i.quantity })),
+    p_payment_amount: input.paymentAmount ?? 0,
+    p_payment_method: input.paymentMethod ?? "cash",
+    p_delivery_date: input.deliveryDate ?? new Date().toISOString().slice(0, 10),
+    p_notes: input.notes ?? null,
+    p_source: input.source ?? "chat",
+    p_idempotency_key: input.idempotencyKey ?? null,
+  });
+
+  if (error) {
+    if (error.message.includes("Insufficient stock")) {
+      throw new DhandlyError(error.message, "INSUFFICIENT_STOCK");
+    }
+    throw new Error(error.message);
+  }
+
+  const { data: orderItemsRows } = await db
+    .from("order_items")
+    .select("*")
+    .eq("order_id", data.order_id);
+
+  const { data: balRow } = await db
+    .from("customer_balances_v")
+    .select("outstanding_balance")
+    .eq("shop_id", input.shopId)
+    .eq("customer_id", input.customerId)
+    .maybeSingle();
+
+  return {
+    orderId: data.order_id,
+    orderNumber: data.order_number,
+    invoiceId: data.invoice_id,
+    invoiceNumber: data.invoice_number,
+    paymentId: data.payment_id,
+    totalAmount: Number(data.total_amount),
+    paidAmount: Number(data.paid_amount),
+    invoiceStatus: data.invoice_status,
+    items: (orderItemsRows || []).map((r) => ({
+      productId: r.product_id,
+      productName: r.product_name,
+      unit: r.unit,
+      quantity: Number(r.quantity),
+      unitPrice: Number(r.unit_price),
+      lineTotal: Number(r.line_total),
+    })),
+    customerOutstanding: Number(balRow?.outstanding_balance ?? 0),
+  };
+}
+
+export async function recordPayment(input: {
+  shopId: string;
+  customerId: string;
+  amount: number;
+  method?: "cash" | "upi" | "bank_transfer" | "card" | "other";
+  invoiceId?: string;
+  notes?: string;
+  idempotencyKey?: string;
+}): Promise<{ payment: Payment; customerOutstanding: number }> {
+  if (input.amount <= 0) {
+    throw new DhandlyError("Payment amount must be greater than zero", "VALIDATION");
+  }
+
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(input.shopId);
+    if (input.idempotencyKey && ds.idempotencyKeys.has(input.idempotencyKey)) {
+      return ds.idempotencyKeys.get(input.idempotencyKey) as unknown as {
+        payment: Payment;
+        customerOutstanding: number;
+      };
+    }
+
+    const customer = ds.customers.find((c) => c.id === input.customerId);
+    if (!customer) throw new DhandlyError("Customer not found in shop", "NOT_FOUND");
+
+    const now = new Date().toISOString();
+    const payment: Payment = {
+      id: randomUUID(),
+      shop_id: input.shopId,
+      customer_id: customer.id,
+      customer_name: customer.name,
+      invoice_id: input.invoiceId || null,
+      order_id: null,
+      amount: Number(input.amount.toFixed(2)),
+      method: input.method || "cash",
+      reference: null,
+      notes: input.notes || "Customer payment recorded",
+      paid_at: now,
+      created_at: now,
+    };
+    ds.payments.unshift(payment);
+
+    // Apply payment to open invoices FIFO
+    let remainingToApply = payment.amount;
+    const openInvoices = ds.invoices
+      .filter((inv) => inv.customer_id === customer.id && inv.status !== "paid" && inv.status !== "void")
+      .sort((a, b) => a.created_at.localeCompare(b.created_at));
+
+    for (const inv of openInvoices) {
+      if (remainingToApply <= 0) break;
+      const due = Math.max(inv.total_amount - inv.paid_amount, 0);
+      const applied = Math.min(due, remainingToApply);
+      inv.paid_amount = Number((inv.paid_amount + applied).toFixed(2));
+      inv.status = inv.paid_amount >= inv.total_amount ? "paid" : "partial";
+      inv.updated_at = now;
+      remainingToApply = Number((remainingToApply - applied).toFixed(2));
+    }
+
+    const custBal = computeCustomerBalances(ds).find((b) => b.id === customer.id);
+    const res = {
+      payment,
+      customerOutstanding: custBal?.outstanding_balance ?? 0,
+    };
+
+    if (input.idempotencyKey) {
+      ds.idempotencyKeys.set(input.idempotencyKey, res as unknown as Record<string, unknown>);
+    }
+    return res;
+  }
+
+  const db = getAdmin();
+  if (input.idempotencyKey) {
+    const { data: existing } = await db
+      .from("idempotency_keys")
+      .select("response")
+      .eq("shop_id", input.shopId)
+      .eq("key", input.idempotencyKey)
+      .maybeSingle();
+    if (existing?.response) {
+      return existing.response as { payment: Payment; customerOutstanding: number };
+    }
+  }
+
+  const { data: payment, error } = await db
+    .from("payments")
+    .insert({
+      shop_id: input.shopId,
+      customer_id: input.customerId,
+      invoice_id: input.invoiceId ?? null,
+      amount: input.amount,
+      method: input.method ?? "cash",
+      notes: input.notes ?? "Customer payment recorded",
+    })
+    .select("*")
+    .single();
+  if (error) throw new Error(error.message);
+
+  // Update open invoices FIFO
+  let remaining = Number(input.amount);
+  const { data: openInvoices } = await db
+    .from("invoices")
+    .select("*")
+    .eq("shop_id", input.shopId)
+    .eq("customer_id", input.customerId)
+    .in("status", ["unpaid", "partial"])
+    .order("created_at", { ascending: true });
+
+  for (const inv of openInvoices || []) {
+    if (remaining <= 0) break;
+    const due = Math.max(Number(inv.total_amount) - Number(inv.paid_amount), 0);
+    const applied = Math.min(due, remaining);
+    const newPaid = Number((Number(inv.paid_amount) + applied).toFixed(2));
+    const newStatus = newPaid >= Number(inv.total_amount) ? "paid" : "partial";
+    await db
+      .from("invoices")
+      .update({ paid_amount: newPaid, status: newStatus, updated_at: new Date().toISOString() })
+      .eq("id", inv.id);
+    remaining = Number((remaining - applied).toFixed(2));
+  }
+
+  const { data: balRow } = await db
+    .from("customer_balances_v")
+    .select("outstanding_balance")
+    .eq("shop_id", input.shopId)
+    .eq("customer_id", input.customerId)
+    .maybeSingle();
+
+  const res = {
+    payment: { ...payment, amount: Number(payment.amount) },
+    customerOutstanding: Number(balRow?.outstanding_balance ?? 0),
+  };
+
+  if (input.idempotencyKey) {
+    await db.from("idempotency_keys").insert({
+      shop_id: input.shopId,
+      key: input.idempotencyKey,
+      operation: "payment.record",
+      response: res,
+    });
+  }
+
+  return res;
+}
+
+export async function listOrders(shopId: string, customerId?: string): Promise<Order[]> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    const custMap = new Map(ds.customers.map((c) => [c.id, c.name]));
+    return ds.orders
+      .filter((o) => !customerId || o.customer_id === customerId)
+      .map((o) => ({
+        ...o,
+        customer_name: custMap.get(o.customer_id) || o.customer_name,
+        items: ds.orderItems.filter((oi) => oi.order_id === o.id),
+      }));
+  }
+
+  const db = getAdmin();
+  let req = db
+    .from("orders")
+    .select("*, customers(name), order_items(*)")
+    .eq("shop_id", shopId)
+    .order("created_at", { ascending: false });
+  if (customerId) req = req.eq("customer_id", customerId);
+  const { data, error } = await req;
+  if (error) throw new Error(error.message);
+
+  return (data || []).map((o) => ({
+    ...o,
+    customer_name: (o.customers as { name?: string } | null)?.name,
+    subtotal: Number(o.subtotal),
+    tax_amount: Number(o.tax_amount),
+    discount_amount: Number(o.discount_amount),
+    total_amount: Number(o.total_amount),
+    items: ((o.order_items as OrderItem[]) || []).map((i) => ({
+      ...i,
+      quantity: Number(i.quantity),
+      unit_price: Number(i.unit_price),
+      line_total: Number(i.line_total),
+    })),
+  }));
+}
+
+export async function listInvoices(shopId: string): Promise<Invoice[]> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    const custMap = new Map(ds.customers.map((c) => [c.id, c.name]));
+    return ds.invoices.map((inv) => ({
+      ...inv,
+      customer_name: custMap.get(inv.customer_id) || inv.customer_name,
+    }));
+  }
+  const db = getAdmin();
+  const { data, error } = await db
+    .from("invoices")
+    .select("*, customers(name)")
+    .eq("shop_id", shopId)
+    .order("created_at", { ascending: false });
+  if (error) throw new Error(error.message);
+  return (data || []).map((inv) => ({
+    ...inv,
+    customer_name: (inv.customers as { name?: string } | null)?.name,
+    subtotal: Number(inv.subtotal),
+    tax_amount: Number(inv.tax_amount),
+    discount_amount: Number(inv.discount_amount),
+    total_amount: Number(inv.total_amount),
+    paid_amount: Number(inv.paid_amount),
+  }));
+}
+
+export async function listPayments(shopId: string): Promise<Payment[]> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    const custMap = new Map(ds.customers.map((c) => [c.id, c.name]));
+    return ds.payments.map((p) => ({
+      ...p,
+      customer_name: custMap.get(p.customer_id) || p.customer_name,
+    }));
+  }
+  const db = getAdmin();
+  const { data, error } = await db
+    .from("payments")
+    .select("*, customers(name)")
+    .eq("shop_id", shopId)
+    .order("paid_at", { ascending: false });
+  if (error) throw new Error(error.message);
+  return (data || []).map((p) => ({
+    ...p,
+    customer_name: (p.customers as { name?: string } | null)?.name,
+    amount: Number(p.amount),
+  }));
+}
+
+export async function listStockMovements(shopId: string): Promise<StockMovement[]> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    const prodMap = new Map(ds.products.map((p) => [p.id, p.name]));
+    return ds.stockMovements.map((m) => ({
+      ...m,
+      product_name: prodMap.get(m.product_id) || m.product_name,
+    }));
+  }
+  const db = getAdmin();
+  const { data, error } = await db
+    .from("stock_movements")
+    .select("*, products(name)")
+    .eq("shop_id", shopId)
+    .order("created_at", { ascending: false })
+    .limit(100);
+  if (error) throw new Error(error.message);
+  return (data || []).map((m) => ({
+    ...m,
+    product_name: (m.products as { name?: string } | null)?.name,
+    quantity_delta: Number(m.quantity_delta),
+    balance_after: Number(m.balance_after),
+  }));
+}
+
+export async function listExpenses(shopId: string): Promise<Expense[]> {
+  if (shouldUseLocalStore()) {
+    return getOrCreateShopDataset(shopId).expenses;
+  }
+  const db = getAdmin();
+  const { data, error } = await db
+    .from("expenses")
+    .select("*")
+    .eq("shop_id", shopId)
+    .order("expense_date", { ascending: false });
+  if (error) throw new Error(error.message);
+  return (data || []).map((e) => ({ ...e, amount: Number(e.amount) }));
+}
+
+export async function createExpense(
+  shopId: string,
+  input: { category: string; description: string; amount: number; paymentMethod?: string; expenseDate?: string }
+): Promise<Expense> {
+  if (input.amount <= 0) throw new DhandlyError("Expense amount must be positive", "VALIDATION");
+  const today = input.expenseDate || new Date().toISOString().slice(0, 10);
+
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    const now = new Date().toISOString();
+    const exp: Expense = {
+      id: randomUUID(),
+      shop_id: shopId,
+      category: input.category,
+      description: input.description,
+      amount: Number(input.amount.toFixed(2)),
+      payment_method: input.paymentMethod || "cash",
+      expense_date: today,
+      created_at: now,
+      updated_at: now,
+    };
+    ds.expenses.unshift(exp);
+    return exp;
+  }
+
+  const db = getAdmin();
+  const { data, error } = await db
+    .from("expenses")
+    .insert({
+      shop_id: shopId,
+      category: input.category,
+      description: input.description,
+      amount: input.amount,
+      payment_method: input.paymentMethod || "cash",
+      expense_date: today,
+    })
+    .select("*")
+    .single();
+  if (error) throw new Error(error.message);
+  return { ...data, amount: Number(data.amount) };
+}
+
+export async function listReminders(shopId: string): Promise<Reminder[]> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    const custMap = new Map(ds.customers.map((c) => [c.id, c.name]));
+    return ds.reminders.map((r) => ({ ...r, customer_name: custMap.get(r.customer_id) || r.customer_name }));
+  }
+  const db = getAdmin();
+  const { data, error } = await db
+    .from("reminders")
+    .select("*, customers(name)")
+    .eq("shop_id", shopId)
+    .order("created_at", { ascending: false });
+  if (error) throw new Error(error.message);
+  return (data || []).map((r) => ({
+    ...r,
+    customer_name: (r.customers as { name?: string } | null)?.name,
+    amount_due: Number(r.amount_due ?? 0),
+  }));
+}
+
+export async function createReminder(
+  shopId: string,
+  input: {
+    customerId: string;
+    reminderType?: "payment_due" | "delivery" | "promise_followup";
+    amountDue: number;
+    draftMessage: string;
+    dueDate?: string;
+  }
+): Promise<Reminder> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    const cust = ds.customers.find((c) => c.id === input.customerId);
+    const now = new Date().toISOString();
+    const reminder: Reminder = {
+      id: randomUUID(),
+      shop_id: shopId,
+      customer_id: input.customerId,
+      customer_name: cust?.name,
+      reminder_type: input.reminderType || "payment_due",
+      due_date: input.dueDate || now.slice(0, 10),
+      amount_due: Number(input.amountDue.toFixed(2)),
+      draft_message: input.draftMessage,
+      status: "draft",
+      created_at: now,
+      updated_at: now,
+    };
+    ds.reminders.unshift(reminder);
+    return reminder;
+  }
+
+  const db = getAdmin();
+  const { data, error } = await db
+    .from("reminders")
+    .insert({
+      shop_id: shopId,
+      customer_id: input.customerId,
+      reminder_type: input.reminderType || "payment_due",
+      amount_due: input.amountDue,
+      draft_message: input.draftMessage,
+      due_date: input.dueDate || new Date().toISOString().slice(0, 10),
+    })
+    .select("*")
+    .single();
+  if (error) throw new Error(error.message);
+  return { ...data, amount_due: Number(data.amount_due ?? 0) };
+}
+
+export async function logActivity(
+  shopId: string,
+  input: {
+    actorUserId?: string | null;
+    actionType: string;
+    entityType: string;
+    entityId?: string | null;
+    summary: string;
+    metadata?: Record<string, unknown>;
+  }
+): Promise<void> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    ds.activityLogs.unshift({
+      id: randomUUID(),
+      shop_id: shopId,
+      actor_user_id: input.actorUserId ?? null,
+      action_type: input.actionType,
+      entity_type: input.entityType,
+      entity_id: input.entityId ?? null,
+      summary: input.summary,
+      metadata: input.metadata || {},
+      created_at: new Date().toISOString(),
+    });
+    return;
+  }
+  const db = getAdmin();
+  await db.from("activity_logs").insert({
+    shop_id: shopId,
+    actor_user_id: input.actorUserId ?? null,
+    action_type: input.actionType,
+    entity_type: input.entityType,
+    entity_id: input.entityId ?? null,
+    summary: input.summary,
+    metadata: input.metadata || {},
+  });
+}
+
+export async function listActivityLogs(shopId: string, limit = 25): Promise<ActivityLog[]> {
+  if (shouldUseLocalStore()) {
+    return getOrCreateShopDataset(shopId).activityLogs.slice(0, limit);
+  }
+  const db = getAdmin();
+  const { data, error } = await db
+    .from("activity_logs")
+    .select("*")
+    .eq("shop_id", shopId)
+    .order("created_at", { ascending: false })
+    .limit(limit);
+  if (error) throw new Error(error.message);
+  return data || [];
+}
+
+export async function getOrCreateConversation(
+  shopId: string,
+  userId: string,
+  conversationId?: string
+): Promise<LocalConversation> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    if (conversationId) {
+      const found = ds.conversations.find((c) => c.id === conversationId);
+      if (found) return found;
+    }
+    const now = new Date().toISOString();
+    const conv: LocalConversation = {
+      id: conversationId || randomUUID(),
+      shop_id: shopId,
+      user_id: userId,
+      title: "Business Assistant",
+      created_at: now,
+      updated_at: now,
+    };
+    ds.conversations.unshift(conv);
+    return conv;
+  }
+
+  const db = getAdmin();
+  if (conversationId) {
+    const { data } = await db
+      .from("conversations")
+      .select("*")
+      .eq("id", conversationId)
+      .eq("shop_id", shopId)
+      .maybeSingle();
+    if (data) return data;
+  }
+
+  const { data, error } = await db
+    .from("conversations")
+    .insert({ shop_id: shopId, user_id: userId, title: "Business Assistant" })
+    .select("*")
+    .single();
+  if (error) throw new Error(error.message);
+  return data;
+}
+
+export async function appendChatMessage(
+  shopId: string,
+  conversationId: string,
+  role: "user" | "assistant" | "system" | "tool",
+  content: string,
+  actionResults?: unknown
+): Promise<LocalChatMessage> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    const msg: LocalChatMessage = {
+      id: randomUUID(),
+      shop_id: shopId,
+      conversation_id: conversationId,
+      role,
+      content,
+      action_results: actionResults,
+      created_at: new Date().toISOString(),
+    };
+    ds.chatMessages.push(msg);
+    return msg;
+  }
+
+  const db = getAdmin();
+  const { data, error } = await db
+    .from("chat_messages")
+    .insert({
+      shop_id: shopId,
+      conversation_id: conversationId,
+      role,
+      content,
+      action_results: actionResults ?? null,
+    })
+    .select("*")
+    .single();
+  if (error) throw new Error(error.message);
+  return data;
+}
+
+export async function listChatMessages(
+  shopId: string,
+  conversationId?: string
+): Promise<{ conversations: LocalConversation[]; messages: LocalChatMessage[] }> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    const targetConvId = conversationId || ds.conversations[0]?.id;
+    return {
+      conversations: ds.conversations,
+      messages: targetConvId
+        ? ds.chatMessages.filter((m) => m.conversation_id === targetConvId)
+        : [],
+    };
+  }
+  const db = getAdmin();
+  const { data: convs } = await db
+    .from("conversations")
+    .select("*")
+    .eq("shop_id", shopId)
+    .order("updated_at", { ascending: false })
+    .limit(20);
+  const targetConvId = conversationId || convs?.[0]?.id;
+  if (!targetConvId) return { conversations: [], messages: [] };
+  const { data: msgs } = await db
+    .from("chat_messages")
+    .select("*")
+    .eq("shop_id", shopId)
+    .eq("conversation_id", targetConvId)
+    .order("created_at", { ascending: true });
+  return { conversations: convs || [], messages: msgs || [] };
+}
+
+export async function saveGeniffyMemoryRef(input: {
+  shopId: string;
+  customerId: string | null;
+  entityType: string;
+  entityId: string | null;
+  memoryId: string;
+  contentSummary: string;
+}): Promise<void> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(input.shopId);
+    ds.geniffyRefs.unshift({
+      id: randomUUID(),
+      shop_id: input.shopId,
+      customer_id: input.customerId,
+      entity_type: input.entityType,
+      entity_id: input.entityId,
+      memory_id: input.memoryId,
+      content_summary: input.contentSummary,
+      is_corrected: false,
+      created_at: new Date().toISOString(),
+    });
+    return;
+  }
+  const db = getAdmin();
+  await db.from("geniffy_memory_refs").insert({
+    shop_id: input.shopId,
+    customer_id: input.customerId,
+    entity_type: input.entityType,
+    entity_id: input.entityId,
+    memory_id: input.memoryId,
+    content_summary: input.contentSummary,
+  });
+}
+
+export async function listGeniffyMemoryRefs(
+  shopId: string,
+  customerId?: string
+): Promise<GeniffyMemoryRef[]> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    return ds.geniffyRefs.filter(
+      (r) => !r.is_corrected && (!customerId || r.customer_id === customerId)
+    );
+  }
+  const db = getAdmin();
+  let req = db
+    .from("geniffy_memory_refs")
+    .select("*")
+    .eq("shop_id", shopId)
+    .eq("is_corrected", false)
+    .order("created_at", { ascending: false })
+    .limit(10);
+  if (customerId) req = req.eq("customer_id", customerId);
+  const { data } = await req;
+  return data || [];
+}
+
+export async function markGeniffyMemoryCorrected(shopId: string, memoryId: string): Promise<void> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    for (const ref of ds.geniffyRefs) {
+      if (ref.memory_id === memoryId) ref.is_corrected = true;
+    }
+    return;
+  }
+  const db = getAdmin();
+  await db
+    .from("geniffy_memory_refs")
+    .update({ is_corrected: true })
+    .eq("shop_id", shopId)
+    .eq("memory_id", memoryId);
+}
+
+export async function getBusinessSettings(shopId: string): Promise<BusinessSettings> {
+  if (shouldUseLocalStore()) {
+    return getOrCreateShopDataset(shopId).settings;
+  }
+  const db = getAdmin();
+  const { data } = await db
+    .from("business_settings")
+    .select("*")
+    .eq("shop_id", shopId)
+    .maybeSingle();
+  return (
+    data || {
+      id: DEMO_SHOP_ID,
+      shop_id: shopId,
+      invoice_prefix: "DHN",
+      default_tax_rate: 0,
+      delivery_cutoff_hour: 19,
+      reminder_tone: "polite",
+      auto_generate_invoice: true,
+    }
+  );
+}
+
+export async function updateBusinessSettings(
+  shopId: string,
+  patch: Partial<Omit<BusinessSettings, "id" | "shop_id">>
+): Promise<BusinessSettings> {
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(shopId);
+    ds.settings = { ...ds.settings, ...patch };
+    return ds.settings;
+  }
+  const db = getAdmin();
+  const { data, error } = await db
+    .from("business_settings")
+    .upsert({ shop_id: shopId, ...patch, updated_at: new Date().toISOString() }, { onConflict: "shop_id" })
+    .select("*")
+    .single();
+  if (error) throw new Error(error.message);
+  return data;
+}
