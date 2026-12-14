@@ -43,6 +43,15 @@ function getAdmin() {
   return client;
 }
 
+function isMissingTableErr(message?: string): boolean {
+  if (!message) return false;
+  return (
+    message.includes("schema cache") ||
+    message.includes("does not exist") ||
+    message.includes("relation")
+  );
+}
+
 function computeRunningLedger(entries: CustomerLedgerEntry[]): CustomerLedgerEntry[] {
   const sorted = [...entries].sort((a, b) => a.entry_date.localeCompare(b.entry_date));
   let runningPaise = 0;
@@ -222,12 +231,13 @@ export async function listCustomersWithAdvances(shopId: string, query?: string):
 
   const baseCustomers = await listCustomers(shopId, query);
   const db = getAdmin();
-  const [{ data: invRows }, { data: payRows }, { data: retRows }, { data: custRows }] = await Promise.all([
+  const [{ data: invRows }, { data: payRows }, { data: retRows, error: retErr }, { data: custRows }] = await Promise.all([
     db.from("invoices").select("customer_id, total_amount, status").eq("shop_id", shopId),
     db.from("payments").select("customer_id, amount, is_reversal").eq("shop_id", shopId),
     db.from("returns").select("customer_id, total_amount, status").eq("shop_id", shopId),
     db.from("customers").select("*").eq("shop_id", shopId),
   ]);
+  const safeRetRows = retErr && isMissingTableErr(retErr.message) ? [] : retRows || [];
 
   const custDetailMap = new Map((custRows || []).map((c) => [c.id, c]));
 
@@ -239,7 +249,7 @@ export async function listCustomersWithAdvances(shopId: string, query?: string):
     const paidPaise = (payRows || [])
       .filter((p) => p.customer_id === c.id)
       .reduce((s, p) => s + toPaise(Number(p.amount) * (p.is_reversal ? -1 : 1)), 0);
-    const retPaise = (retRows || [])
+    const retPaise = safeRetRows
       .filter((r) => r.customer_id === c.id && r.status === "accepted")
       .reduce((s, r) => s + toPaise(Number(r.total_amount)), 0);
     const openDuePaise =
@@ -286,7 +296,10 @@ export async function listCustomerLedger(
       .eq("shop_id", shopId)
       .eq("customer_id", customerId)
       .order("entry_date", { ascending: true });
-    if (error) throw new Error(error.message);
+    if (error) {
+      if (isMissingTableErr(error.message)) return [];
+      throw new Error(error.message);
+    }
     raw = data || [];
   }
 
@@ -935,7 +948,10 @@ export async function listReturns(shopId: string, customerId?: string): Promise<
     .order("created_at", { ascending: false });
   if (customerId) req = req.eq("customer_id", customerId);
   const { data, error } = await req;
-  if (error) throw new Error(error.message);
+  if (error) {
+    if (isMissingTableErr(error.message)) return [];
+    throw new Error(error.message);
+  }
   return (data || []).map((r) => ({
     ...r,
     customer_name: (r.customers as { name?: string } | null)?.name,
@@ -1317,11 +1333,12 @@ export async function listSuppliers(shopId: string): Promise<Supplier[]> {
   }
 
   const db = getAdmin();
-  const [{ data: sups }, { data: purs }, { data: pays }] = await Promise.all([
+  const [{ data: sups, error: sErr }, { data: purs }, { data: pays }] = await Promise.all([
     db.from("suppliers").select("*").eq("shop_id", shopId).order("name"),
     db.from("purchases").select("supplier_id, total_amount").eq("shop_id", shopId),
     db.from("supplier_payments").select("supplier_id, amount").eq("shop_id", shopId),
   ]);
+  if (sErr && isMissingTableErr(sErr.message)) return [];
 
   return (sups || []).map((s) => {
     const totalPurchased = (purs || [])
@@ -1398,7 +1415,10 @@ export async function listPurchases(shopId: string): Promise<Purchase[]> {
     .select("*, suppliers(name), purchase_items(*)")
     .eq("shop_id", shopId)
     .order("created_at", { ascending: false });
-  if (error) throw new Error(error.message);
+  if (error) {
+    if (isMissingTableErr(error.message)) return [];
+    throw new Error(error.message);
+  }
   return (data || []).map((p) => ({
     ...p,
     supplier_name: (p.suppliers as { name?: string } | null)?.name,
