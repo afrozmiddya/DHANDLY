@@ -224,11 +224,12 @@ DECLARE
   v_new_inv_tax numeric;
   v_new_inv_discount numeric;
   v_inv_charges numeric := 0;
-  v_inv_adv_applied numeric := 0;
+  v_inv_adv_used numeric := 0;
   v_new_inv_total numeric;
   v_inv_settled numeric;
   v_new_inv_status text;
   v_payable_delta numeric;
+  v_new_stock numeric;
   v_outstanding numeric := 0;
   v_has_erp_cols boolean;
 BEGIN
@@ -339,13 +340,13 @@ BEGIN
     ) INTO v_has_erp_cols;
 
     IF v_has_erp_cols THEN
-      EXECUTE 'SELECT COALESCE(additional_charges, 0), COALESCE(advance_applied, 0) FROM public.invoices WHERE id = $1'
-        INTO v_inv_charges, v_inv_adv_applied
+      EXECUTE 'SELECT COALESCE(additional_charges, 0), COALESCE(advance_used, 0) FROM public.invoices WHERE id = $1'
+        INTO v_inv_charges, v_inv_adv_used
         USING v_invoice.id;
     END IF;
 
     v_new_inv_total := GREATEST(round(v_new_subtotal + v_new_inv_tax - v_new_inv_discount + v_inv_charges, 2), 0);
-    v_inv_settled := COALESCE(v_invoice.paid_amount, 0) + v_inv_adv_applied;
+    v_inv_settled := COALESCE(v_invoice.paid_amount, 0) + v_inv_adv_used;
 
     v_new_inv_status := CASE
       WHEN v_inv_settled >= v_new_inv_total THEN 'paid'
@@ -362,11 +363,6 @@ BEGIN
         updated_at = now()
     WHERE id = v_invoice.id;
 
-    IF v_has_erp_cols THEN
-      EXECUTE 'UPDATE public.invoices SET outstanding_amount = $1 WHERE id = $2'
-        USING GREATEST(round(v_new_inv_total - v_inv_settled, 2), 0), v_invoice.id;
-    END IF;
-
     UPDATE public.invoice_items
     SET quantity = p_new_quantity,
         line_total = v_new_line_total
@@ -378,19 +374,23 @@ BEGIN
   END IF;
 
   -- Adjust product stock by -v_qty_delta
+  v_new_stock := round(v_product.stock_qty - v_qty_delta, 3);
   UPDATE public.products
-  SET stock_qty = round(stock_qty - v_qty_delta, 3),
+  SET stock_qty = v_new_stock,
       updated_at = now()
   WHERE id = p_product_id;
 
-  INSERT INTO public.stock_movements (shop_id, product_id, change_qty, reason, reference_type, reference_id)
-  VALUES (
+  INSERT INTO public.stock_movements (
+    shop_id, product_id, movement_type, quantity_delta, balance_after, reference_type, reference_id, notes
+  ) VALUES (
     p_shop_id,
     p_product_id,
+    'adjustment',
     -v_qty_delta,
-    COALESCE(p_reason, 'Order quantity correction: ' || v_order.order_number),
+    v_new_stock,
     'order',
-    p_order_id
+    p_order_id,
+    COALESCE(p_reason, 'Order quantity correction: ' || v_order.order_number)
   );
 
   IF to_regclass('public.customer_ledger_entries') IS NOT NULL AND v_payable_delta <> 0 THEN
@@ -434,7 +434,233 @@ END;
 $$;
 
 -- ----------------------------------------------------------------------------
--- 3. Strict Privilege Lock-down (Service Role Only)
+-- 3. Atomic Product Return Creation (Return + Items + Stock + Ledger + Idempotency)
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.create_product_return_tx(
+  p_shop_id uuid,
+  p_invoice_id uuid,
+  p_items jsonb,
+  p_settlement_type text DEFAULT 'advance',
+  p_restore_stock boolean DEFAULT true,
+  p_status text DEFAULT 'accepted',
+  p_reason text DEFAULT NULL,
+  p_idempotency_key text DEFAULT NULL,
+  p_user_id uuid DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_existing jsonb;
+  v_claimed boolean := false;
+  v_invoice record;
+  v_req jsonb;
+  v_product_id uuid;
+  v_req_qty numeric;
+  v_orig_item record;
+  v_prior_returned numeric;
+  v_max_returnable numeric;
+  v_effective_unit numeric;
+  v_line_total numeric;
+  v_total_amount numeric := 0;
+  v_return_id uuid;
+  v_return_number text;
+  v_ret_row jsonb;
+  v_ret_items jsonb := '[]'::jsonb;
+  v_prod record;
+  v_next_stock numeric;
+  v_outstanding numeric := 0;
+  v_advance numeric := 0;
+  v_result jsonb;
+BEGIN
+  IF p_shop_id IS NULL OR p_invoice_id IS NULL THEN
+    RAISE EXCEPTION 'Shop ID and Invoice ID are required';
+  END IF;
+
+  IF auth.uid() IS NOT NULL AND NOT public.is_shop_member(p_shop_id) THEN
+    RAISE EXCEPTION 'Unauthorized shop access';
+  END IF;
+
+  IF NOT EXISTS(SELECT 1 FROM public.shops WHERE id = p_shop_id) THEN
+    RAISE EXCEPTION 'Shop not found';
+  END IF;
+
+  IF p_items IS NULL OR jsonb_array_length(p_items) = 0 THEN
+    RAISE EXCEPTION 'Select at least one returned item';
+  END IF;
+
+  IF p_idempotency_key IS NOT NULL AND length(trim(p_idempotency_key)) > 0 THEN
+    INSERT INTO public.idempotency_keys (shop_id, key, operation, response)
+    VALUES (p_shop_id, p_idempotency_key, 'return.create', '{"__pending": true}'::jsonb)
+    ON CONFLICT (shop_id, key) DO NOTHING;
+
+    IF FOUND THEN
+      v_claimed := true;
+    ELSE
+      SELECT response INTO v_existing
+      FROM public.idempotency_keys
+      WHERE shop_id = p_shop_id AND key = p_idempotency_key;
+
+      IF v_existing IS NOT NULL AND COALESCE((v_existing->>'__pending')::boolean, false) = false THEN
+        RETURN v_existing;
+      END IF;
+      RAISE EXCEPTION 'Concurrent duplicate return request in progress for key %', p_idempotency_key;
+    END IF;
+  END IF;
+
+  -- Lock invoice row to serialize concurrent return attempts on the same invoice
+  SELECT * INTO v_invoice
+  FROM public.invoices
+  WHERE id = p_invoice_id AND shop_id = p_shop_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Invoice not found in shop';
+  END IF;
+
+  IF v_invoice.status IN ('cancelled', 'void') THEN
+    RAISE EXCEPTION 'Cannot process a return on a cancelled invoice';
+  END IF;
+
+  v_return_number := 'RET-' || to_char(now(), 'YYYYMMDD') || '-' || upper(substr(gen_random_uuid()::text, 1, 5));
+
+  INSERT INTO public.returns (
+    shop_id, customer_id, invoice_id, return_number, status,
+    settlement_type, restore_stock, total_amount, reason, created_by
+  ) VALUES (
+    p_shop_id,
+    v_invoice.customer_id,
+    v_invoice.id,
+    v_return_number,
+    COALESCE(p_status, 'accepted'),
+    COALESCE(p_settlement_type, 'advance'),
+    COALESCE(p_restore_stock, true),
+    0,
+    p_reason,
+    p_user_id
+  )
+  RETURNING id INTO v_return_id;
+
+  FOR v_req IN SELECT * FROM jsonb_array_elements(p_items)
+  LOOP
+    v_product_id := (v_req->>'productId')::uuid;
+    v_req_qty := (v_req->>'quantity')::numeric;
+
+    IF v_req_qty IS NULL OR v_req_qty <= 0 THEN
+      RAISE EXCEPTION 'Return quantity must be positive';
+    END IF;
+
+    SELECT * INTO v_orig_item
+    FROM public.invoice_items
+    WHERE invoice_id = v_invoice.id AND product_id = v_product_id
+    LIMIT 1;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Product % was not part of invoice %', v_product_id, v_invoice.invoice_number;
+    END IF;
+
+    SELECT COALESCE(SUM(ri.quantity), 0) INTO v_prior_returned
+    FROM public.return_items ri
+    JOIN public.returns r ON r.id = ri.return_id
+    WHERE r.shop_id = p_shop_id
+      AND r.invoice_id = v_invoice.id
+      AND r.status = 'accepted'
+      AND r.id <> v_return_id
+      AND ri.product_id = v_product_id;
+
+    v_max_returnable := round(v_orig_item.quantity - v_prior_returned, 3);
+    IF v_req_qty > v_max_returnable THEN
+      RAISE EXCEPTION 'Cannot return % of %; max returnable remaining is %', v_req_qty, v_orig_item.description, v_max_returnable;
+    END IF;
+
+    v_effective_unit := CASE WHEN v_orig_item.quantity > 0 THEN v_orig_item.line_total / v_orig_item.quantity ELSE v_orig_item.unit_price END;
+    v_line_total := round(v_effective_unit * v_req_qty, 2);
+    v_total_amount := round(v_total_amount + v_line_total, 2);
+
+    INSERT INTO public.return_items (
+      shop_id, return_id, product_id, product_name, quantity, unit_price, line_total
+    ) VALUES (
+      p_shop_id, v_return_id, v_product_id, v_orig_item.description, v_req_qty, round(v_effective_unit, 2), v_line_total
+    );
+
+    v_ret_items := v_ret_items || jsonb_build_object(
+      'product_id', v_product_id,
+      'product_name', v_orig_item.description,
+      'quantity', v_req_qty,
+      'unit_price', round(v_effective_unit, 2),
+      'line_total', v_line_total
+    );
+
+    IF COALESCE(p_status, 'accepted') = 'accepted' AND COALESCE(p_restore_stock, true) THEN
+      SELECT * INTO v_prod
+      FROM public.products
+      WHERE id = v_product_id AND shop_id = p_shop_id
+      FOR UPDATE;
+
+      IF FOUND THEN
+        v_next_stock := round(v_prod.stock_qty + v_req_qty, 3);
+        UPDATE public.products
+        SET stock_qty = v_next_stock, updated_at = now()
+        WHERE id = v_prod.id;
+
+        INSERT INTO public.stock_movements (
+          shop_id, product_id, movement_type, quantity_delta, balance_after, reference_type, reference_id, notes
+        ) VALUES (
+          p_shop_id, v_prod.id, 'return', v_req_qty, v_next_stock, 'return', v_return_id, 'Return ' || v_return_number
+        );
+      END IF;
+    END IF;
+  END LOOP;
+
+  UPDATE public.returns
+  SET total_amount = v_total_amount
+  WHERE id = v_return_id
+  RETURNING to_jsonb(returns.*) INTO v_ret_row;
+
+  IF COALESCE(p_status, 'accepted') = 'accepted' AND to_regclass('public.customer_ledger_entries') IS NOT NULL THEN
+    INSERT INTO public.customer_ledger_entries (
+      shop_id, customer_id, entry_date, entry_type, reference_type,
+      reference_id, reference_number, debit, credit, description, created_by
+    ) VALUES (
+      p_shop_id,
+      v_invoice.customer_id,
+      now(),
+      'return_credit',
+      'return',
+      v_return_id,
+      v_return_number,
+      0,
+      v_total_amount,
+      'Return ' || v_return_number || ' against ' || v_invoice.invoice_number,
+      p_user_id
+    );
+  END IF;
+
+  SELECT COALESCE(outstanding_balance, 0), COALESCE(advance_balance, 0)
+  INTO v_outstanding, v_advance
+  FROM public.customer_balances_v
+  WHERE shop_id = p_shop_id AND customer_id = v_invoice.customer_id;
+
+  v_result := jsonb_build_object(
+    'returnRecord', v_ret_row || jsonb_build_object('items', v_ret_items, 'invoice_number', v_invoice.invoice_number),
+    'customerOutstanding', COALESCE(v_outstanding, 0),
+    'customerAdvance', COALESCE(v_advance, 0)
+  );
+
+  IF v_claimed THEN
+    UPDATE public.idempotency_keys
+    SET response = v_result
+    WHERE shop_id = p_shop_id AND key = p_idempotency_key;
+  END IF;
+
+  RETURN v_result;
+END;
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 4. Strict Privilege Lock-down (Service Role Only)
 -- ----------------------------------------------------------------------------
 REVOKE ALL ON FUNCTION public.record_payment_tx(uuid, uuid, numeric, text, uuid, text, text)
   FROM PUBLIC, anon, authenticated;
@@ -444,4 +670,9 @@ GRANT EXECUTE ON FUNCTION public.record_payment_tx(uuid, uuid, numeric, text, uu
 REVOKE ALL ON FUNCTION public.correct_order_item_tx(uuid, uuid, uuid, numeric, text)
   FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.correct_order_item_tx(uuid, uuid, uuid, numeric, text)
+  TO service_role;
+
+REVOKE ALL ON FUNCTION public.create_product_return_tx(uuid, uuid, jsonb, text, boolean, text, text, text, uuid)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.create_product_return_tx(uuid, uuid, jsonb, text, boolean, text, text, text, uuid)
   TO service_role;

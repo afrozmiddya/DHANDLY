@@ -7,6 +7,7 @@ import {
   createCustomer,
   createOrderTransaction,
   createProduct,
+  listCustomers,
   listInvoices,
   listOrders,
   listPayments,
@@ -342,8 +343,15 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
     expect(sql).toContain("TO service_role");
     expect(sql).toContain("REVOKE ALL ON FUNCTION public.correct_order_item_tx");
     expect(sql).toContain("GRANT EXECUTE ON FUNCTION public.correct_order_item_tx");
+    expect(sql).toContain("REVOKE ALL ON FUNCTION public.create_product_return_tx");
+    expect(sql).toContain("GRANT EXECUTE ON FUNCTION public.create_product_return_tx");
     expect(sql).toContain("NOT public.is_shop_member(p_shop_id)");
     expect(sql).toContain("SET search_path = public");
+    expect(sql).toContain("advance_used");
+    expect(sql).not.toContain("advance_applied");
+    expect(sql).not.toContain("outstanding_amount");
+    expect(sql).toContain("quantity_delta");
+    expect(sql).not.toContain("change_qty");
   });
 
   it("11. Cross-shop access is rejected for payments, order corrections, and returns", async () => {
@@ -466,5 +474,93 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
     );
     expect(res.status).toBe("error");
     expect((await listProducts(TEST_SHOP.id))[0].stock_qty).toBe(90);
+  });
+
+  it("Phase 1.2 (2): strict order creation rejects questions/speculation/missing details and does NOT create stray customer", async () => {
+    await createProduct(TEST_SHOP.id, { name: "Basmati Rice", unit: "kg", price: 120, stockQty: 50 });
+
+    const badOrders = [
+      "Should New Ghost Buyer order 5 kg Basmati Rice?",
+      "Maybe New Ghost Buyer wants 5 kg Basmati Rice.",
+      "New Ghost Buyer Basmati Rice",
+      "New Ghost Buyer ordered Basmati Rice.", // missing quantity
+      "New Ghost Buyer ordered 5 kg.", // missing product
+    ];
+
+    for (const userMessage of badOrders) {
+      const res = await execOrderCreate(
+        { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage },
+        {
+          customerNameOrId: "New Ghost Buyer",
+          createCustomerIfMissing: true,
+          items: [{ productNameOrId: "Basmati Rice", quantity: 5 }],
+          paymentAmount: 0,
+        }
+      );
+      expect(res.status).toBe("needs_clarification");
+    }
+
+    // Critical: failed/ambiguous order must NOT have created "New Ghost Buyer"
+    const customers = await listCustomers(TEST_SHOP.id);
+    expect(customers.some((c) => c.name === "New Ghost Buyer")).toBe(false);
+    expect(await listOrders(TEST_SHOP.id)).toHaveLength(0);
+  });
+
+  it("Phase 1.2 (3): payment authorization handles multiple monetary amounts, owed amounts, invoices, and refunds", async () => {
+    const cust = await createCustomer(TEST_SHOP.id, { name: "Rahul Verma", phone: "9876500040" });
+    const prod = await createProduct(TEST_SHOP.id, { name: "Basmati Rice", unit: "kg", price: 100, stockQty: 50 });
+    await createOrderTransaction({
+      shopId: TEST_SHOP.id,
+      customerId: cust.id,
+      items: [{ productId: prod.id, quantity: 10 }],
+      paymentAmount: 0,
+    });
+
+    // Owed amount (200) must be rejected; received amount (500) must succeed
+    const owedAttempt = await execPaymentRecord(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Rahul Verma paid ₹500 but still owes ₹200." },
+      { customerNameOrId: cust.id, amount: 200, method: "cash" }
+    );
+    expect(owedAttempt.status).toBe("needs_clarification");
+
+    const paid500 = await execPaymentRecord(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Rahul Verma paid ₹500 but still owes ₹200." },
+      { customerNameOrId: cust.id, amount: 500, method: "cash" }
+    );
+    expect(paid500.status).toBe("success");
+
+    // Invoice total (500) must be rejected; received amount (300) must succeed
+    const invAttempt = await execPaymentRecord(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Rahul Verma's invoice is ₹500; he paid ₹300." },
+      { customerNameOrId: cust.id, amount: 500, method: "cash" }
+    );
+    expect(invAttempt.status).toBe("needs_clarification");
+
+    const paid300 = await execPaymentRecord(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Rahul Verma's invoice is ₹500; he paid ₹300." },
+      { customerNameOrId: cust.id, amount: 300, method: "cash" }
+    );
+    expect(paid300.status).toBe("success");
+
+    // Quantity (10 kg) must be rejected
+    const qtyAttempt = await execPaymentRecord(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Rahul Verma paid ₹100 for 10 kg rice." },
+      { customerNameOrId: cust.id, amount: 10, method: "cash" }
+    );
+    expect(qtyAttempt.status).toBe("needs_clarification");
+
+    // Future/speculative ("may pay ... tomorrow") must be rejected
+    const futureAttempt = await execPaymentRecord(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Rahul Verma may pay ₹500 tomorrow." },
+      { customerNameOrId: cust.id, amount: 500, method: "cash" }
+    );
+    expect(futureAttempt.status).toBe("needs_clarification");
+
+    // Mixed payment + refund must be rejected
+    const refundMixed = await execPaymentRecord(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Rahul Verma paid ₹500, but I refunded ₹200." },
+      { customerNameOrId: cust.id, amount: 500, method: "cash" }
+    );
+    expect(refundMixed.status).toBe("needs_clarification");
   });
 });

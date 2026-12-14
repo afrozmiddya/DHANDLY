@@ -1011,9 +1011,7 @@ export async function correctOrderItemQuantity(input: {
     order.total_amount = newTotal;
     order.updated_at = now;
 
-    const invoice = (ds.invoices.find((inv) => inv.order_id === order.id) || null) as
-      | (typeof ds.invoices[number] & { advance_applied?: number; outstanding_amount?: number })
-      | null;
+    const invoice = ds.invoices.find((inv) => inv.order_id === order.id) || null;
     const oldInvTotal = invoice ? invoice.total_amount : oldTotal;
     let newInvTotal = newTotal;
     if (invoice) {
@@ -1024,17 +1022,16 @@ export async function correctOrderItemQuantity(input: {
           : invoice.tax_amount;
       const newInvDiscount = Math.min(invoice.discount_amount, newSubtotal);
       const charges = invoice.additional_charges ?? 0;
-      const advApplied = invoice.advance_applied ?? 0;
+      const advUsed = invoice.advance_used ?? 0;
       newInvTotal = Math.max(
         Number((newSubtotal + newInvTax - newInvDiscount + charges).toFixed(2)),
         0
       );
-      const settled = invoice.paid_amount + advApplied;
+      const settled = invoice.paid_amount + advUsed;
       invoice.subtotal = newSubtotal;
       invoice.tax_amount = newInvTax;
       invoice.discount_amount = newInvDiscount;
       invoice.total_amount = newInvTotal;
-      invoice.outstanding_amount = Math.max(Number((newInvTotal - settled).toFixed(2)), 0);
       invoice.status =
         settled >= newInvTotal
           ? "paid"

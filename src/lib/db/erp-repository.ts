@@ -1143,6 +1143,44 @@ export async function createProductReturn(input: {
   }
 
   const db = getAdmin();
+  const { data: rpcData, error: rpcError } = await db.rpc("create_product_return_tx", {
+    p_shop_id: input.shopId,
+    p_invoice_id: input.invoiceId,
+    p_items: input.items,
+    p_settlement_type: settlementType,
+    p_restore_stock: restoreStock,
+    p_status: status,
+    p_reason: input.reason ?? null,
+    p_idempotency_key: input.idempotencyKey ?? null,
+    p_user_id: input.userId ?? null,
+  });
+
+  if (!rpcError && rpcData) {
+    const parsed = rpcData as {
+      returnRecord: ProductReturn;
+      customerOutstanding: number;
+      customerAdvance: number;
+    };
+    return {
+      returnRecord: { ...parsed.returnRecord, customer_name: customer.name },
+      customerOutstanding: Number(parsed.customerOutstanding ?? 0),
+      customerAdvance: Number(parsed.customerAdvance ?? 0),
+    };
+  }
+
+  const missingRpc =
+    rpcError?.code === "PGRST202" ||
+    rpcError?.message?.includes("create_product_return_tx");
+  if (rpcError && !missingRpc) {
+    if (rpcError.message.includes("not found")) {
+      throw new DhandlyError(rpcError.message, "NOT_FOUND");
+    }
+    if (rpcError.message.includes("max returnable") || rpcError.message.includes("cancelled")) {
+      throw new DhandlyError(rpcError.message, "CONFLICT");
+    }
+    throw new DhandlyError(rpcError.message, "VALIDATION");
+  }
+
   if (input.idempotencyKey) {
     const { data: existing } = await db
       .from("idempotency_keys")

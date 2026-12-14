@@ -320,45 +320,12 @@ export async function execOrderCreate(
       data: { candidates: ambiguous },
     };
   }
-  if (!customer) {
-    if (!args.createCustomerIfMissing) {
-      return {
-        tool: "order.create",
-        status: "needs_clarification",
-        summary: `Customer "${args.customerNameOrId}" does not exist yet. Should I create a new customer profile?`,
-      };
-    }
-    const created = await createCustomer(ctx.shop.id, { name: args.customerNameOrId });
-    customer = { ...created, total_billed: 0, total_paid: 0, outstanding_balance: 0 };
-  }
-
-  const allCustomers = await listCustomers(ctx.shop.id);
-  const orderAuth = validateOrderAuthorization({
-    userMessage: ctx.userMessage,
-    customer,
-    allCustomers,
-  });
-  if (!orderAuth.ok) {
+  if (!customer && !args.createCustomerIfMissing) {
     return {
       tool: "order.create",
       status: "needs_clarification",
-      summary: orderAuth.reason || "Order requires explicit customer and intent confirmation.",
+      summary: `Customer "${args.customerNameOrId}" does not exist yet. Should I create a new customer profile?`,
     };
-  }
-  if (args.paymentAmount > 0) {
-    const payAuth = validatePaymentAuthorization({
-      userMessage: ctx.userMessage,
-      customer,
-      allCustomers,
-      amount: args.paymentAmount,
-    });
-    if (!payAuth.ok) {
-      return {
-        tool: "order.create",
-        status: "needs_clarification",
-        summary: payAuth.reason || "Payment amount in order requires explicit confirmation.",
-      };
-    }
   }
 
   const resolvedItems: Array<{ productId: string; quantity: number; name: string }> = [];
@@ -384,6 +351,46 @@ export async function execOrderCreate(
       quantity: item.quantity,
       name: prodRes.match.name,
     });
+  }
+
+  const allCustomers = await listCustomers(ctx.shop.id);
+  const authTarget = customer ?? {
+    id: "pending-new-customer",
+    name: args.customerNameOrId,
+    phone: null,
+  };
+  const orderAuth = validateOrderAuthorization({
+    userMessage: ctx.userMessage,
+    customer: authTarget,
+    allCustomers,
+    items: resolvedItems.map((i) => ({ productName: i.name, quantity: i.quantity })),
+  });
+  if (!orderAuth.ok) {
+    return {
+      tool: "order.create",
+      status: "needs_clarification",
+      summary: orderAuth.reason || "Order requires explicit customer, product, quantity, and intent confirmation.",
+    };
+  }
+  if (args.paymentAmount > 0) {
+    const payAuth = validatePaymentAuthorization({
+      userMessage: ctx.userMessage,
+      customer: authTarget,
+      allCustomers,
+      amount: args.paymentAmount,
+    });
+    if (!payAuth.ok) {
+      return {
+        tool: "order.create",
+        status: "needs_clarification",
+        summary: payAuth.reason || "Payment amount in order requires explicit confirmation.",
+      };
+    }
+  }
+
+  if (!customer) {
+    const created = await createCustomer(ctx.shop.id, { name: args.customerNameOrId });
+    customer = { ...created, total_billed: 0, total_paid: 0, outstanding_balance: 0 };
   }
 
   try {
