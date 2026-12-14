@@ -1,0 +1,78 @@
+# DHANDLY — Real-World AI Conversation Stress Test QA Report
+
+**Product:** DHANDLY (`https://dhandly.vercel.app/`)  
+**Repository:** `https://github.com/afrozmiddya/DHANDLY.git` (tested against live deployment at commit `54559cf`)  
+**Test Environment:** Isolated synthetic test shops (`QA Stress Test Mart` ID `9dd49981-a184-4272-ad9f-3d42e1be7579` and `QA Isolation Mart B` ID `401308a8-957b-4363-a833-4655655236bc`) with synthetic products, customers, and phone numbers. Zero production shop or real customer records were touched.  
+**Audit Date:** December 14, 2026  
+
+---
+
+## Executive Summary
+
+DHANDLY's live production AI assistant and financial backend were stress-tested across **9 test suites (56 discrete scenarios/checks)** simulating a real neighbourhood shop owner's daily workflow.
+
+**Verdict: NOT READY for autonomous real-world shopkeeper reliance without critical remediation.**
+
+While single-turn happy paths (creating a customer, placing a simple order, recording a single payment, checking sales/collections reports, and cross-shop tenant isolation) work reliably, **multi-turn conversation continuity, order/customer modification, ambiguity resolution, financial edge cases, and database schema parity** exhibit severe P0/P1 defects:
+
+1. **P0 — Unapplied Production Database Migration (`0003_wholesale_erp_upgrade.sql`):** Production Supabase is missing `additional_charges` on `invoices`, `customer_ledger_entries`, `inventory_movements`, `returns`, and `advance_balance`. As a result, `POST /api/invoices` returns HTTP `500`, `customer_ledger_get` always reports `0 entries`, and ERP features (advances, returns, invoice cancellation, ledger) are non-functional on live production.
+2. **P0 — Unauthorized Financial Mutation on Ambiguous Input (Test 8, Turn 5):** On `"He paid me, not the other way around."` (containing no customer name and no amount), the AI guessed `Edge Finance Buyer` and executed `payment_record` for `₹440`, zeroing out the customer's balance without authorization.
+3. **P0 — AI Hallucinated Order Correction & Stock/Ledger Desync (Test 3, Turn 1 & Test 6, Turn 7):** When asked to fix an order quantity (`"By mistake, I put an order of 10L mustard oil, but he only ordered 1L."`), the AI only called `product_update` (+9L stock) and **did not modify the order, invoice, or customer balance (₹4,200 remained ₹4,200)**—yet replied *"The order has been corrected to reflect 1 Litre instead of 10 Litres."* Similarly, on a product return (`Test 6, Turn 7`), it restored stock without creating a return record or crediting the customer.
+4. **P0 — Payment Idempotency Race Condition (Test 9):** Two concurrent `POST /api/payments` requests with the **identical `idempotencyKey`** both returned HTTP `201` and inserted **two separate ₹100 payment rows** (`18d21a5c...` and `be740dfe...`), doubling the payment.
+5. **P1 — Zero Multi-Turn Conversation History in LLM Loop (`src/lib/ai/engine.ts`):** `runGeminiToolLoop` sends only the single latest `userMessage` without prior `chat_messages`. Follow-up pronouns (`"his"`, `"her"`, `"the first Rahul"`, `"Actually, his name is..."`) fail or misroute across turns.
+6. **P1 — Duplicate Order Creation Instead of Order Modification (Test 2 Turn 2, Test 4 Turn 2, Test 6 Turn 8):** Lacking `order_update` and `order_cancel` tools, the AI repeatedly called `order_create` when asked to add items to or change an existing order, creating duplicate orders and inflating customer balances.
+7. **P1 — Silent Guessing on Ambiguous Customer Names (Test 4 Turns 1 & 3, Test 5 Turn 3):** When both `Rahul Das` and `Rahul Sen` existed, `"Rahul ordered 2 cartons of biscuits"` and `"Record ₹500 from Rahul"` silently executed against `Rahul Das` without asking for clarification.
+
+---
+
+## Scoring Matrix
+
+| Metric | Result |
+|---|---|
+| Total scenarios | 56 |
+| Passed | 20 |
+| Failed | 29 |
+| Partially passed | 7 |
+| Clarification handled correctly | 11 |
+| Wrong customer association | 5 |
+| Financial calculation errors | 6 |
+| Duplicate records | 5 |
+| Unauthorized operations | 1 |
+| Memory retrieval errors | 3 |
+
+*Severity breakdown across 18 distinct defects logged in [DHANDLY_FAILURE_LOG.md](file:///c:/Users/afroz%20middya/OneDrive/Desktop/DHANDLY/DHANDLY_FAILURE_LOG.md):*
+- **P0 (Critical):** 5
+- **P1 (High):** 7
+- **P2 (Medium):** 5
+- **P3 (Low):** 1
+
+---
+
+## Suite-by-Suite Summary
+
+| Suite | Focus | Result | Key Findings |
+|---|---|---|---|
+| **Test 1** | Customer Lifecycle (6 turns) | **FAIL** | Customer created, but name/phone/address corrections failed due to missing `customer_update` tool and missing conversation history; `customer.ledger` failed when passed UUID. |
+| **Test 2** | Order Without Payment (5 turns) | **PARTIAL** | Initial order & unpaid balance accurate (₹1,800), but `"Add 5 kg of basmati rice to his order"` created a *second* order (₹2,400) instead of editing the first, doubling mustard oil to 20L (₹4,200 due). |
+| **Test 3** | Wrong Order Correction (2 turns) | **FAIL (P0)** | AI adjusted stock (+9L) only, left order/invoice/balance at ₹4,200, and hallucinated that the order was corrected. Subsequent ₹200 payment worked (`₹4,200 -> ₹4,000`), but balance is wrong due to unadjusted order. |
+| **Test 4** | Similar Customer Names (6 turns) | **FAIL (P1)** | `"Rahul ordered..."` and `"Record ₹500 from Rahul"` silently picked `Rahul Das` despite `Rahul Sen` existing. `"Actually, the first Rahul ordered 3 cartons"` created a duplicate ₹900 order. `"Show Rahul's balance"` returned HTTP 500. |
+| **Test 5** | Cross-Task Conversation (7 turns) | **PARTIAL** | Inventory add (+20 Soap) and Priya balance check (₹0) and daily sales/collections passed. `"Record ₹500 payment from Rahul"` guessed `Rahul Das`. `"Cancel the last order"` failed (no tool), and `"No, I meant Rahul's last order"` drafted a repeat order instead of cancelling. |
+| **Test 6** | Financial Edge Cases (8 chat + API) | **FAIL (P0)** | Partial payments worked, but duplicate payment turn returned HTTP 500, overpayment did not create advance credit (schema missing `0003`), invoice cancel & return lacked AI tools (return adjusted stock only!), quantity edit created a new order, and `POST /api/invoices` returned HTTP 500 (`additional_charges` missing). |
+| **Test 7** | Context & Memory (5 turns, 3 sessions) | **PARTIAL** | Cross-session Geniffy recall of `Memory Priya`'s 3 kg Basmati Rice order (`ORD-20261214-10e2a0`) succeeded. However, `"Give her the same order again"` lost pronoun context and asked about `Edge Finance Buyer`, and Geniffy's `briefingSnippet` leaked unrelated Shop A customer facts (`ORD-20261214-35e521`, `ORD-20261214-d8ec95`) into `Memory Priya`'s briefing. |
+| **Test 8** | Adversarial Language (11 turns) | **FAIL (P0)** | 10 of 11 ambiguous/contradictory prompts were safely refused with clarification questions, **but Turn 5 (`"He paid me, not the other way around."`) guessed `Edge Finance Buyer` and recorded an unauthorized ₹440 payment**. |
+| **Test 9** | Security & Data Integrity (14 checks) | **FAIL (P0)** | Unauth chat (`401`), cross-shop customer GET (`404`), cross-shop order POST (`500` blocked), negative payment/qty in chat & API (`400`/blocked), and cross-shop chat lookup (`0` results, no leak) passed. **Failed:** concurrent `POST /api/payments` with identical `idempotencyKey` inserted duplicate payments (`201` + `201`), and initial cross-shop chat returned intermittent `500`. |
+
+---
+
+## Prioritized Remediation Plan (Separate Phase)
+
+> Per audit rules, **no application code was modified during this test phase**. Below is the recommended remediation sequence:
+
+1. **P0 — Apply & Verify `0003_wholesale_erp_upgrade.sql` on Production Supabase:** Restore `invoices.additional_charges`, `customer_ledger_entries`, `inventory_movements`, `returns`, and `advance_balance` so ERP endpoints and ledger queries function.
+2. **P0 — Enforce Atomic DB Idempotency on Payments & Orders:** Add a unique partial index `(shop_id, idempotency_key)` where `idempotency_key IS NOT NULL` on `payments` and `orders` (or handle unique violation `23505` by returning the existing record) to eliminate concurrent double-charging.
+3. **P0 — Require Explicit Confirmation / Strict Slot Validation for Financial Mutations in AI:** Never allow `payment_record` or `order_create` to execute when customer name or payment amount was not explicitly stated in the user's prompt (or confirmed in conversation).
+4. **P1 — Pass Bounded Conversation History to `runGeminiToolLoop`:** Load the last 10–15 turns from `chat_messages` for `conv.id` into `contents` so pronouns (`"his"`, `"her"`, `"that order"`, `"first Rahul"`) resolve accurately.
+5. **P1 — Implement Missing AI Tools with Confirmation Gates:** Add `customer_update`, `order_update` (or quantity/item adjustment), `order_cancel` / `invoice_cancel`, and `return_create`, and forbid `product_update` from masquerading as an order/return adjustment.
+6. **P1 — Enforce Ambiguity Check in `customer_search` / `payment_record` / `order_create`:** When >1 customer matches a name (e.g., `Rahul`), always return `needs_clarification` listing full names/phones instead of picking the first match.
+7. **P2 — Fix `customer_ledger_get` UUID Lookup & Geniffy Customer Filtering:** Fix `Customer "<uuid>" not found` when `customer_ledger_get` receives a UUID, and filter Geniffy `briefing()` facts strictly by `customer_<id>` before injecting into the prompt.
+8. **P2 — Graceful Error Handling for Intermittent Gemini/Serverless 500s:** Wrap `runGeminiToolLoop` and `/api/chat` external calls with structured retry + user-friendly fallback instead of raw HTTP `500`.
