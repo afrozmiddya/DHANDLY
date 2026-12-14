@@ -128,12 +128,15 @@ export async function retrieveScopedMemory(
     }
 
     if (!rawText.trim() && space.context) {
-      rawText = String(
+      const ctxText = String(
         (await space.context(cueText, {
           limit: 6,
           labels: projectLabel ? { project: projectLabel } : undefined,
         })) || ""
       );
+      if (!ctxText.includes("There is nothing stored about this yet")) {
+        rawText = ctxText;
+      }
     }
 
     const scopedText = filterScopedMemories(rawText, params.customerId);

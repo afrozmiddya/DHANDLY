@@ -1,5 +1,4 @@
 import { generateText, tool } from "ai";
-import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
 import { z } from "zod";
 import { getEnv, getIntegrationStatus } from "@/lib/env";
@@ -40,19 +39,314 @@ import {
 } from "@/lib/ai/tools";
 import type { ChatTurnResponse, ExecutedAction, Shop } from "@/lib/types";
 
-function getLanguageModel() {
-  const status = getIntegrationStatus();
-  const env = getEnv();
+interface GeminiPart {
+  text?: string;
+  functionCall?: { name: string; args?: Record<string, unknown> };
+  functionResponse?: { name: string; response: unknown };
+  thoughtSignature?: string;
+}
 
-  if (status.aiProvider === "google") {
-    const google = createGoogleGenerativeAI({ apiKey: env.geminiApiKey });
-    return google(env.aiModel || "gemini-2.5-flash");
+interface GeminiContent {
+  role: "user" | "model";
+  parts: GeminiPart[];
+}
+
+const GEMINI_FUNCTION_DECLARATIONS = [
+  {
+    name: "customer_search",
+    description: "Search for existing customers by name or phone.",
+    parameters: {
+      type: "OBJECT",
+      properties: { query: { type: "STRING", description: "Customer name or phone" } },
+      required: ["query"],
+    },
+  },
+  {
+    name: "customer_create",
+    description: "Create a new customer profile.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        name: { type: "STRING" },
+        phone: { type: "STRING" },
+        address: { type: "STRING" },
+        notes: { type: "STRING" },
+      },
+      required: ["name"],
+    },
+  },
+  {
+    name: "product_search",
+    description: "Search products in the shop catalogue.",
+    parameters: {
+      type: "OBJECT",
+      properties: { query: { type: "STRING" } },
+      required: ["query"],
+    },
+  },
+  {
+    name: "product_create",
+    description: "Add a new product to the shop catalogue.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        name: { type: "STRING" },
+        unit: { type: "STRING" },
+        price: { type: "NUMBER" },
+        stockQty: { type: "NUMBER" },
+        lowStockThreshold: { type: "NUMBER" },
+      },
+      required: ["name", "price"],
+    },
+  },
+  {
+    name: "product_update",
+    description: "Update a product price or add/adjust stock.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        productNameOrId: { type: "STRING" },
+        price: { type: "NUMBER" },
+        addStock: { type: "NUMBER" },
+        notes: { type: "STRING" },
+      },
+      required: ["productNameOrId"],
+    },
+  },
+  {
+    name: "order_create",
+    description: "Create a confirmed order, generate invoice, deduct stock, and optionally record payment.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        customerNameOrId: { type: "STRING" },
+        createCustomerIfMissing: { type: "BOOLEAN" },
+        items: {
+          type: "ARRAY",
+          items: {
+            type: "OBJECT",
+            properties: {
+              productNameOrId: { type: "STRING" },
+              quantity: { type: "NUMBER" },
+            },
+            required: ["productNameOrId", "quantity"],
+          },
+        },
+        paymentAmount: { type: "NUMBER" },
+        paymentMethod: { type: "STRING", enum: ["cash", "upi", "bank_transfer", "card", "other"] },
+        deliveryDate: { type: "STRING" },
+        notes: { type: "STRING" },
+      },
+      required: ["customerNameOrId", "items"],
+    },
+  },
+  {
+    name: "order_repeat",
+    description: "Reconstruct a customer's previous order (plus any additional items) using Geniffy memory and PostgreSQL.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        customerNameOrId: { type: "STRING" },
+        additionalItems: {
+          type: "ARRAY",
+          items: {
+            type: "OBJECT",
+            properties: {
+              productNameOrId: { type: "STRING" },
+              quantity: { type: "NUMBER" },
+            },
+            required: ["productNameOrId", "quantity"],
+          },
+        },
+        confirmExecute: { type: "BOOLEAN" },
+        paymentAmount: { type: "NUMBER" },
+        paymentMethod: { type: "STRING", enum: ["cash", "upi", "bank_transfer", "card", "other"] },
+      },
+      required: ["customerNameOrId"],
+    },
+  },
+  {
+    name: "payment_record",
+    description: "Record a customer payment and update open invoices and Geniffy memory.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        customerNameOrId: { type: "STRING" },
+        amount: { type: "NUMBER" },
+        method: { type: "STRING", enum: ["cash", "upi", "bank_transfer", "card", "other"] },
+        notes: { type: "STRING" },
+      },
+      required: ["customerNameOrId", "amount"],
+    },
+  },
+  {
+    name: "expense_create",
+    description: "Record a business expense.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        category: { type: "STRING" },
+        description: { type: "STRING" },
+        amount: { type: "NUMBER" },
+        paymentMethod: { type: "STRING" },
+      },
+      required: ["description", "amount"],
+    },
+  },
+  {
+    name: "inventory_get",
+    description: "Get current inventory levels and low-stock alerts.",
+    parameters: { type: "OBJECT", properties: {} },
+  },
+  {
+    name: "report_dues",
+    description: "Get all customers with pending outstanding payments.",
+    parameters: { type: "OBJECT", properties: {} },
+  },
+  {
+    name: "report_sales",
+    description: "Get today's sales and payments summary.",
+    parameters: { type: "OBJECT", properties: {} },
+  },
+  {
+    name: "report_daily_deliveries",
+    description: "Get today's pending deliveries list.",
+    parameters: { type: "OBJECT", properties: {} },
+  },
+  {
+    name: "report_daily_collections",
+    description: "Get today's payment collection list.",
+    parameters: { type: "OBJECT", properties: {} },
+  },
+  {
+    name: "reminder_draft",
+    description: "Draft a polite payment reminder message for a customer with dues.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        customerNameOrId: { type: "STRING" },
+        tone: { type: "STRING", enum: ["polite", "firm", "friendly"] },
+      },
+      required: ["customerNameOrId"],
+    },
+  },
+];
+
+async function executeNamedTool(
+  name: string,
+  args: Record<string, unknown>,
+  ctx: ToolExecutionContext
+): Promise<ExecutedAction> {
+  switch (name) {
+    case "customer_search":
+      return execCustomerSearch(ctx, args);
+    case "customer_create":
+      return execCustomerCreate(ctx, args);
+    case "product_search":
+      return execProductSearch(ctx, args);
+    case "product_create":
+      return execProductCreate(ctx, args);
+    case "product_update":
+      return execProductUpdate(ctx, args);
+    case "order_create":
+      return execOrderCreate(ctx, args);
+    case "order_repeat":
+      return execOrderRepeat(ctx, args);
+    case "payment_record":
+      return execPaymentRecord(ctx, args);
+    case "expense_create":
+      return execExpenseCreate(ctx, args);
+    case "inventory_get":
+      return execInventoryGet(ctx);
+    case "report_dues":
+      return execReportDues(ctx);
+    case "report_sales":
+      return execReportSales(ctx);
+    case "report_daily_deliveries":
+      return execReportDailyDeliveries(ctx);
+    case "report_daily_collections":
+      return execReportDailyCollections(ctx);
+    case "reminder_draft":
+      return execReminderDraft(ctx, args);
+    default:
+      return { tool: name, status: "error", summary: `Unknown tool: ${name}` };
   }
-  if (status.aiProvider === "openai") {
-    const openai = createOpenAI({ apiKey: env.openaiApiKey });
-    return openai(env.aiModel || "gpt-4o-mini");
+}
+
+async function runGeminiToolLoop(params: {
+  apiKey: string;
+  model: string;
+  systemPrompt: string;
+  userMessage: string;
+  toolCtx: ToolExecutionContext;
+  actions: ExecutedAction[];
+}): Promise<string> {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${params.model}:generateContent?key=${params.apiKey}`;
+  const contents: GeminiContent[] = [{ role: "user", parts: [{ text: params.userMessage }] }];
+
+  for (let step = 0; step < 6; step += 1) {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: params.systemPrompt }] },
+        contents,
+        tools: [{ functionDeclarations: GEMINI_FUNCTION_DECLARATIONS }],
+      }),
+    });
+
+    const json = (await res.json()) as {
+      error?: { message?: string };
+      candidates?: Array<{ content?: GeminiContent }>;
+    };
+
+    if (!res.ok || json.error) {
+      throw new Error(json.error?.message || `Gemini API error (${res.status})`);
+    }
+
+    const modelContent = json.candidates?.[0]?.content;
+    if (!modelContent?.parts) {
+      break;
+    }
+
+    // Preserve full modelContent (including thoughtSignature) for multi-turn tool calling
+    contents.push(modelContent);
+
+    const functionCalls = modelContent.parts.filter((p) => p.functionCall);
+    if (functionCalls.length === 0) {
+      const text = modelContent.parts
+        .map((p) => p.text || "")
+        .join("")
+        .trim();
+      return text;
+    }
+
+    const responseParts: GeminiPart[] = [];
+    for (const part of functionCalls) {
+      const fc = part.functionCall!;
+      let actionResult: ExecutedAction;
+      try {
+        actionResult = await executeNamedTool(fc.name, fc.args || {}, params.toolCtx);
+      } catch (err) {
+        actionResult = {
+          tool: fc.name,
+          status: "error",
+          summary: err instanceof Error ? err.message : "Tool execution failed",
+        };
+      }
+      params.actions.push(actionResult);
+      responseParts.push({
+        functionResponse: {
+          name: fc.name,
+          response: actionResult,
+        },
+      });
+    }
+
+    contents.push({ role: "user", parts: responseParts });
   }
-  return null;
+
+  return params.actions.map((a) => a.summary).join("\n") || "Done.";
 }
 
 async function detectCustomerFromMessage(shopId: string, message: string) {
@@ -70,7 +364,6 @@ export async function runBusinessAssistantTurn(params: {
   const conv = await getOrCreateConversation(params.shop.id, params.userId, params.conversationId);
   await appendChatMessage(params.shop.id, conv.id, "user", params.message);
 
-  // 1. Identify customer if mentioned & retrieve customer-scoped Geniffy memory
   const matchedCustomer = await detectCustomerFromMessage(params.shop.id, params.message);
   const memory = await retrieveScopedMemory({
     shopId: params.shop.id,
@@ -80,8 +373,10 @@ export async function runBusinessAssistantTurn(params: {
     query: params.message,
   });
 
-  const model = getLanguageModel();
-  if (!model) {
+  const status = getIntegrationStatus();
+  const env = getEnv();
+
+  if (!status.aiConfigured) {
     const errReply =
       "AI model provider is not configured. Add GEMINI_API_KEY (or OPENAI_API_KEY) to .env.local to enable natural-language business execution. Your structured modules and database remain active.";
     await appendChatMessage(params.shop.id, conv.id, "assistant", errReply);
@@ -141,97 +436,110 @@ export async function runBusinessAssistantTurn(params: {
       : `Geniffy Memory Status: ${memory.error || "No prior memory found for this query."}`,
   ].join("\n\n");
 
-  const runTool = async (fn: () => Promise<ExecutedAction>) => {
-    const res = await fn();
-    actions.push(res);
-    return res;
-  };
+  let replyText = "";
 
-  const result = await generateText({
-    model,
-    system: systemPrompt,
-    prompt: params.message,
-    maxSteps: 6,
-    tools: {
-      customer_search: tool({
-        description: "Search for existing customers by name or phone.",
-        parameters: CustomerSearchSchema,
-        execute: async (args) => runTool(() => execCustomerSearch(toolCtx, args)),
-      }),
-      customer_create: tool({
-        description: "Create a new customer profile.",
-        parameters: CustomerCreateSchema,
-        execute: async (args) => runTool(() => execCustomerCreate(toolCtx, args)),
-      }),
-      product_search: tool({
-        description: "Search products in the shop catalogue.",
-        parameters: ProductSearchSchema,
-        execute: async (args) => runTool(() => execProductSearch(toolCtx, args)),
-      }),
-      product_create: tool({
-        description: "Add a new product to the shop catalogue.",
-        parameters: ProductCreateSchema,
-        execute: async (args) => runTool(() => execProductCreate(toolCtx, args)),
-      }),
-      product_update: tool({
-        description: "Update a product's price or add/adjust stock.",
-        parameters: ProductUpdateSchema,
-        execute: async (args) => runTool(() => execProductUpdate(toolCtx, args)),
-      }),
-      order_create: tool({
-        description: "Create a confirmed order, generate invoice, deduct stock, and optionally record payment.",
-        parameters: OrderCreateSchema,
-        execute: async (args) => runTool(() => execOrderCreate(toolCtx, args)),
-      }),
-      order_repeat: tool({
-        description: "Reconstruct a customer's previous order (plus any additional items) using Geniffy memory and PostgreSQL.",
-        parameters: OrderRepeatSchema,
-        execute: async (args) => runTool(() => execOrderRepeat(toolCtx, args)),
-      }),
-      payment_record: tool({
-        description: "Record a customer payment and update open invoices and Geniffy memory.",
-        parameters: PaymentRecordSchema,
-        execute: async (args) => runTool(() => execPaymentRecord(toolCtx, args)),
-      }),
-      expense_create: tool({
-        description: "Record a business expense.",
-        parameters: ExpenseCreateSchema,
-        execute: async (args) => runTool(() => execExpenseCreate(toolCtx, args)),
-      }),
-      inventory_get: tool({
-        description: "Get current inventory levels and low-stock alerts.",
-        parameters: z.object({}),
-        execute: async () => runTool(() => execInventoryGet(toolCtx)),
-      }),
-      report_dues: tool({
-        description: "Get all customers with pending outstanding payments.",
-        parameters: z.object({}),
-        execute: async () => runTool(() => execReportDues(toolCtx)),
-      }),
-      report_sales: tool({
-        description: "Get today's sales and payments summary.",
-        parameters: z.object({}),
-        execute: async () => runTool(() => execReportSales(toolCtx)),
-      }),
-      report_daily_deliveries: tool({
-        description: "Get today's pending deliveries list.",
-        parameters: z.object({}),
-        execute: async () => runTool(() => execReportDailyDeliveries(toolCtx)),
-      }),
-      report_daily_collections: tool({
-        description: "Get today's payment collection list.",
-        parameters: z.object({}),
-        execute: async () => runTool(() => execReportDailyCollections(toolCtx)),
-      }),
-      reminder_draft: tool({
-        description: "Draft a polite payment reminder message for a customer with dues.",
-        parameters: ReminderDraftSchema,
-        execute: async (args) => runTool(() => execReminderDraft(toolCtx, args)),
-      }),
-    },
-  });
+  if (status.aiProvider === "google") {
+    replyText = await runGeminiToolLoop({
+      apiKey: env.geminiApiKey,
+      model: env.aiModel || "gemini-3.5-flash-lite",
+      systemPrompt,
+      userMessage: params.message,
+      toolCtx,
+      actions,
+    });
+  } else {
+    const openai = createOpenAI({ apiKey: env.openaiApiKey });
+    const runTool = async (fn: () => Promise<ExecutedAction>) => {
+      const res = await fn();
+      actions.push(res);
+      return res;
+    };
+    const result = await generateText({
+      model: openai(env.aiModel || "gpt-4o-mini"),
+      system: systemPrompt,
+      prompt: params.message,
+      maxSteps: 6,
+      tools: {
+        customer_search: tool({
+          description: "Search for existing customers by name or phone.",
+          parameters: CustomerSearchSchema,
+          execute: async (args) => runTool(() => execCustomerSearch(toolCtx, args)),
+        }),
+        customer_create: tool({
+          description: "Create a new customer profile.",
+          parameters: CustomerCreateSchema,
+          execute: async (args) => runTool(() => execCustomerCreate(toolCtx, args)),
+        }),
+        product_search: tool({
+          description: "Search products in the shop catalogue.",
+          parameters: ProductSearchSchema,
+          execute: async (args) => runTool(() => execProductSearch(toolCtx, args)),
+        }),
+        product_create: tool({
+          description: "Add a new product to the shop catalogue.",
+          parameters: ProductCreateSchema,
+          execute: async (args) => runTool(() => execProductCreate(toolCtx, args)),
+        }),
+        product_update: tool({
+          description: "Update a product's price or add/adjust stock.",
+          parameters: ProductUpdateSchema,
+          execute: async (args) => runTool(() => execProductUpdate(toolCtx, args)),
+        }),
+        order_create: tool({
+          description: "Create a confirmed order, generate invoice, deduct stock, and optionally record payment.",
+          parameters: OrderCreateSchema,
+          execute: async (args) => runTool(() => execOrderCreate(toolCtx, args)),
+        }),
+        order_repeat: tool({
+          description: "Reconstruct a customer's previous order (plus any additional items) using Geniffy memory and PostgreSQL.",
+          parameters: OrderRepeatSchema,
+          execute: async (args) => runTool(() => execOrderRepeat(toolCtx, args)),
+        }),
+        payment_record: tool({
+          description: "Record a customer payment and update open invoices and Geniffy memory.",
+          parameters: PaymentRecordSchema,
+          execute: async (args) => runTool(() => execPaymentRecord(toolCtx, args)),
+        }),
+        expense_create: tool({
+          description: "Record a business expense.",
+          parameters: ExpenseCreateSchema,
+          execute: async (args) => runTool(() => execExpenseCreate(toolCtx, args)),
+        }),
+        inventory_get: tool({
+          description: "Get current inventory levels and low-stock alerts.",
+          parameters: z.object({}),
+          execute: async () => runTool(() => execInventoryGet(toolCtx)),
+        }),
+        report_dues: tool({
+          description: "Get all customers with pending outstanding payments.",
+          parameters: z.object({}),
+          execute: async () => runTool(() => execReportDues(toolCtx)),
+        }),
+        report_sales: tool({
+          description: "Get today's sales and payments summary.",
+          parameters: z.object({}),
+          execute: async () => runTool(() => execReportSales(toolCtx)),
+        }),
+        report_daily_deliveries: tool({
+          description: "Get today's pending deliveries list.",
+          parameters: z.object({}),
+          execute: async () => runTool(() => execReportDailyDeliveries(toolCtx)),
+        }),
+        report_daily_collections: tool({
+          description: "Get today's payment collection list.",
+          parameters: z.object({}),
+          execute: async () => runTool(() => execReportDailyCollections(toolCtx)),
+        }),
+        reminder_draft: tool({
+          description: "Draft a polite payment reminder message for a customer with dues.",
+          parameters: ReminderDraftSchema,
+          execute: async (args) => runTool(() => execReminderDraft(toolCtx, args)),
+        }),
+      },
+    });
+    replyText = result.text || actions.map((a) => a.summary).join("\n") || "Done.";
+  }
 
-  const replyText = result.text || actions.map((a) => a.summary).join("\n") || "Done.";
   await appendChatMessage(params.shop.id, conv.id, "assistant", replyText, actions);
 
   const pendingAction = actions.find((a) => a.status === "needs_confirmation");

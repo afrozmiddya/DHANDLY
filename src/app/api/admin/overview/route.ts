@@ -136,7 +136,7 @@ export async function GET() {
         aiProvider: {
           configured: status.aiConfigured,
           provider: status.aiProvider,
-          model: env.aiModel || (status.aiProvider === "google" ? "gemini-2.5-flash" : "gpt-4o-mini"),
+          model: env.aiModel || (status.aiProvider === "google" ? "gemini-3.5-flash-lite" : "gpt-4o-mini"),
         },
       },
       activityLogs,
