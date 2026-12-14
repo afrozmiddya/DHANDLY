@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
   correctOrderItemQuantity,
@@ -40,6 +41,7 @@ import type { ExecutedAction, Shop } from "@/lib/types";
 export interface ToolExecutionContext {
   shop: Shop;
   userId: string;
+  conversationId?: string;
   userMessage?: string;
   onMemorySaved?: () => void;
   onMemoryCorrected?: () => void;
@@ -147,6 +149,7 @@ export const ReturnCreateSchema = z.object({
   quantity: z.number().positive(),
   refundMode: z.enum(["credit_ledger", "cash_refund", "advance"]).default("credit_ledger"),
   reason: z.string().optional(),
+  idempotencyKey: z.string().optional(),
 });
 
 async function resolveCustomer(shopId: string, nameOrId: string) {
@@ -1075,6 +1078,22 @@ export async function execReturnCreate(
 
     const settlementType =
       args.refundMode === "cash_refund" ? "cash" : "advance";
+    const stableIdempotencyKey =
+      args.idempotencyKey ||
+      `ret-${createHash("sha256")
+        .update(
+          [
+            ctx.shop.id,
+            ctx.conversationId || "no-conv",
+            targetInv.id,
+            prodRes.match.id,
+            args.quantity,
+            settlementType,
+            (ctx.userMessage || "").trim().toLowerCase(),
+          ].join("|")
+        )
+        .digest("hex")
+        .slice(0, 32)}`;
     const retRes = await createProductReturn({
       shopId: ctx.shop.id,
       invoiceId: targetInv.id,
@@ -1082,6 +1101,7 @@ export async function execReturnCreate(
       restoreStock: true,
       reason: args.reason || "Customer product return via chat",
       items: [{ productId: prodRes.match.id, quantity: args.quantity }],
+      idempotencyKey: stableIdempotencyKey,
     });
 
     return {

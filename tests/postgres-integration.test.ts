@@ -1,0 +1,293 @@
+import fs from "node:fs";
+import path from "node:path";
+import { beforeAll, describe, expect, it } from "vitest";
+import { PGlite } from "@electric-sql/pglite";
+
+let pg: PGlite;
+let pgVersion = "";
+
+const SHOP_A = "11111111-1111-4111-8111-111111111111";
+const SHOP_B = "22222222-2222-4222-8222-222222222222";
+const OWNER_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const OWNER_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+async function execMigrationFile(fileName: string) {
+  let sql = fs.readFileSync(path.join(process.cwd(), "supabase/migrations", fileName), "utf8");
+  // PGlite natively provides gen_random_uuid() without the pgcrypto contrib extension
+  sql = sql.replace(/CREATE EXTENSION IF NOT EXISTS\s+"?pgcrypto"?\s*;/gi, "");
+  await pg.exec(sql);
+}
+
+describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", () => {
+  beforeAll(async () => {
+    pg = new PGlite();
+    const ver = await pg.query<{ version: string }>("SELECT version()");
+    pgVersion = ver.rows[0].version;
+
+    // Minimal Supabase auth & role scaffolding required by migrations
+    await pg.exec(`
+      CREATE SCHEMA IF NOT EXISTS auth;
+      CREATE TABLE IF NOT EXISTS auth.users (
+        id uuid PRIMARY KEY,
+        email text,
+        raw_app_meta_data jsonb DEFAULT '{}'::jsonb
+      );
+      CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$
+        SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+      $$;
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon; END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated; END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role; END IF;
+      END $$;
+      GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+      GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
+    `);
+
+    // Apply migrations in exact order
+    await execMigrationFile("0001_dhandly_schema.sql");
+    await execMigrationFile("0002_admin_and_roles.sql");
+    await execMigrationFile("0003_wholesale_erp_upgrade.sql");
+    await execMigrationFile("0004_p0_financial_safety_rpcs.sql");
+
+    // Seed two isolated shops & owners
+    await pg.exec(`
+      INSERT INTO auth.users (id, email) VALUES
+        ('${OWNER_A}', 'owner-a@example.com'),
+        ('${OWNER_B}', 'owner-b@example.com');
+
+      INSERT INTO public.shops (id, name, slug, owner_id, geniffy_space_id) VALUES
+        ('${SHOP_A}', 'PG Shop A', 'pg-shop-a', '${OWNER_A}', 'space_a'),
+        ('${SHOP_B}', 'PG Shop B', 'pg-shop-b', '${OWNER_B}', 'space_b');
+
+      INSERT INTO public.shop_members (shop_id, user_id, role) VALUES
+        ('${SHOP_A}', '${OWNER_A}', 'owner'),
+        ('${SHOP_B}', '${OWNER_B}', 'owner');
+    `);
+  });
+
+  it("1. Applies 0001 → 0002 → 0003 → 0004 cleanly on PostgreSQL", async () => {
+    expect(pgVersion).toContain("PostgreSQL");
+    const tables = await pg.query<{ tablename: string }>(
+      `SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`
+    );
+    const names = tables.rows.map((r) => r.tablename);
+    expect(names).toContain("idempotency_keys");
+    expect(names).toContain("customer_ledger_entries");
+    expect(names).toContain("returns");
+    expect(names).toContain("return_items");
+  });
+
+  it("2. Enforces SECURITY DEFINER RPC privileges: rejects anon & authenticated, allows service_role", async () => {
+    const privs = await pg.query<{ proname: string; role: string; can_exec: boolean }>(`
+      SELECT
+        p.proname,
+        r.rolname AS role,
+        has_function_privilege(r.rolname, p.oid, 'EXECUTE') AS can_exec
+      FROM pg_proc p
+      CROSS JOIN (VALUES ('anon'), ('authenticated'), ('service_role')) AS r(rolname)
+      WHERE p.pronamespace = 'public'::regnamespace
+        AND p.proname IN ('record_payment_tx', 'correct_order_item_tx', 'create_product_return_tx')
+    `);
+
+    for (const row of privs.rows) {
+      if (row.role === "service_role") {
+        expect(row.can_exec).toBe(true);
+      } else {
+        expect(row.can_exec).toBe(false);
+      }
+    }
+  });
+
+  it("3. Payment idempotency under concurrent calls creates exactly 1 payment and 1 ledger entry", async () => {
+    const custId = "c1111111-1111-4111-8111-111111111111";
+    const prodId = "d1111111-1111-4111-8111-111111111111";
+    await pg.exec(`
+      INSERT INTO public.customers (id, shop_id, name, phone) VALUES ('${custId}', '${SHOP_A}', 'PG Payer', '9000000001');
+      INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty) VALUES ('${prodId}', '${SHOP_A}', 'Rice', 'kg', 100, 50);
+    `);
+    await pg.query(
+      `SELECT public.create_order_tx('${SHOP_A}', '${custId}', '[{"product_id":"${prodId}","quantity":5}]'::jsonb, 0, 'cash', CURRENT_DATE, NULL, 'chat', 'ord-pg-1')`
+    );
+
+    const callPay = () =>
+      pg.query<{ res: { payment: { id: string }; customerOutstanding: number } }>(
+        `SELECT public.record_payment_tx($1, $2, $3, 'cash', NULL, 'Concurrent pay', $4) AS res`,
+        [SHOP_A, custId, 200, "pg-pay-idem-1"]
+      );
+
+    const [r1, r2, r3] = await Promise.all([callPay(), callPay(), callPay()]);
+    expect(r1.rows[0].res.payment.id).toBe(r2.rows[0].res.payment.id);
+    expect(r2.rows[0].res.payment.id).toBe(r3.rows[0].res.payment.id);
+    expect(r1.rows[0].res.customerOutstanding).toBe(300);
+
+    const payCount = await pg.query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt FROM public.payments WHERE shop_id = $1 AND customer_id = $2`,
+      [SHOP_A, custId]
+    );
+    expect(payCount.rows[0].cnt).toBe("1");
+
+    const ledgerCount = await pg.query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt FROM public.customer_ledger_entries WHERE shop_id = $1 AND customer_id = $2 AND entry_type = 'payment_credit'`,
+      [SHOP_A, custId]
+    );
+    expect(ledgerCount.rows[0].cnt).toBe("1");
+  });
+
+  it("4. Return idempotency and returnable quantity limits under concurrency", async () => {
+    const custId = "c2222222-2222-4222-8222-222222222222";
+    const prodId = "d2222222-2222-4222-8222-222222222222";
+    await pg.exec(`
+      INSERT INTO public.customers (id, shop_id, name, phone) VALUES ('${custId}', '${SHOP_A}', 'PG Returner', '9000000002');
+      INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty) VALUES ('${prodId}', '${SHOP_A}', 'Oil', 'litre', 150, 40);
+    `);
+    const ordRes = await pg.query<{ res: { invoice_id: string } }>(
+      `SELECT public.create_order_tx('${SHOP_A}', '${custId}', '[{"product_id":"${prodId}","quantity":3}]'::jsonb, 0, 'cash', CURRENT_DATE, NULL, 'chat', 'ord-pg-2') AS res`
+    );
+    const invId = ordRes.rows[0].res.invoice_id;
+
+    // Concurrent identical idempotency key -> exactly 1 return
+    const callSameRet = () =>
+      pg.query<{ res: { returnRecord: { id: string; total_amount: number } } }>(
+        `SELECT public.create_product_return_tx($1, $2, $3::jsonb, 'advance', true, 'accepted', 'Damaged', $4, $5) AS res`,
+        [SHOP_A, invId, JSON.stringify([{ productId: prodId, quantity: 1 }]), "pg-ret-idem-1", OWNER_A]
+      );
+
+    const [ret1, ret2] = await Promise.all([callSameRet(), callSameRet()]);
+    expect(ret1.rows[0].res.returnRecord.id).toBe(ret2.rows[0].res.returnRecord.id);
+
+    const retCount = await pg.query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt FROM public.returns WHERE invoice_id = $1`,
+      [invId]
+    );
+    expect(retCount.rows[0].cnt).toBe("1");
+
+    // Different idempotency keys concurrently trying to return 2 each (only 2 remaining of 3!) -> 1 succeeds, 1 fails
+    const callOverA = pg.query(
+      `SELECT public.create_product_return_tx($1, $2, $3::jsonb, 'advance', true, 'accepted', 'Second', $4, $5)`,
+      [SHOP_A, invId, JSON.stringify([{ productId: prodId, quantity: 2 }]), "pg-ret-idem-2", OWNER_A]
+    );
+    const callOverB = pg.query(
+      `SELECT public.create_product_return_tx($1, $2, $3::jsonb, 'advance', true, 'accepted', 'Third', $4, $5)`,
+      [SHOP_A, invId, JSON.stringify([{ productId: prodId, quantity: 2 }]), "pg-ret-idem-3", OWNER_A]
+    );
+    const settled = await Promise.allSettled([callOverA, callOverB]);
+    const fulfilled = settled.filter((s) => s.status === "fulfilled");
+    const rejected = settled.filter((s) => s.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+
+    // Stock should be 40 - 3 + 1 + 2 = 40
+    const prodRow = await pg.query<{ stock_qty: string }>(`SELECT stock_qty::text FROM public.products WHERE id = $1`, [prodId]);
+    expect(Number(prodRow.rows[0].stock_qty)).toBe(40);
+  });
+
+  it("5. Order correction recalculates item-level GST/discount, invoice totals, advance, status, and ledger", async () => {
+    const custId = "c3333333-3333-4333-8333-333333333333";
+    const prodId = "d3333333-3333-4333-8333-333333333333";
+    await pg.exec(`
+      INSERT INTO public.customers (id, shop_id, name, phone) VALUES ('${custId}', '${SHOP_A}', 'PG Tax Buyer', '9000000003');
+      INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty) VALUES ('${prodId}', '${SHOP_A}', 'Ghee', 'kg', 100, 50);
+    `);
+    const ordRes = await pg.query<{ res: { order_id: string; invoice_id: string } }>(
+      `SELECT public.create_order_tx('${SHOP_A}', '${custId}', '[{"product_id":"${prodId}","quantity":10}]'::jsonb, 400, 'cash', CURRENT_DATE, NULL, 'chat', 'ord-pg-3') AS res`
+    );
+    const { order_id: orderId, invoice_id: invoiceId } = ordRes.rows[0].res;
+
+    // Configure 10% item discount, 18% GST, ₹50 invoice discount, ₹20 additional charges, ₹100 advance_used
+    // 10 * 100 = 1000 gross; -10% (100) = 900 taxable; +18% GST (162) = 1062 line_total
+    // Invoice: subtotal 900 - inv_disc 50 + tax 162 + charges 20 = 1032 total; paid 400 + adv 100 = 500 settled -> partial
+    await pg.exec(`
+      UPDATE public.invoice_items
+      SET discount_percent = 10, discount_amount = 100, tax_rate = 18, tax_amount = 162, line_total = 1062
+      WHERE invoice_id = '${invoiceId}' AND product_id = '${prodId}';
+
+      UPDATE public.invoices
+      SET subtotal = 900, discount_amount = 50, tax_amount = 162, additional_charges = 20, advance_used = 100, total_amount = 1032, status = 'partial'
+      WHERE id = '${invoiceId}';
+    `);
+
+    // Correct 10 kg -> 5 kg:
+    // 5 * 100 = 500 gross; -10% (50) = 450 taxable; +18% GST (81) = 531 line_total
+    // Invoice: subtotal 450 - inv_disc 50 + tax 81 + charges 20 = 501 total; paid 400 + adv 100 = 500 -> partial (1 due)
+    const corr = await pg.query<{ res: { oldTotal: number; newTotal: number; stockDelta: number } }>(
+      `SELECT public.correct_order_item_tx($1, $2, $3, $4, 'Fix qty 10->5') AS res`,
+      [SHOP_A, orderId, prodId, 5]
+    );
+    expect(corr.rows[0].res.oldTotal).toBe(1032);
+    expect(corr.rows[0].res.newTotal).toBe(501);
+    expect(corr.rows[0].res.stockDelta).toBe(5);
+
+    const invItem = await pg.query<{ discount_amount: string; tax_amount: string; line_total: string }>(
+      `SELECT discount_amount::text, tax_amount::text, line_total::text FROM public.invoice_items WHERE invoice_id = $1`,
+      [invoiceId]
+    );
+    expect(Number(invItem.rows[0].discount_amount)).toBe(50);
+    expect(Number(invItem.rows[0].tax_amount)).toBe(81);
+    expect(Number(invItem.rows[0].line_total)).toBe(531);
+
+    const inv = await pg.query<{ subtotal: string; tax_amount: string; total_amount: string; status: string }>(
+      `SELECT subtotal::text, tax_amount::text, total_amount::text, status FROM public.invoices WHERE id = $1`,
+      [invoiceId]
+    );
+    expect(Number(inv.rows[0].subtotal)).toBe(450);
+    expect(Number(inv.rows[0].tax_amount)).toBe(81);
+    expect(Number(inv.rows[0].total_amount)).toBe(501);
+    expect(inv.rows[0].status).toBe("partial");
+
+    // Ledger adjustment should be credit = 1032 - 501 = 531
+    const ledger = await pg.query<{ credit: string }>(
+      `SELECT credit::text FROM public.customer_ledger_entries WHERE reference_id = $1 AND entry_type = 'manual_adjustment'`,
+      [orderId]
+    );
+    expect(Number(ledger.rows[0].credit)).toBe(531);
+
+    // Now correct 5 kg -> 4 kg: 400 gross - 40 = 360 taxable + 64.80 GST = 424.80 line_total
+    // Invoice: 360 - 50 + 64.80 + 20 = 394.80 total <= 500 settled -> status becomes 'paid'!
+    await pg.query(`SELECT public.correct_order_item_tx($1, $2, $3, $4, 'Fix qty 5->4')`, [SHOP_A, orderId, prodId, 4]);
+    const invAfter = await pg.query<{ status: string; total_amount: string }>(
+      `SELECT status, total_amount::text FROM public.invoices WHERE id = $1`,
+      [invoiceId]
+    );
+    expect(Number(invAfter.rows[0].total_amount)).toBe(394.8);
+    expect(invAfter.rows[0].status).toBe("paid");
+  });
+
+  it("6. Rollback on failure & cross-shop access rejection", async () => {
+    const custB = "c4444444-4444-4444-8444-444444444444";
+    const prodB = "d4444444-4444-4444-8444-444444444444";
+    await pg.exec(`
+      INSERT INTO public.customers (id, shop_id, name, phone) VALUES ('${custB}', '${SHOP_B}', 'Shop B Cust', '9000000004');
+      INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty) VALUES ('${prodB}', '${SHOP_B}', 'Spice', 'kg', 200, 10);
+    `);
+    const ordBRes = await pg.query<{ res: { order_id: string; invoice_id: string } }>(
+      `SELECT public.create_order_tx('${SHOP_B}', '${custB}', '[{"product_id":"${prodB}","quantity":2}]'::jsonb, 0, 'cash', CURRENT_DATE, NULL, 'chat', 'ord-pg-b1') AS res`
+    );
+    const { order_id: orderBId, invoice_id: invBId } = ordBRes.rows[0].res;
+
+    // Cross-shop RPC calls from SHOP_A against SHOP_B records must fail
+    await expect(
+      pg.query(`SELECT public.record_payment_tx($1, $2, 100, 'cash', NULL, 'Cross', 'x-pay')`, [SHOP_A, custB])
+    ).rejects.toThrow(/not found/i);
+
+    await expect(
+      pg.query(`SELECT public.correct_order_item_tx($1, $2, $3, 1, 'Cross')`, [SHOP_A, orderBId, prodB])
+    ).rejects.toThrow(/not found/i);
+
+    await expect(
+      pg.query(
+        `SELECT public.create_product_return_tx($1, $2, $3::jsonb, 'advance', true, 'accepted', 'Cross', 'x-ret', $4)`,
+        [SHOP_A, invBId, JSON.stringify([{ productId: prodB, quantity: 1 }]), OWNER_A]
+      )
+    ).rejects.toThrow(/not found/i);
+
+    // Insufficient stock on correct_order_item_tx rolls back cleanly (stock remains 8, order remains 400)
+    await expect(
+      pg.query(`SELECT public.correct_order_item_tx($1, $2, $3, 25, 'Too much')`, [SHOP_B, orderBId, prodB])
+    ).rejects.toThrow(/Insufficient stock/i);
+
+    const prodRow = await pg.query<{ stock_qty: string }>(`SELECT stock_qty::text FROM public.products WHERE id = $1`, [prodB]);
+    expect(Number(prodRow.rows[0].stock_qty)).toBe(8);
+  });
+});

@@ -563,4 +563,39 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
     );
     expect(refundMixed.status).toBe("needs_clarification");
   });
+
+  it("Phase 1.3 (1): execReturnCreate is idempotent on retries within same conversation and allows separate returns", async () => {
+    const cust = await createCustomer(TEST_SHOP.id, { name: "Idem Returner", phone: "9876500041" });
+    const prod = await createProduct(TEST_SHOP.id, { name: "Basmati Rice", unit: "kg", price: 120, stockQty: 50 });
+    await createOrderTransaction({
+      shopId: TEST_SHOP.id,
+      customerId: cust.id,
+      items: [{ productId: prod.id, quantity: 5 }],
+      paymentAmount: 0,
+    });
+
+    const ctx1 = {
+      shop: TEST_SHOP,
+      userId: TEST_SHOP.owner_id,
+      conversationId: "conv-ret-1",
+      userMessage: "Idem Returner returned 1 kg Basmati Rice",
+    };
+
+    const [r1, r2] = await Promise.all([
+      execReturnCreate(ctx1, { customerNameOrId: cust.id, productNameOrId: "Basmati Rice", quantity: 1 }),
+      execReturnCreate(ctx1, { customerNameOrId: cust.id, productNameOrId: "Basmati Rice", quantity: 1 }),
+    ]);
+    expect(r1.status).toBe("success");
+    expect(r2.status).toBe("success");
+    expect(await listReturns(TEST_SHOP.id, cust.id)).toHaveLength(1);
+
+    // Different conversation -> legitimate separate return of 1 more kg succeeds
+    const r3 = await execReturnCreate(
+      { ...ctx1, conversationId: "conv-ret-2" },
+      { customerNameOrId: cust.id, productNameOrId: "Basmati Rice", quantity: 1 }
+    );
+    expect(r3.status).toBe("success");
+    expect(await listReturns(TEST_SHOP.id, cust.id)).toHaveLength(2);
+    expect((await listProducts(TEST_SHOP.id))[0].stock_qty).toBe(47); // 50 - 5 + 1 + 1
+  });
 });

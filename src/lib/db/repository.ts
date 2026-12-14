@@ -808,126 +808,24 @@ export async function recordPayment(input: {
     };
   }
 
-  // Only fall back when the RPC function is not yet deployed in a legacy DB
+  // Fail closed when atomic payment RPC is not yet deployed in Supabase
   const missingRpc =
     rpcError?.code === "PGRST202" ||
     rpcError?.message?.includes("record_payment_tx");
-  if (rpcError && !missingRpc) {
+  if (missingRpc) {
+    throw new DhandlyError(
+      "Database migration 0004 (record_payment_tx) is required for atomic payment recording.",
+      "CONFIG_ERROR"
+    );
+  }
+  if (rpcError) {
     if (rpcError.message.includes("not found")) {
       throw new DhandlyError(rpcError.message, "NOT_FOUND");
     }
     throw new DhandlyError(rpcError.message, "VALIDATION");
   }
 
-  let claimedKey = false;
-  if (input.idempotencyKey) {
-    const { error: claimErr } = await db.from("idempotency_keys").insert({
-      shop_id: input.shopId,
-      key: input.idempotencyKey,
-      operation: "payment.record",
-      response: { __pending: true },
-    });
-    if (claimErr) {
-      if (claimErr.code === "23505") {
-        const { data: existing } = await db
-          .from("idempotency_keys")
-          .select("response")
-          .eq("shop_id", input.shopId)
-          .eq("key", input.idempotencyKey)
-          .maybeSingle();
-        const resp = existing?.response as { __pending?: boolean; payment?: Payment; customerOutstanding?: number } | null;
-        if (resp && !resp.__pending && resp.payment) {
-          return { payment: resp.payment, customerOutstanding: Number(resp.customerOutstanding ?? 0) };
-        }
-        throw new DhandlyError("Concurrent duplicate payment request in progress", "VALIDATION");
-      }
-      throw new Error(claimErr.message);
-    }
-    claimedKey = true;
-  }
-
-  try {
-    const { data: payment, error } = await db
-      .from("payments")
-      .insert({
-        shop_id: input.shopId,
-        customer_id: input.customerId,
-        invoice_id: input.invoiceId ?? null,
-        amount: input.amount,
-        method: input.method ?? "cash",
-        notes: input.notes ?? "Customer payment recorded",
-      })
-      .select("*")
-      .single();
-    if (error) throw new Error(error.message);
-
-    await db.from("customer_ledger_entries").insert({
-      shop_id: input.shopId,
-      customer_id: input.customerId,
-      entry_date: new Date().toISOString(),
-      entry_type: "payment_credit",
-      reference_type: "payment",
-      reference_id: payment.id,
-      reference_number: payment.reference || "PAYMENT",
-      debit: 0,
-      credit: Number(input.amount),
-      description: input.notes ?? `Payment (${input.method ?? "cash"})`,
-    });
-
-    // Update open invoices FIFO
-    let remaining = Number(input.amount);
-    const { data: openInvoices } = await db
-      .from("invoices")
-      .select("*")
-      .eq("shop_id", input.shopId)
-      .eq("customer_id", input.customerId)
-      .in("status", ["unpaid", "partial"])
-      .order("created_at", { ascending: true });
-
-    for (const inv of openInvoices || []) {
-      if (remaining <= 0) break;
-      const due = Math.max(Number(inv.total_amount) - Number(inv.paid_amount), 0);
-      const applied = Math.min(due, remaining);
-      const newPaid = Number((Number(inv.paid_amount) + applied).toFixed(2));
-      const newStatus = newPaid >= Number(inv.total_amount) ? "paid" : "partial";
-      await db
-        .from("invoices")
-        .update({ paid_amount: newPaid, status: newStatus, updated_at: new Date().toISOString() })
-        .eq("id", inv.id);
-      remaining = Number((remaining - applied).toFixed(2));
-    }
-
-    const { data: balRow } = await db
-      .from("customer_balances_v")
-      .select("outstanding_balance")
-      .eq("shop_id", input.shopId)
-      .eq("customer_id", input.customerId)
-      .maybeSingle();
-
-    const res = {
-      payment: { ...payment, amount: Number(payment.amount) },
-      customerOutstanding: Number(balRow?.outstanding_balance ?? 0),
-    };
-
-    if (claimedKey && input.idempotencyKey) {
-      await db
-        .from("idempotency_keys")
-        .update({ response: res })
-        .eq("shop_id", input.shopId)
-        .eq("key", input.idempotencyKey);
-    }
-
-    return res;
-  } catch (err) {
-    if (claimedKey && input.idempotencyKey) {
-      await db
-        .from("idempotency_keys")
-        .delete()
-        .eq("shop_id", input.shopId)
-        .eq("key", input.idempotencyKey);
-    }
-    throw err;
-  }
+  throw new DhandlyError("Payment RPC returned no data.", "CONFIG_ERROR");
 }
 
 export interface OrderCorrectionResult {
@@ -1015,20 +913,51 @@ export async function correctOrderItemQuantity(input: {
     const oldInvTotal = invoice ? invoice.total_amount : oldTotal;
     let newInvTotal = newTotal;
     if (invoice) {
+      const invItems = ds.invoiceItems.filter((ii) => ii.invoice_id === invoice.id);
+      const targetInvItem = invItems.find((ii) => ii.product_id === input.productId);
+      if (targetInvItem) {
+        targetInvItem.quantity = input.newQuantity;
+        const gross = Number((input.newQuantity * targetInvItem.unit_price).toFixed(2));
+        const discPct = targetInvItem.discount_percent ?? 0;
+        const itemDisc = Number(((gross * discPct) / 100).toFixed(2));
+        const taxable = Math.max(0, Number((gross - itemDisc).toFixed(2)));
+        const taxRate = targetInvItem.tax_rate ?? 0;
+        const itemTax = Number(((taxable * taxRate) / 100).toFixed(2));
+        targetInvItem.discount_amount = itemDisc;
+        targetInvItem.tax_amount = itemTax;
+        targetInvItem.line_total = Number((taxable + itemTax).toFixed(2));
+      }
+
+      const invSubtotal =
+        invItems.length > 0
+          ? Number(
+              invItems
+                .reduce((sum, ii) => {
+                  const g = Number((ii.quantity * ii.unit_price).toFixed(2));
+                  return sum + Math.max(0, g - (ii.discount_amount ?? 0));
+                }, 0)
+                .toFixed(2)
+            )
+          : newSubtotal;
+      const itemTaxSum = Number(
+        invItems.reduce((sum, ii) => sum + (ii.tax_amount ?? 0), 0).toFixed(2)
+      );
       const oldInvSubtotal = invoice.subtotal;
       const newInvTax =
-        oldInvSubtotal > 0 && invoice.tax_amount > 0
-          ? Number((newSubtotal * (invoice.tax_amount / oldInvSubtotal)).toFixed(2))
-          : invoice.tax_amount;
-      const newInvDiscount = Math.min(invoice.discount_amount, newSubtotal);
+        itemTaxSum > 0
+          ? itemTaxSum
+          : oldInvSubtotal > 0 && invoice.tax_amount > 0
+            ? Number((invSubtotal * (invoice.tax_amount / oldInvSubtotal)).toFixed(2))
+            : invoice.tax_amount;
+      const newInvDiscount = Math.min(invoice.discount_amount, invSubtotal);
       const charges = invoice.additional_charges ?? 0;
       const advUsed = invoice.advance_used ?? 0;
       newInvTotal = Math.max(
-        Number((newSubtotal + newInvTax - newInvDiscount + charges).toFixed(2)),
+        Number((invSubtotal - newInvDiscount + newInvTax + charges).toFixed(2)),
         0
       );
       const settled = invoice.paid_amount + advUsed;
-      invoice.subtotal = newSubtotal;
+      invoice.subtotal = invSubtotal;
       invoice.tax_amount = newInvTax;
       invoice.discount_amount = newInvDiscount;
       invoice.total_amount = newInvTotal;

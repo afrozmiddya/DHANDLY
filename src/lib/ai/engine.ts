@@ -499,6 +499,7 @@ export async function runBusinessAssistantTurn(params: {
   const toolCtx: ToolExecutionContext = {
     shop: params.shop,
     userId: params.userId,
+    conversationId: conv.id,
     userMessage: params.message,
     onMemorySaved: () => {
       savedCount += 1;

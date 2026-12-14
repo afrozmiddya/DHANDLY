@@ -327,12 +327,6 @@ BEGIN
 
   IF FOUND THEN
     v_old_inv_total := COALESCE(v_invoice.total_amount, 0);
-    v_new_inv_tax := CASE
-      WHEN COALESCE(v_invoice.subtotal, 0) > 0 AND COALESCE(v_invoice.tax_amount, 0) > 0
-        THEN round(v_new_subtotal * (v_invoice.tax_amount / v_invoice.subtotal), 2)
-      ELSE COALESCE(v_invoice.tax_amount, 0)
-    END;
-    v_new_inv_discount := LEAST(COALESCE(v_invoice.discount_amount, 0), v_new_subtotal);
 
     SELECT EXISTS(
       SELECT 1 FROM information_schema.columns
@@ -340,11 +334,58 @@ BEGIN
     ) INTO v_has_erp_cols;
 
     IF v_has_erp_cols THEN
+      -- Recalculate item-level discount_amount, tax_amount, and line_total using calculator.ts rules
+      EXECUTE $sql$
+        UPDATE public.invoice_items
+        SET quantity = $1,
+            discount_amount = round(round($1 * unit_price, 2) * COALESCE(discount_percent, 0) / 100.0, 2),
+            tax_amount = round(
+              GREATEST(round($1 * unit_price, 2) - round(round($1 * unit_price, 2) * COALESCE(discount_percent, 0) / 100.0, 2), 0)
+              * COALESCE(tax_rate, 0) / 100.0,
+              2
+            ),
+            line_total = round(
+              GREATEST(round($1 * unit_price, 2) - round(round($1 * unit_price, 2) * COALESCE(discount_percent, 0) / 100.0, 2), 0)
+              + round(
+                  GREATEST(round($1 * unit_price, 2) - round(round($1 * unit_price, 2) * COALESCE(discount_percent, 0) / 100.0, 2), 0)
+                  * COALESCE(tax_rate, 0) / 100.0,
+                  2
+                ),
+              2
+            )
+        WHERE invoice_id = $2 AND product_id = $3
+      $sql$ USING p_new_quantity, v_invoice.id, p_product_id;
+
+      EXECUTE $sql$
+        SELECT
+          COALESCE(SUM(GREATEST(round(quantity * unit_price, 2) - COALESCE(discount_amount, 0), 0)), 0),
+          COALESCE(SUM(COALESCE(tax_amount, 0)), 0)
+        FROM public.invoice_items
+        WHERE invoice_id = $1
+      $sql$ INTO v_new_subtotal, v_new_inv_tax USING v_invoice.id;
+
+      -- Fallback to proportional header tax only when item-level tax is 0 and header tax > 0
+      IF v_new_inv_tax = 0 AND COALESCE(v_invoice.subtotal, 0) > 0 AND COALESCE(v_invoice.tax_amount, 0) > 0 THEN
+        v_new_inv_tax := round(v_new_subtotal * (v_invoice.tax_amount / v_invoice.subtotal), 2);
+      END IF;
+
       EXECUTE 'SELECT COALESCE(additional_charges, 0), COALESCE(advance_used, 0) FROM public.invoices WHERE id = $1'
         INTO v_inv_charges, v_inv_adv_used
         USING v_invoice.id;
+    ELSE
+      UPDATE public.invoice_items
+      SET quantity = p_new_quantity,
+          line_total = v_new_line_total
+      WHERE invoice_id = v_invoice.id AND product_id = p_product_id;
+
+      v_new_inv_tax := CASE
+        WHEN COALESCE(v_invoice.subtotal, 0) > 0 AND COALESCE(v_invoice.tax_amount, 0) > 0
+          THEN round(v_new_subtotal * (v_invoice.tax_amount / v_invoice.subtotal), 2)
+        ELSE COALESCE(v_invoice.tax_amount, 0)
+      END;
     END IF;
 
+    v_new_inv_discount := LEAST(COALESCE(v_invoice.discount_amount, 0), v_new_subtotal);
     v_new_inv_total := GREATEST(round(v_new_subtotal + v_new_inv_tax - v_new_inv_discount + v_inv_charges, 2), 0);
     v_inv_settled := COALESCE(v_invoice.paid_amount, 0) + v_inv_adv_used;
 
@@ -362,11 +403,6 @@ BEGIN
         status = v_new_inv_status,
         updated_at = now()
     WHERE id = v_invoice.id;
-
-    UPDATE public.invoice_items
-    SET quantity = p_new_quantity,
-        line_total = v_new_line_total
-    WHERE invoice_id = v_invoice.id AND product_id = p_product_id;
 
     v_payable_delta := round(v_new_inv_total - v_old_inv_total, 2);
   ELSE

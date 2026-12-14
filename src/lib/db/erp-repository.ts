@@ -1171,7 +1171,13 @@ export async function createProductReturn(input: {
   const missingRpc =
     rpcError?.code === "PGRST202" ||
     rpcError?.message?.includes("create_product_return_tx");
-  if (rpcError && !missingRpc) {
+  if (missingRpc) {
+    throw new DhandlyError(
+      "Database migration 0004 (create_product_return_tx) is required for atomic product returns.",
+      "CONFIG_ERROR"
+    );
+  }
+  if (rpcError) {
     if (rpcError.message.includes("not found")) {
       throw new DhandlyError(rpcError.message, "NOT_FOUND");
     }
@@ -1181,100 +1187,7 @@ export async function createProductReturn(input: {
     throw new DhandlyError(rpcError.message, "VALIDATION");
   }
 
-  if (input.idempotencyKey) {
-    const { data: existing } = await db
-      .from("idempotency_keys")
-      .select("response")
-      .eq("shop_id", input.shopId)
-      .eq("key", input.idempotencyKey)
-      .maybeSingle();
-    if (existing?.response) return existing.response as { returnRecord: ProductReturn; customerOutstanding: number; customerAdvance: number };
-  }
-
-  const { data: retRow, error: rErr } = await db
-    .from("returns")
-    .insert({
-      shop_id: input.shopId,
-      customer_id: customer.id,
-      invoice_id: invoice.id,
-      return_number: returnNumber,
-      status,
-      settlement_type: settlementType,
-      restore_stock: restoreStock,
-      total_amount: totalAmount,
-      reason: input.reason || null,
-      created_by: input.userId ?? null,
-    })
-    .select("*")
-    .single();
-  if (rErr) throw new Error(rErr.message);
-
-  const { data: retItems } = await db
-    .from("return_items")
-    .insert(
-      resolvedReturnItems.map((ri) => ({
-        shop_id: input.shopId,
-        return_id: retRow.id,
-        product_id: ri.productId,
-        product_name: ri.productName,
-        quantity: ri.quantity,
-        unit_price: ri.unitPrice,
-        line_total: ri.lineTotal,
-      }))
-    )
-    .select("*");
-
-  if (status === "accepted") {
-    if (restoreStock) {
-      for (const ri of resolvedReturnItems) {
-        const { data: prod } = await db.from("products").select("stock_qty").eq("id", ri.productId).eq("shop_id", input.shopId).maybeSingle();
-        if (prod) {
-          const nextStock = Number((Number(prod.stock_qty) + ri.quantity).toFixed(3));
-          await db.from("products").update({ stock_qty: nextStock, updated_at: now }).eq("id", ri.productId).eq("shop_id", input.shopId);
-          await db.from("stock_movements").insert({
-            shop_id: input.shopId,
-            product_id: ri.productId,
-            movement_type: "return",
-            quantity_delta: ri.quantity,
-            balance_after: nextStock,
-            reference_type: "return",
-            reference_id: retRow.id,
-            notes: `Return ${returnNumber}`,
-          });
-        }
-      }
-    }
-
-    await db.from("customer_ledger_entries").insert({
-      shop_id: input.shopId,
-      customer_id: customer.id,
-      entry_date: now,
-      entry_type: "return_credit",
-      reference_type: "return",
-      reference_id: retRow.id,
-      reference_number: returnNumber,
-      debit: 0,
-      credit: totalAmount,
-      description: `Return ${returnNumber} against ${invoice.invoice_number}`,
-      created_by: input.userId ?? null,
-    });
-  }
-
-  const updatedCust = (await listCustomersWithAdvances(input.shopId)).find((c) => c.id === customer.id)!;
-  const res = {
-    returnRecord: { ...retRow, items: retItems || [], customer_name: customer.name, invoice_number: invoice.invoice_number },
-    customerOutstanding: updatedCust.outstanding_balance,
-    customerAdvance: updatedCust.advance_balance ?? 0,
-  };
-  if (input.idempotencyKey) {
-    await db.from("idempotency_keys").insert({
-      shop_id: input.shopId,
-      key: input.idempotencyKey,
-      operation: "return.create",
-      response: res,
-    });
-  }
-  return res;
+  throw new DhandlyError("Product return RPC returned no data.", "CONFIG_ERROR");
 }
 
 // ------------------------------------------------------------------------------
