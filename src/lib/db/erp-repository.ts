@@ -25,7 +25,6 @@ import type {
   ReturnItem,
   Shop,
   Supplier,
-  SupplierLedgerEntry,
   SupplierPayment,
 } from "@/lib/types";
 
