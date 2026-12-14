@@ -5,6 +5,9 @@ export const metadata: Metadata = {
   title: "DHANDLY — Tell it what happened. It handles the business.",
   description:
     "AI-powered, chat-first Business Operating System and Digital Khata for neighbourhood retailers, wholesalers, and distributors.",
+  icons: {
+    icon: "/brand/icon-tile.svg",
+  },
   keywords: [
     "DHANDLY",
     "Digital Khata",

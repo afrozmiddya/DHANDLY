@@ -180,15 +180,7 @@ export function AdminConsole() {
       {/* Sidebar */}
       <aside className="w-64 border-r border-slate-200 bg-slate-900 text-slate-100 flex flex-col">
         <div className="h-14 flex items-center justify-between px-4 border-b border-slate-800">
-          <div className="flex items-center gap-2">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-teal-600 text-white font-bold text-xs">
-              D
-            </div>
-            <div>
-              <div className="text-sm font-bold tracking-tight">DHANDLY</div>
-              <div className="text-[10px] text-teal-400 uppercase tracking-wider">Platform Admin</div>
-            </div>
-          </div>
+          <DhandlyLogo variant="dark" />
         </div>
         <nav className="flex-1 p-3 space-y-1">
           {ADMIN_NAV.map((item) => {

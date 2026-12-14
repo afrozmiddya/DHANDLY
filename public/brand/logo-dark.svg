@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 994 220" width="994" height="220">
+  <rect width="994" height="220" fill="#102A43"/>
+  <g transform="translate(28.96, 22.96) scale(0.68)">
+  <g id="dhandly-icon-mark">
+    <path d="M 52 28
+             H 126
+             C 183.438 28 228 72.562 228 128
+             C 228 183.438 183.438 228 126 228
+             H 38
+             C 32.477 228 28 223.523 28 218
+             V 52
+             C 28 38.745 38.745 28 52 28 Z
+             M 68 66
+             V 190
+             H 124
+             C 159.346 190 188 162.242 188 128
+             C 188 93.758 159.346 66 124 66
+             H 68 Z"
+          fill="#0F9D8A" fill-rule="evenodd"/>
+    <rect x="86" y="88" width="52" height="16" rx="8" fill="#0F9D8A"/>
+    <rect x="86" y="116" width="34" height="16" rx="8" fill="#0F9D8A"/>
+    <path d="M 88 151
+             L 108 171
+             L 156 123"
+          fill="none" stroke="#20C997" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  </g>
+  <g id="dhandly-wordmark" transform="translate(218, 162) scale(0.144044, -0.144044)">
+    <path d="M68 0H240C352 0 419 11 479 41C593 97 660 219 660 368C660 509 602 624 499 686C441 721 353 739 237 739H68ZM205 131V608H232C320 608 366 600 409 578C479 542 522 463 522 368C522 279 481 200 415 164C374 142 317 131 235 131Z" transform="translate(0, 0)" fill="#FFFFFF"/>
+    <path d="M68 0H205V310H469V0H606V739H469V441H205V739H68Z" transform="translate(772, 0)" fill="#FFFFFF"/>
+    <path d="M7 0H158L240 191H503L582 0H733L423 739H315ZM290 322 369 546 448 322Z" transform="translate(1524, 0)" fill="#FFFFFF"/>
+    <path d="M68 0H205V537L514 0H667V739H530V201L224 739H68Z" transform="translate(2336, 0)" fill="#FFFFFF"/>
+    <path d="M68 0H240C352 0 419 11 479 41C593 97 660 219 660 368C660 509 602 624 499 686C441 721 353 739 237 739H68ZM205 131V608H232C320 608 366 600 409 578C479 542 522 463 522 368C522 279 481 200 415 164C374 142 317 131 235 131Z" transform="translate(3148, 0)" fill="#FFFFFF"/>
+    <path d="M68 0H431V131H205V739H68Z" transform="translate(3920, 0)" fill="#FFFFFF"/>
+    <path d="M246 0H383V273L626 739H478L314 399L151 739H3L246 273Z" transform="translate(4432, 0)" fill="#FFFFFF"/>
+  </g>
+</svg>
