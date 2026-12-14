@@ -126,4 +126,37 @@ While single-turn happy paths (creating a customer, placing a simple order, reco
   - P1 multi-turn conversation history in `runGeminiToolLoop`, `customer_update`, `order_cancel`/`invoice_cancel` AI tools, `customer_ledger` UUID lookup, and Geniffy customer-level briefing filtering remain open for subsequent phases.
 - **Explicit Production Readiness Verdict:** **NOT READY FOR PRODUCTION** — real PostgreSQL integration tests have not passed against an actual database yet.
 
+---
+
+## Phase 1.3 — Financial Integrity Gaps & Real PostgreSQL Verification Update
+
+- **Branch:** `fix/p0-remediation-phase-1`
+- **Code Commit SHA:** `00f5a20a6f5f2ed31e141dfb0d8249bbe085d91d` (prior Phase 1.2 code commit: `4deb034755c19358ae62994a93d560c72888b321`)
+- **PostgreSQL Version & Test Environment:**
+  - `PostgreSQL 19.0 (PGlite 0.6.3) on wasm32-unknown-emscripten` (disposable in-process PostgreSQL instance in `tests/postgres-integration.test.ts`).
+  - Minimal Supabase `auth.uid()`, `auth.users`, `anon`, `authenticated`, and `service_role` scaffolding created in the disposable instance; `CREATE EXTENSION IF NOT EXISTS "pgcrypto"` stripped because PostgreSQL 19 natively provides `gen_random_uuid()`.
+  - Production Supabase was **not** modified.
+- **Migration Execution Results (`0001 → 0002 → 0003 → 0004`):**
+  - **PASS** — all 4 migrations executed cleanly in order on PostgreSQL 19.0 (`PGlite`).
+  - Verified `SECURITY DEFINER` privilege lock-down in `pg_proc`: `anon` and `authenticated` have `EXECUTE = false`; `service_role` has `EXECUTE = true` for `record_payment_tx`, `correct_order_item_tx`, and `create_product_return_tx`.
+- **Changes Implemented in Phase 1.3:**
+  1. **Deterministic Return Idempotency (`execReturnCreate`, `engine.ts`):** Derived a stable SHA-256 `idempotencyKey` from `(shopId, conversationId, invoiceId, productId, quantity, settlementType, userMessage)` when no explicit key is supplied, ensuring retries in the same conversation/turn return the original result while separate returns in new conversations succeed independently.
+  2. **Removed Unsafe Non-Atomic Fallbacks (`createProductReturn`, `recordPayment`):** Removed multi-step REST fallbacks when `create_product_return_tx` or `record_payment_tx` is missing (`PGRST202`); both now fail closed with `CONFIG_ERROR` requiring migration `0004`.
+  3. **Full Item-Level Tax & Discount Recalculation (`correct_order_item_tx` & `correctOrderItemQuantity`):** Recalculates `invoice_items` (`discount_amount`, `tax_amount`, `line_total`) and `invoices` (`subtotal`, `tax_amount`, `discount_amount`, `additional_charges`, `advance_used`, `total_amount`, `status`) using `calculator.ts` rules, and writes exact payable-delta entries to `customer_ledger_entries`.
+- **Exact Commands & Verification Results:**
+  - `npm run typecheck` (`tsc --noEmit`): **PASS** (0 errors)
+  - `npm test` (`vitest run`): **45 passed | 2 skipped** across 5 files:
+    - `tests/postgres-integration.test.ts`: **6/6 passed** (migrations `0001→0004`, `pg_proc` RPC grants, concurrent `record_payment_tx` idempotency, concurrent `create_product_return_tx` idempotency & returnable-quantity limit, `correct_order_item_tx` with 10% item discount + 18% GST + ₹50 invoice discount + ₹20 charges + ₹100 advance + ₹400 paid + status `partial → paid` + ledger credit `531`, rollback on insufficient stock & cross-shop rejection)
+    - `tests/p0-financial-safety.test.ts`: **17/17 passed**
+    - `tests/dhandly.test.ts`: **12/12 passed**
+    - `tests/erp-upgrade.test.ts`: **10/10 passed**
+    - `tests/live-ai-geniffy.test.ts`: **2 skipped** (requires `LIVE_VERIFY=true`)
+  - `npm run lint` (`next lint`): **PASS** (`No ESLint warnings or errors`)
+  - `npm run build` (`next build`): **PASS** (all 26 routes compiled cleanly)
+- **Remaining P0/P1 Defects & Blockers Before Production:**
+  - Migrations `0003` and `0004` are not yet applied to production Supabase (must be applied manually in a maintenance window after checking for any duplicate `idempotency_keys`).
+  - P1 defects remain for Phase 2+: multi-turn conversation history in `runGeminiToolLoop`, `customer_update` tool, `order_cancel`/`invoice_cancel` AI tools, `customer_ledger` UUID lookup, and Geniffy customer-level briefing filtering.
+- **Explicit Production Readiness Verdict:** **NOT READY FOR PRODUCTION** — P0 financial-safety RPCs, concurrency, rollbacks, and migrations `0001→0004` are now verified on real PostgreSQL 19.0 (`PGlite`), but production Supabase still lacks `0003`/`0004` and P1 conversational defects remain open.
+
+
 
