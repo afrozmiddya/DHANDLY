@@ -76,3 +76,28 @@ While single-turn happy paths (creating a customer, placing a simple order, reco
 6. **P1 — Enforce Ambiguity Check in `customer_search` / `payment_record` / `order_create`:** When >1 customer matches a name (e.g., `Rahul`), always return `needs_clarification` listing full names/phones instead of picking the first match.
 7. **P2 — Fix `customer_ledger_get` UUID Lookup & Geniffy Customer Filtering:** Fix `Customer "<uuid>" not found` when `customer_ledger_get` receives a UUID, and filter Geniffy `briefing()` facts strictly by `customer_<id>` before injecting into the prompt.
 8. **P2 — Graceful Error Handling for Intermittent Gemini/Serverless 500s:** Wrap `runGeminiToolLoop` and `/api/chat` external calls with structured retry + user-friendly fallback instead of raw HTTP `500`.
+
+---
+
+## Phase 1.1 — Security & Financial Integrity Corrections Update
+
+- **Branch:** `fix/p0-remediation-phase-1`
+- **Commit SHA:** `7f01294b339ee2ce4c8c6d81a51f5d2d9b8d64d3`
+- **Database Environment Used:** Local in-memory store (`Vitest` test mode). No disposable external PostgreSQL/Supabase instance, `psql`, `docker`, or `supabase` CLI is installed in this environment, and production Supabase was intentionally **not** modified.
+- **Tests Executed:**
+  - `npm run typecheck`: **PASS** (0 errors)
+  - `npm test` (`vitest run`): **36 passed | 2 skipped** across 4 test files:
+    - `tests/p0-financial-safety.test.ts`: **14 passed** (fail-closed missing `userMessage`, partial-token customer rejection, invoice/date/phone/quantity not mistaken for payment amount, ambiguous/speculative/reversed-direction payment rejection, order correction intent, return intent & multi-invoice clarification, duplicate return prevention, concurrent idempotent payments, rollback on failure, migration 0004 RPC grant verification, cross-shop rejection, tax/discount/charges order math & payable-delta ledger entry, FIFO invoice allocation)
+    - `tests/dhandly.test.ts`: **12 passed**
+    - `tests/erp-upgrade.test.ts`: **10 passed**
+    - `tests/live-ai-geniffy.test.ts`: **2 skipped** (live API suite requires `LIVE_VERIFY=true`)
+  - `npm run lint`: **PASS** (`No ESLint warnings or errors`)
+  - `npm run build`: **PASS** (26/26 routes compiled cleanly)
+  - **PostgreSQL RPC integration tests:** **NOT EXECUTED** against live PostgreSQL (no disposable PostgreSQL/Supabase test database available locally; production DB untouched).
+- **Migration Safety Status:**
+  - `0004_p0_financial_safety_rpcs.sql` checks for duplicate `(shop_id, key)` rows before creating `idx_idempotency_keys_shop_key` (raises an error instead of deleting history), revokes `PUBLIC, anon, authenticated` execute grants on `record_payment_tx` and `correct_order_item_tx` (`service_role` only), validates `shop_id` ownership and `auth.uid()` membership, and preserves tax/discounts/additional charges in `correct_order_item_tx`. **Not yet applied to production.**
+- **Unresolved Defects Remaining for Subsequent Phases:**
+  - Production Supabase still lacks `0003_wholesale_erp_upgrade.sql` and `0004_p0_financial_safety_rpcs.sql`.
+  - P1 multi-turn conversation history in `runGeminiToolLoop` (`src/lib/ai/engine.ts`), `customer_update` tool, `order_cancel` / `invoice_cancel` AI tools, `customer_ledger` UUID lookup, and Geniffy customer-level briefing filtering remain open for Phase 2+.
+- **Production Deployment Status:** **NOT DEPLOYED / NOT READY FOR PRODUCTION** — local tests pass, but live PostgreSQL RPC execution, `0003` + `0004` migration parity on a disposable Supabase database, and live re-testing remain unverified.
+
