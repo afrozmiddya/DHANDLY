@@ -251,7 +251,9 @@ async function executeNamedTool(
     case "order_create":
       return execOrderCreate(ctx, args);
     case "order_repeat":
-      return execOrderRepeat(ctx, args);
+      // Enforce server-side confirmation gate: LLM may only draft repeat orders;
+      // execution requires explicit user confirmation via POST /api/chat confirmRepeatOrder.
+      return execOrderRepeat(ctx, { ...args, confirmExecute: false });
     case "payment_record":
       return execPaymentRecord(ctx, args);
     case "expense_create":
@@ -493,7 +495,8 @@ export async function runBusinessAssistantTurn(params: {
         order_repeat: tool({
           description: "Reconstruct a customer's previous order (plus any additional items) using Geniffy memory and PostgreSQL.",
           parameters: OrderRepeatSchema,
-          execute: async (args) => runTool(() => execOrderRepeat(toolCtx, args)),
+          execute: async (args) =>
+            runTool(() => execOrderRepeat(toolCtx, { ...args, confirmExecute: false })),
         }),
         payment_record: tool({
           description: "Record a customer payment and update open invoices and Geniffy memory.",

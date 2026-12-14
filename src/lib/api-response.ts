@@ -3,6 +3,9 @@ import { ZodError } from "zod";
 import { DhandlyError } from "@/lib/db/repository";
 
 export function handleApiError(err: unknown) {
+  if (err instanceof SyntaxError) {
+    return NextResponse.json({ error: "Invalid JSON request body" }, { status: 400 });
+  }
   if (err instanceof ZodError) {
     return NextResponse.json(
       { error: "Validation failed", details: err.flatten().fieldErrors },

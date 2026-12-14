@@ -123,7 +123,7 @@ export function LandingPage() {
             <DhandlyLogo />
           </Link>
 
-          <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600">
+          <nav className="hidden lg:flex items-center gap-7 text-sm font-medium text-slate-600">
             <a href="#problem" className="hover:text-slate-900 transition-colors">
               Why DHANDLY
             </a>
@@ -141,7 +141,7 @@ export function LandingPage() {
             </a>
           </nav>
 
-          <div className="hidden md:flex items-center gap-3">
+          <div className="hidden lg:flex items-center gap-3">
             <Link
               href="/login"
               className="rounded-lg px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 transition-colors"
@@ -160,15 +160,16 @@ export function LandingPage() {
           <button
             type="button"
             aria-label="Toggle navigation menu"
+            aria-expanded={mobileOpen}
             onClick={() => setMobileOpen(!mobileOpen)}
-            className="md:hidden rounded-lg p-2 text-slate-600 hover:bg-slate-100"
+            className="lg:hidden rounded-lg p-2 text-slate-600 hover:bg-slate-100"
           >
             {mobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
           </button>
         </div>
 
         {mobileOpen && (
-          <div className="md:hidden border-t border-slate-200 bg-white px-4 py-4 space-y-3 text-sm">
+          <div className="lg:hidden border-t border-slate-200 bg-white px-4 py-4 space-y-3 text-sm">
             <a href="#problem" onClick={() => setMobileOpen(false)} className="block py-1 text-slate-700">
               Why DHANDLY
             </a>
@@ -557,6 +558,7 @@ export function LandingPage() {
                 <div key={item.q} className="p-4 sm:p-5">
                   <button
                     type="button"
+                    aria-expanded={isOpen}
                     onClick={() => setOpenFaq(isOpen ? null : idx)}
                     className="flex w-full items-center justify-between text-left text-sm font-semibold text-slate-900"
                   >

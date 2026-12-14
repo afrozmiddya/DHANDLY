@@ -515,6 +515,7 @@ export function PaymentsModule({
   const [customerId, setCustomerId] = useState("");
   const [amount, setAmount] = useState("");
   const [method, setMethod] = useState<"cash" | "upi" | "bank_transfer" | "card" | "other">("cash");
+  const [submitting, setSubmitting] = useState(false);
 
   async function load() {
     const [pRes, cRes] = await Promise.all([fetch("/api/payments"), fetch("/api/customers")]);
@@ -533,27 +534,33 @@ export function PaymentsModule({
 
   async function handleRecord(e: React.FormEvent) {
     e.preventDefault();
-    const res = await fetch("/api/payments", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        customerId,
-        amount: Number(amount),
-        method,
-        idempotencyKey: `ui-pay-${customerId}-${Date.now()}`,
-      }),
-    });
-    const data = await res.json();
-    if (res.ok) {
-      setAmount("");
-      onNotify(
-        `Recorded ₹${data.result.payment.amount}. Remaining due: ₹${data.result.customerOutstanding}`,
-        "success"
-      );
-      await load();
-      onRefresh();
-    } else {
-      onNotify(data.error || "Failed to record payment", "error");
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/payments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          customerId,
+          amount: Number(amount),
+          method,
+          idempotencyKey: `ui-pay-${customerId}-${Date.now()}`,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setAmount("");
+        onNotify(
+          `Recorded ₹${data.result.payment.amount}. Remaining due: ₹${data.result.customerOutstanding}`,
+          "success"
+        );
+        await load();
+        onRefresh();
+      } else {
+        onNotify(data.error || "Failed to record payment", "error");
+      }
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -602,9 +609,10 @@ export function PaymentsModule({
         </select>
         <button
           type="submit"
-          className="rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-800"
+          disabled={submitting}
+          className="rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-800 disabled:opacity-50"
         >
-          Record Payment
+          {submitting ? "Recording..." : "Record Payment"}
         </button>
       </form>
 

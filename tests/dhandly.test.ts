@@ -171,6 +171,30 @@ describe("DHANDLY Core Business Operations & Safeguards", () => {
     expect(rem.status).toBe("success");
   });
 
+  it("verifies multi-payment ledger math: ₹1,000 order - ₹300 - ₹200 = ₹500 outstanding", async () => {
+    const ctx = getDemoCtx();
+    const orderRes = await execOrderCreate(ctx, {
+      customerNameOrId: "Ledger Test Customer",
+      items: [
+        { productNameOrId: "Basmati Rice", quantity: 10 }, // 800
+        { productNameOrId: "Sugar", quantity: 4 }, // 200
+      ],
+      paymentAmount: 300,
+      paymentMethod: "cash",
+    });
+    expect(orderRes.status).toBe("success");
+    expect(orderRes.data?.totalAmount).toBe(1000);
+    expect(orderRes.data?.customerOutstanding).toBe(700);
+
+    const pay2 = await execPaymentRecord(ctx, {
+      customerNameOrId: "Ledger Test Customer",
+      amount: 200,
+      method: "upi",
+    });
+    expect(pay2.status).toBe("success");
+    expect(pay2.data?.customerOutstanding).toBe(500);
+  });
+
   it("enforces shop-level tenant isolation", async () => {
     const shopB = getOrCreateShopDataset("22222222-2222-4222-8222-222222222222", "Other Shop");
     const duesB = await execReportDues({ shop: shopB.shop, userId: "other-user" });

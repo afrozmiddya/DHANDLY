@@ -149,7 +149,11 @@ export function ChatAssistant({
       if (!res.ok) throw new Error(data.error || "Failed to confirm order");
 
       setMessages((prev) => [
-        ...prev,
+        ...prev.map((m) =>
+          m.pendingConfirmation?.token === pending.token
+            ? { ...m, pendingConfirmation: undefined }
+            : m
+        ),
         {
           id: `conf-${Date.now()}`,
           role: "assistant",
