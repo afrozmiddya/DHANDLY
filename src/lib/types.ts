@@ -383,6 +383,62 @@ export interface ExecutedAction {
   data?: Record<string, unknown>;
 }
 
+export interface WhatsAppConnection {
+  id: string;
+  shop_id: string;
+  phone_number_id: string;
+  display_phone_number: string | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WhatsAppDraftItem {
+  extracted_name: string;
+  quantity: number | null;
+  unit: string | null;
+  matched_product_id: string | null;
+  matched_product_name: string | null;
+  match_status: "matched" | "ambiguous" | "unmatched";
+  uncertain?: boolean;
+}
+
+export interface WhatsAppOrderDraft {
+  id: string;
+  shop_id: string;
+  message_id: string;
+  customer_id: string | null;
+  extracted_customer_name: string | null;
+  extracted_customer_phone: string | null;
+  delivery_date: string | null;
+  notes: string | null;
+  items: WhatsAppDraftItem[];
+  uncertain_fields: string[];
+  status: "pending" | "confirmed" | "dismissed";
+  confirmed_order_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WhatsAppInboxMessage {
+  id: string;
+  shop_id: string;
+  phone_number_id: string;
+  wamid: string;
+  sender_phone: string;
+  sender_name: string | null;
+  message_type: string;
+  text_body: string | null;
+  message_timestamp: string;
+  processing_status: "new" | "extracted" | "needs_attention" | "reviewed" | "confirmed" | "ignored" | "error";
+  processing_error: string | null;
+  matched_customer_id: string | null;
+  matched_customer_name?: string | null;
+  draft?: WhatsAppOrderDraft | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface ChatTurnResponse {
   conversationId: string;
   reply: string;

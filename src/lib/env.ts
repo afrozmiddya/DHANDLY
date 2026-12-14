@@ -20,6 +20,8 @@ export function getEnv() {
     openaiApiKey: process.env.OPENAI_API_KEY || "",
     aiModel: process.env.AI_MODEL || "",
     allowLocalDemo: process.env.DHANDLY_ALLOW_LOCAL_DEMO === "true",
+    whatsappVerifyToken: process.env.WHATSAPP_VERIFY_TOKEN || "",
+    whatsappAppSecret: process.env.WHATSAPP_APP_SECRET || "",
   };
 }
 
