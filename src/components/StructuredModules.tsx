@@ -29,7 +29,6 @@ import type { IntegrationStatus } from "@/lib/env";
 export type SectionKey =
   | "overview"
   | "assistant"
-  | "whatsapp"
   | "customers"
   | "products"
   | "orders"

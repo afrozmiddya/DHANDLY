@@ -11,7 +11,6 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
-  MessageCircle,
   Package,
   Receipt,
   RotateCcw,
@@ -30,7 +29,6 @@ import {
   ReturnsModule,
   SuppliersPurchasesModule,
 } from "@/components/ErpModules";
-import { WhatsAppInboxModule } from "@/components/WhatsAppInboxModule";
 import {
   CustomersModule,
   DailyOpsModule,
@@ -79,7 +77,6 @@ interface DashboardData {
 const NAV_ITEMS: Array<{ key: SectionKey; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { key: "overview", label: "Overview", icon: LayoutDashboard },
   { key: "assistant", label: "AI Assistant", icon: Sparkles },
-  { key: "whatsapp", label: "WhatsApp Inbox", icon: MessageCircle },
   { key: "customers", label: "Customers", icon: Users },
   { key: "products", label: "Products", icon: Package },
   { key: "orders", label: "Orders", icon: ShoppingBag },
@@ -413,9 +410,6 @@ export function DhandlyWorkspace() {
 
           {section === "assistant" && (
             <ChatAssistant onDataChanged={loadDashboard} onNotify={notify} />
-          )}
-          {section === "whatsapp" && (
-            <WhatsAppInboxModule onNotify={notify} onRefresh={loadDashboard} />
           )}
           {section === "customers" && (
             <CustomersModule onNotify={notify} onRefresh={loadDashboard} />
