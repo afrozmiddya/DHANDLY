@@ -784,90 +784,296 @@ export async function recordPayment(input: {
   }
 
   const db = getAdmin();
-  if (input.idempotencyKey) {
-    const { data: existing } = await db
-      .from("idempotency_keys")
-      .select("response")
-      .eq("shop_id", input.shopId)
-      .eq("key", input.idempotencyKey)
-      .maybeSingle();
-    if (existing?.response) {
-      return existing.response as { payment: Payment; customerOutstanding: number };
-    }
-  }
-
-  const { data: payment, error } = await db
-    .from("payments")
-    .insert({
-      shop_id: input.shopId,
-      customer_id: input.customerId,
-      invoice_id: input.invoiceId ?? null,
-      amount: input.amount,
-      method: input.method ?? "cash",
-      notes: input.notes ?? "Customer payment recorded",
-    })
-    .select("*")
-    .single();
-  if (error) throw new Error(error.message);
-
-  await db.from("customer_ledger_entries").insert({
-    shop_id: input.shopId,
-    customer_id: input.customerId,
-    entry_date: new Date().toISOString(),
-    entry_type: "payment_credit",
-    reference_type: "payment",
-    reference_id: payment.id,
-    reference_number: payment.reference || "PAYMENT",
-    debit: 0,
-    credit: Number(input.amount),
-    description: input.notes ?? `Payment (${input.method ?? "cash"})`,
+  const { data: rpcData, error: rpcError } = await db.rpc("record_payment_tx", {
+    p_shop_id: input.shopId,
+    p_customer_id: input.customerId,
+    p_amount: input.amount,
+    p_method: input.method ?? "cash",
+    p_invoice_id: input.invoiceId ?? null,
+    p_notes: input.notes ?? null,
+    p_idempotency_key: input.idempotencyKey ?? null,
   });
 
-  // Update open invoices FIFO
-  let remaining = Number(input.amount);
-  const { data: openInvoices } = await db
-    .from("invoices")
-    .select("*")
-    .eq("shop_id", input.shopId)
-    .eq("customer_id", input.customerId)
-    .in("status", ["unpaid", "partial"])
-    .order("created_at", { ascending: true });
-
-  for (const inv of openInvoices || []) {
-    if (remaining <= 0) break;
-    const due = Math.max(Number(inv.total_amount) - Number(inv.paid_amount), 0);
-    const applied = Math.min(due, remaining);
-    const newPaid = Number((Number(inv.paid_amount) + applied).toFixed(2));
-    const newStatus = newPaid >= Number(inv.total_amount) ? "paid" : "partial";
-    await db
-      .from("invoices")
-      .update({ paid_amount: newPaid, status: newStatus, updated_at: new Date().toISOString() })
-      .eq("id", inv.id);
-    remaining = Number((remaining - applied).toFixed(2));
+  if (!rpcError && rpcData) {
+    const parsed = rpcData as { payment: Payment; customerOutstanding: number };
+    return {
+      payment: { ...parsed.payment, amount: Number(parsed.payment.amount) },
+      customerOutstanding: Number(parsed.customerOutstanding ?? 0),
+    };
   }
 
-  const { data: balRow } = await db
-    .from("customer_balances_v")
-    .select("outstanding_balance")
-    .eq("shop_id", input.shopId)
-    .eq("customer_id", input.customerId)
-    .maybeSingle();
+  // Only fall back when the RPC function is not yet deployed in a legacy DB
+  const missingRpc =
+    rpcError?.code === "PGRST202" ||
+    rpcError?.message?.includes("record_payment_tx");
+  if (rpcError && !missingRpc) {
+    if (rpcError.message.includes("not found")) {
+      throw new DhandlyError(rpcError.message, "NOT_FOUND");
+    }
+    throw new DhandlyError(rpcError.message, "VALIDATION");
+  }
 
-  const res = {
-    payment: { ...payment, amount: Number(payment.amount) },
-    customerOutstanding: Number(balRow?.outstanding_balance ?? 0),
-  };
-
+  let claimedKey = false;
   if (input.idempotencyKey) {
-    await db.from("idempotency_keys").insert({
+    const { error: claimErr } = await db.from("idempotency_keys").insert({
       shop_id: input.shopId,
       key: input.idempotencyKey,
       operation: "payment.record",
-      response: res,
+      response: { __pending: true },
     });
+    if (claimErr) {
+      if (claimErr.code === "23505") {
+        const { data: existing } = await db
+          .from("idempotency_keys")
+          .select("response")
+          .eq("shop_id", input.shopId)
+          .eq("key", input.idempotencyKey)
+          .maybeSingle();
+        const resp = existing?.response as { __pending?: boolean; payment?: Payment; customerOutstanding?: number } | null;
+        if (resp && !resp.__pending && resp.payment) {
+          return { payment: resp.payment, customerOutstanding: Number(resp.customerOutstanding ?? 0) };
+        }
+        throw new DhandlyError("Concurrent duplicate payment request in progress", "VALIDATION");
+      }
+      throw new Error(claimErr.message);
+    }
+    claimedKey = true;
   }
 
-  return res;
+  try {
+    const { data: payment, error } = await db
+      .from("payments")
+      .insert({
+        shop_id: input.shopId,
+        customer_id: input.customerId,
+        invoice_id: input.invoiceId ?? null,
+        amount: input.amount,
+        method: input.method ?? "cash",
+        notes: input.notes ?? "Customer payment recorded",
+      })
+      .select("*")
+      .single();
+    if (error) throw new Error(error.message);
+
+    await db.from("customer_ledger_entries").insert({
+      shop_id: input.shopId,
+      customer_id: input.customerId,
+      entry_date: new Date().toISOString(),
+      entry_type: "payment_credit",
+      reference_type: "payment",
+      reference_id: payment.id,
+      reference_number: payment.reference || "PAYMENT",
+      debit: 0,
+      credit: Number(input.amount),
+      description: input.notes ?? `Payment (${input.method ?? "cash"})`,
+    });
+
+    // Update open invoices FIFO
+    let remaining = Number(input.amount);
+    const { data: openInvoices } = await db
+      .from("invoices")
+      .select("*")
+      .eq("shop_id", input.shopId)
+      .eq("customer_id", input.customerId)
+      .in("status", ["unpaid", "partial"])
+      .order("created_at", { ascending: true });
+
+    for (const inv of openInvoices || []) {
+      if (remaining <= 0) break;
+      const due = Math.max(Number(inv.total_amount) - Number(inv.paid_amount), 0);
+      const applied = Math.min(due, remaining);
+      const newPaid = Number((Number(inv.paid_amount) + applied).toFixed(2));
+      const newStatus = newPaid >= Number(inv.total_amount) ? "paid" : "partial";
+      await db
+        .from("invoices")
+        .update({ paid_amount: newPaid, status: newStatus, updated_at: new Date().toISOString() })
+        .eq("id", inv.id);
+      remaining = Number((remaining - applied).toFixed(2));
+    }
+
+    const { data: balRow } = await db
+      .from("customer_balances_v")
+      .select("outstanding_balance")
+      .eq("shop_id", input.shopId)
+      .eq("customer_id", input.customerId)
+      .maybeSingle();
+
+    const res = {
+      payment: { ...payment, amount: Number(payment.amount) },
+      customerOutstanding: Number(balRow?.outstanding_balance ?? 0),
+    };
+
+    if (claimedKey && input.idempotencyKey) {
+      await db
+        .from("idempotency_keys")
+        .update({ response: res })
+        .eq("shop_id", input.shopId)
+        .eq("key", input.idempotencyKey);
+    }
+
+    return res;
+  } catch (err) {
+    if (claimedKey && input.idempotencyKey) {
+      await db
+        .from("idempotency_keys")
+        .delete()
+        .eq("shop_id", input.shopId)
+        .eq("key", input.idempotencyKey);
+    }
+    throw err;
+  }
+}
+
+export interface OrderCorrectionResult {
+  orderId: string;
+  orderNumber: string;
+  invoiceId: string | null;
+  invoiceNumber: string | null;
+  productId: string;
+  productName: string;
+  oldQuantity: number;
+  newQuantity: number;
+  oldTotal: number;
+  newTotal: number;
+  stockDelta: number;
+  customerOutstanding: number;
+}
+
+export async function correctOrderItemQuantity(input: {
+  shopId: string;
+  orderId: string;
+  productId: string;
+  newQuantity: number;
+  reason?: string;
+}): Promise<OrderCorrectionResult> {
+  if (input.newQuantity <= 0) {
+    throw new DhandlyError("Corrected quantity must be greater than zero", "VALIDATION");
+  }
+
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(input.shopId);
+    const order = ds.orders.find((o) => o.id === input.orderId);
+    if (!order) throw new DhandlyError("Order not found in shop", "NOT_FOUND");
+    if (order.status === "cancelled") {
+      throw new DhandlyError("Cannot correct a cancelled order", "VALIDATION");
+    }
+
+    const item = ds.orderItems.find(
+      (oi) => oi.order_id === order.id && oi.product_id === input.productId
+    );
+    if (!item) throw new DhandlyError("Product not found in order", "NOT_FOUND");
+
+    const product = ds.products.find((p) => p.id === input.productId);
+    if (!product) throw new DhandlyError("Product not found in shop", "NOT_FOUND");
+
+    const qtyDelta = Number((input.newQuantity - item.quantity).toFixed(3));
+    if (qtyDelta === 0) {
+      throw new DhandlyError("New quantity matches existing quantity", "VALIDATION");
+    }
+    if (qtyDelta > 0 && product.stock_qty < qtyDelta) {
+      throw new DhandlyError(
+        `Insufficient stock for ${product.name} (available: ${product.stock_qty}, additional needed: ${qtyDelta})`,
+        "INSUFFICIENT_STOCK"
+      );
+    }
+
+    const now = new Date().toISOString();
+    const oldQuantity = item.quantity;
+    const oldTotal = order.total_amount;
+    item.quantity = input.newQuantity;
+    item.line_total = Number((input.newQuantity * item.unit_price).toFixed(2));
+
+    const newSubtotal = Number(
+      ds.orderItems
+        .filter((oi) => oi.order_id === order.id)
+        .reduce((sum, oi) => sum + oi.line_total, 0)
+        .toFixed(2)
+    );
+    const newTotal = Number((newSubtotal + order.tax_amount - order.discount_amount).toFixed(2));
+    order.subtotal = newSubtotal;
+    order.total_amount = newTotal;
+    order.updated_at = now;
+
+    const invoice = ds.invoices.find((inv) => inv.order_id === order.id) || null;
+    if (invoice) {
+      invoice.subtotal = newSubtotal;
+      invoice.total_amount = newTotal;
+      invoice.status =
+        invoice.paid_amount >= newTotal
+          ? "paid"
+          : invoice.paid_amount > 0
+            ? "partial"
+            : "unpaid";
+      invoice.updated_at = now;
+    }
+
+    product.stock_qty = Number((product.stock_qty - qtyDelta).toFixed(3));
+    product.updated_at = now;
+
+    ds.stockMovements.push({
+      id: randomUUID(),
+      shop_id: input.shopId,
+      product_id: product.id,
+      movement_type: "adjustment",
+      quantity_delta: -qtyDelta,
+      balance_after: product.stock_qty,
+      reference_type: "order",
+      reference_id: order.id,
+      notes: input.reason || `Order quantity correction: ${order.order_number}`,
+      created_at: now,
+    });
+
+    const totalDelta = Number((newTotal - oldTotal).toFixed(2));
+    if (totalDelta !== 0) {
+      ds.customerLedger.push({
+        id: randomUUID(),
+        shop_id: input.shopId,
+        customer_id: order.customer_id,
+        entry_date: now,
+        entry_type: "manual_adjustment",
+        reference_type: "order",
+        reference_id: order.id,
+        reference_number: order.order_number,
+        debit: totalDelta > 0 ? totalDelta : 0,
+        credit: totalDelta < 0 ? Math.abs(totalDelta) : 0,
+        description: `${input.reason || "Order quantity correction"}: ${product.name} ${oldQuantity} -> ${input.newQuantity}`,
+        created_by: null,
+        created_at: now,
+      });
+    }
+
+    const custBal = computeCustomerBalances(ds).find((b) => b.id === order.customer_id);
+    return {
+      orderId: order.id,
+      orderNumber: order.order_number,
+      invoiceId: invoice?.id || null,
+      invoiceNumber: invoice?.invoice_number || null,
+      productId: product.id,
+      productName: product.name,
+      oldQuantity,
+      newQuantity: input.newQuantity,
+      oldTotal,
+      newTotal,
+      stockDelta: -qtyDelta,
+      customerOutstanding: custBal?.outstanding_balance ?? 0,
+    };
+  }
+
+  const db = getAdmin();
+  const { data, error } = await db.rpc("correct_order_item_tx", {
+    p_shop_id: input.shopId,
+    p_order_id: input.orderId,
+    p_product_id: input.productId,
+    p_new_quantity: input.newQuantity,
+    p_reason: input.reason ?? "Order quantity correction",
+  });
+  if (error) {
+    if (error.message.includes("not found")) {
+      throw new DhandlyError(error.message, "NOT_FOUND");
+    }
+    throw new DhandlyError(error.message, "VALIDATION");
+  }
+  return data as OrderCorrectionResult;
 }
 
 export async function listOrders(shopId: string, customerId?: string): Promise<Order[]> {

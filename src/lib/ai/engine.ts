@@ -20,6 +20,7 @@ import {
   execExpenseCreate,
   execInventoryGet,
   execInvoicePdfLink,
+  execOrderCorrect,
   execOrderCreate,
   execOrderRepeat,
   execPaymentRecord,
@@ -31,8 +32,10 @@ import {
   execReportDailyDeliveries,
   execReportDues,
   execReportSales,
+  execReturnCreate,
   execSupplierDuesGet,
   ExpenseCreateSchema,
+  OrderCorrectSchema,
   OrderCreateSchema,
   OrderRepeatSchema,
   PaymentRecordSchema,
@@ -40,6 +43,7 @@ import {
   ProductSearchSchema,
   ProductUpdateSchema,
   ReminderDraftSchema,
+  ReturnCreateSchema,
   type ToolExecutionContext,
 } from "@/lib/ai/tools";
 import type { ChatTurnResponse, ExecutedAction, Shop } from "@/lib/types";
@@ -271,6 +275,37 @@ const GEMINI_FUNCTION_DECLARATIONS = [
       required: ["invoiceNumberOrCustomer"],
     },
   },
+  {
+    name: "order_correct",
+    description: "Atomically correct an item quantity on an existing order, updating order, invoice, stock, and customer ledger.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        customerNameOrId: { type: "STRING" },
+        orderNumberOrId: { type: "STRING" },
+        productNameOrId: { type: "STRING" },
+        newQuantity: { type: "NUMBER" },
+        reason: { type: "STRING" },
+      },
+      required: ["customerNameOrId", "productNameOrId", "newQuantity"],
+    },
+  },
+  {
+    name: "return_create",
+    description: "Atomically record a customer product return against an invoice, restoring stock and crediting the customer.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        customerNameOrId: { type: "STRING" },
+        invoiceNumberOrId: { type: "STRING" },
+        productNameOrId: { type: "STRING" },
+        quantity: { type: "NUMBER" },
+        refundMode: { type: "STRING", enum: ["credit_ledger", "cash_refund", "advance"] },
+        reason: { type: "STRING" },
+      },
+      required: ["customerNameOrId", "productNameOrId", "quantity"],
+    },
+  },
 ];
 
 async function executeNamedTool(
@@ -319,6 +354,10 @@ async function executeNamedTool(
       return execSupplierDuesGet(ctx);
     case "invoice_pdf_link":
       return execInvoicePdfLink(ctx, args);
+    case "order_correct":
+      return execOrderCorrect(ctx, args);
+    case "return_create":
+      return execReturnCreate(ctx, args);
     default:
       return { tool: name, status: "error", summary: `Unknown tool: ${name}` };
   }
@@ -386,6 +425,10 @@ async function runGeminiToolLoop(params: {
         };
       }
       params.actions.push(actionResult);
+      if (actionResult.status === "needs_clarification") {
+        // Hard server-side stop: never allow the LLM to guess a candidate UUID in a follow-up step of the same turn
+        return actionResult.summary;
+      }
       responseParts.push({
         functionResponse: {
           name: fc.name,
@@ -456,6 +499,7 @@ export async function runBusinessAssistantTurn(params: {
   const toolCtx: ToolExecutionContext = {
     shop: params.shop,
     userId: params.userId,
+    userMessage: params.message,
     onMemorySaved: () => {
       savedCount += 1;
     },
@@ -606,6 +650,16 @@ export async function runBusinessAssistantTurn(params: {
           description: "Generate the downloadable PDF link for a customer's invoice.",
           parameters: z.object({ invoiceNumberOrCustomer: z.string().min(1) }),
           execute: async (args) => runTool(() => execInvoicePdfLink(toolCtx, args)),
+        }),
+        order_correct: tool({
+          description: "Atomically correct an item quantity on an existing order, updating order, invoice, stock, and ledger.",
+          parameters: OrderCorrectSchema,
+          execute: async (args) => runTool(() => execOrderCorrect(toolCtx, args)),
+        }),
+        return_create: tool({
+          description: "Atomically record a customer product return against an invoice, restoring stock and crediting the customer.",
+          parameters: ReturnCreateSchema,
+          execute: async (args) => runTool(() => execReturnCreate(toolCtx, args)),
         }),
       },
     });

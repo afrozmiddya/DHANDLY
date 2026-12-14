@@ -1,0 +1,326 @@
+-- ============================================================================
+-- DHANDLY P0 Financial Safety Migration (0004)
+-- 1. Atomic database-enforced idempotent payment recording: record_payment_tx
+-- 2. Atomic order item quantity correction: correct_order_item_tx
+-- Safe to apply on top of 0001+0002 OR 0001+0002+0003.
+-- ============================================================================
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_idempotency_keys_shop_key
+  ON public.idempotency_keys (shop_id, key);
+
+-- ----------------------------------------------------------------------------
+-- 1. Atomic Payment Recording with DB-Enforced Idempotency
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.record_payment_tx(
+  p_shop_id uuid,
+  p_customer_id uuid,
+  p_amount numeric,
+  p_method text DEFAULT 'cash',
+  p_invoice_id uuid DEFAULT NULL,
+  p_notes text DEFAULT NULL,
+  p_idempotency_key text DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_existing jsonb;
+  v_claimed boolean := false;
+  v_customer_exists boolean;
+  v_payment_id uuid;
+  v_payment_row jsonb;
+  v_remaining numeric;
+  v_inv record;
+  v_due numeric;
+  v_applied numeric;
+  v_new_paid numeric;
+  v_new_status text;
+  v_outstanding numeric := 0;
+  v_result jsonb;
+BEGIN
+  IF p_amount IS NULL OR p_amount <= 0 THEN
+    RAISE EXCEPTION 'Payment amount must be greater than zero';
+  END IF;
+
+  -- Serialize idempotency key at database level BEFORE any financial mutation.
+  IF p_idempotency_key IS NOT NULL AND length(trim(p_idempotency_key)) > 0 THEN
+    INSERT INTO public.idempotency_keys (shop_id, key, operation, response)
+    VALUES (p_shop_id, p_idempotency_key, 'payment.record', '{"__pending": true}'::jsonb)
+    ON CONFLICT (shop_id, key) DO NOTHING;
+
+    IF FOUND THEN
+      v_claimed := true;
+    ELSE
+      SELECT response INTO v_existing
+      FROM public.idempotency_keys
+      WHERE shop_id = p_shop_id AND key = p_idempotency_key;
+
+      IF v_existing IS NOT NULL AND COALESCE((v_existing->>'__pending')::boolean, false) = false THEN
+        RETURN v_existing;
+      END IF;
+      RAISE EXCEPTION 'Concurrent duplicate payment request in progress for key %', p_idempotency_key;
+    END IF;
+  END IF;
+
+  SELECT EXISTS(
+    SELECT 1 FROM public.customers WHERE id = p_customer_id AND shop_id = p_shop_id
+  ) INTO v_customer_exists;
+
+  IF NOT v_customer_exists THEN
+    RAISE EXCEPTION 'Customer not found in shop';
+  END IF;
+
+  INSERT INTO public.payments (
+    shop_id, customer_id, invoice_id, amount, method, notes
+  ) VALUES (
+    p_shop_id,
+    p_customer_id,
+    p_invoice_id,
+    round(p_amount, 2),
+    COALESCE(p_method, 'cash'),
+    COALESCE(p_notes, 'Customer payment recorded')
+  )
+  RETURNING id, to_jsonb(payments.*) INTO v_payment_id, v_payment_row;
+
+  -- Append immutable ledger entry when 0003 customer_ledger_entries exists
+  IF to_regclass('public.customer_ledger_entries') IS NOT NULL THEN
+    INSERT INTO public.customer_ledger_entries (
+      shop_id, customer_id, entry_date, entry_type, reference_type,
+      reference_id, reference_number, debit, credit, description
+    ) VALUES (
+      p_shop_id,
+      p_customer_id,
+      now(),
+      'payment_credit',
+      'payment',
+      v_payment_id,
+      'PAYMENT',
+      0,
+      round(p_amount, 2),
+      COALESCE(p_notes, 'Payment (' || COALESCE(p_method, 'cash') || ')')
+    );
+  END IF;
+
+  -- Allocate FIFO across open invoices with row-level locks
+  v_remaining := round(p_amount, 2);
+  FOR v_inv IN
+    SELECT id, total_amount, paid_amount
+    FROM public.invoices
+    WHERE shop_id = p_shop_id
+      AND customer_id = p_customer_id
+      AND status IN ('unpaid', 'partial', 'issued', 'partially_paid', 'overdue')
+    ORDER BY created_at ASC
+    FOR UPDATE
+  LOOP
+    EXIT WHEN v_remaining <= 0;
+    v_due := GREATEST(COALESCE(v_inv.total_amount, 0) - COALESCE(v_inv.paid_amount, 0), 0);
+    IF v_due > 0 THEN
+      v_applied := LEAST(v_due, v_remaining);
+      v_new_paid := round(COALESCE(v_inv.paid_amount, 0) + v_applied, 2);
+      v_new_status := CASE WHEN v_new_paid >= COALESCE(v_inv.total_amount, 0) THEN 'paid' ELSE 'partial' END;
+
+      UPDATE public.invoices
+      SET paid_amount = v_new_paid,
+          status = v_new_status,
+          updated_at = now()
+      WHERE id = v_inv.id;
+
+      v_remaining := round(v_remaining - v_applied, 2);
+    END IF;
+  END LOOP;
+
+  SELECT COALESCE(outstanding_balance, 0)
+  INTO v_outstanding
+  FROM public.customer_balances_v
+  WHERE shop_id = p_shop_id AND customer_id = p_customer_id;
+
+  v_result := jsonb_build_object(
+    'payment', v_payment_row,
+    'customerOutstanding', COALESCE(v_outstanding, 0)
+  );
+
+  IF v_claimed THEN
+    UPDATE public.idempotency_keys
+    SET response = v_result
+    WHERE shop_id = p_shop_id AND key = p_idempotency_key;
+  END IF;
+
+  RETURN v_result;
+END;
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 2. Atomic Order Item Quantity Correction (Order + Invoice + Stock + Ledger)
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.correct_order_item_tx(
+  p_shop_id uuid,
+  p_order_id uuid,
+  p_product_id uuid,
+  p_new_quantity numeric,
+  p_reason text DEFAULT 'Order quantity correction'
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_order record;
+  v_item record;
+  v_invoice record;
+  v_product record;
+  v_qty_delta numeric;
+  v_new_line_total numeric;
+  v_old_total numeric;
+  v_new_total numeric;
+  v_total_delta numeric;
+  v_new_inv_status text;
+  v_outstanding numeric := 0;
+BEGIN
+  IF p_new_quantity IS NULL OR p_new_quantity <= 0 THEN
+    RAISE EXCEPTION 'Corrected quantity must be greater than zero';
+  END IF;
+
+  SELECT * INTO v_order
+  FROM public.orders
+  WHERE id = p_order_id AND shop_id = p_shop_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Order not found in shop';
+  END IF;
+
+  IF v_order.status = 'cancelled' THEN
+    RAISE EXCEPTION 'Cannot correct a cancelled order';
+  END IF;
+
+  SELECT * INTO v_item
+  FROM public.order_items
+  WHERE order_id = p_order_id AND product_id = p_product_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Product not found in order';
+  END IF;
+
+  SELECT * INTO v_product
+  FROM public.products
+  WHERE id = p_product_id AND shop_id = p_shop_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Product not found in shop';
+  END IF;
+
+  -- Positive delta means customer ordered MORE (deduct stock); negative means LESS (restore stock)
+  v_qty_delta := round(p_new_quantity - v_item.quantity, 3);
+  IF v_qty_delta = 0 THEN
+    RAISE EXCEPTION 'New quantity matches existing quantity';
+  END IF;
+
+  IF v_qty_delta > 0 AND v_product.stock_qty < v_qty_delta THEN
+    RAISE EXCEPTION 'Insufficient stock for % (available: %, additional needed: %)', v_product.name, v_product.stock_qty, v_qty_delta;
+  END IF;
+
+  v_new_line_total := round(p_new_quantity * v_item.unit_price, 2);
+
+  UPDATE public.order_items
+  SET quantity = p_new_quantity,
+      line_total = v_new_line_total
+  WHERE id = v_item.id;
+
+  SELECT COALESCE(SUM(line_total), 0) INTO v_new_total
+  FROM public.order_items
+  WHERE order_id = p_order_id;
+
+  v_old_total := COALESCE(v_order.total_amount, 0);
+  v_total_delta := round(v_new_total - v_old_total, 2);
+
+  UPDATE public.orders
+  SET subtotal = v_new_total,
+      total_amount = round(v_new_total + COALESCE(tax_amount, 0) - COALESCE(discount_amount, 0), 2),
+      updated_at = now()
+  WHERE id = p_order_id;
+
+  SELECT * INTO v_invoice
+  FROM public.invoices
+  WHERE order_id = p_order_id AND shop_id = p_shop_id
+  FOR UPDATE;
+
+  IF FOUND THEN
+    v_new_inv_status := CASE
+      WHEN COALESCE(v_invoice.paid_amount, 0) >= v_new_total THEN 'paid'
+      WHEN COALESCE(v_invoice.paid_amount, 0) > 0 THEN 'partial'
+      ELSE 'unpaid'
+    END;
+
+    UPDATE public.invoices
+    SET subtotal = v_new_total,
+        total_amount = round(v_new_total + COALESCE(tax_amount, 0) - COALESCE(discount_amount, 0), 2),
+        status = v_new_inv_status,
+        updated_at = now()
+    WHERE id = v_invoice.id;
+
+    UPDATE public.invoice_items
+    SET quantity = p_new_quantity,
+        line_total = v_new_line_total
+    WHERE invoice_id = v_invoice.id AND product_id = p_product_id;
+  END IF;
+
+  -- Adjust product stock by -v_qty_delta
+  UPDATE public.products
+  SET stock_qty = round(stock_qty - v_qty_delta, 3),
+      updated_at = now()
+  WHERE id = p_product_id;
+
+  INSERT INTO public.stock_movements (shop_id, product_id, change_qty, reason, reference_type, reference_id)
+  VALUES (
+    p_shop_id,
+    p_product_id,
+    -v_qty_delta,
+    COALESCE(p_reason, 'Order quantity correction: ' || v_order.order_number),
+    'order',
+    p_order_id
+  );
+
+  IF to_regclass('public.customer_ledger_entries') IS NOT NULL AND v_total_delta <> 0 THEN
+    INSERT INTO public.customer_ledger_entries (
+      shop_id, customer_id, entry_date, entry_type, reference_type,
+      reference_id, reference_number, debit, credit, description
+    ) VALUES (
+      p_shop_id,
+      v_order.customer_id,
+      now(),
+      'manual_adjustment',
+      'order',
+      p_order_id,
+      v_order.order_number,
+      CASE WHEN v_total_delta > 0 THEN v_total_delta ELSE 0 END,
+      CASE WHEN v_total_delta < 0 THEN ABS(v_total_delta) ELSE 0 END,
+      COALESCE(p_reason, 'Order quantity correction') || ': ' || v_product.name || ' ' || v_item.quantity || ' -> ' || p_new_quantity
+    );
+  END IF;
+
+  SELECT COALESCE(outstanding_balance, 0)
+  INTO v_outstanding
+  FROM public.customer_balances_v
+  WHERE shop_id = p_shop_id AND customer_id = v_order.customer_id;
+
+  RETURN jsonb_build_object(
+    'orderId', p_order_id,
+    'orderNumber', v_order.order_number,
+    'invoiceId', v_invoice.id,
+    'invoiceNumber', v_invoice.invoice_number,
+    'productId', p_product_id,
+    'productName', v_product.name,
+    'oldQuantity', v_item.quantity,
+    'newQuantity', p_new_quantity,
+    'oldTotal', v_old_total,
+    'newTotal', v_new_total,
+    'stockDelta', -v_qty_delta,
+    'customerOutstanding', COALESCE(v_outstanding, 0)
+  );
+END;
+$$;

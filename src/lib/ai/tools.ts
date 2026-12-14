@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  correctOrderItemQuantity,
   createCustomer,
   createExpense,
   createOrderTransaction,
@@ -15,10 +16,17 @@ import {
   updateProduct,
 } from "@/lib/db/repository";
 import {
+  createProductReturn,
+  getInvoiceDetail,
   listCustomerLedger,
   listCustomersWithAdvances,
   listSuppliers,
 } from "@/lib/db/erp-repository";
+import {
+  validateOrderAuthorization,
+  validatePaymentAuthorization,
+  validateProductUpdateAuthorization,
+} from "@/lib/ai/authorization";
 import {
   correctCustomerPaymentMemory,
   retrieveScopedMemory,
@@ -30,6 +38,7 @@ import type { ExecutedAction, Shop } from "@/lib/types";
 export interface ToolExecutionContext {
   shop: Shop;
   userId: string;
+  userMessage?: string;
   onMemorySaved?: () => void;
   onMemoryCorrected?: () => void;
 }
@@ -119,6 +128,23 @@ export const ExpenseCreateSchema = z.object({
 export const ReminderDraftSchema = z.object({
   customerNameOrId: z.string().min(1),
   tone: z.enum(["polite", "firm", "friendly"]).default("polite"),
+});
+
+export const OrderCorrectSchema = z.object({
+  customerNameOrId: z.string().min(1),
+  orderNumberOrId: z.string().optional(),
+  productNameOrId: z.string().min(1),
+  newQuantity: z.number().positive(),
+  reason: z.string().optional(),
+});
+
+export const ReturnCreateSchema = z.object({
+  customerNameOrId: z.string().min(1),
+  invoiceNumberOrId: z.string().optional(),
+  productNameOrId: z.string().min(1),
+  quantity: z.number().positive(),
+  refundMode: z.enum(["credit_ledger", "cash_refund", "advance"]).default("credit_ledger"),
+  reason: z.string().optional(),
 });
 
 async function resolveCustomer(shopId: string, nameOrId: string) {
@@ -228,6 +254,14 @@ export async function execProductUpdate(
   rawArgs: unknown
 ): Promise<ExecutedAction> {
   const args = ProductUpdateSchema.parse(rawArgs);
+  const authCheck = validateProductUpdateAuthorization({ userMessage: ctx.userMessage });
+  if (!authCheck.ok) {
+    return {
+      tool: "product.update",
+      status: "error",
+      summary: authCheck.reason || "Standalone stock update blocked for order/return context.",
+    };
+  }
   const resolved = await resolveProduct(ctx.shop.id, args.productNameOrId);
   if (resolved.ambiguous.length > 1) {
     return {
@@ -294,6 +328,18 @@ export async function execOrderCreate(
     }
     const created = await createCustomer(ctx.shop.id, { name: args.customerNameOrId });
     customer = { ...created, total_billed: 0, total_paid: 0, outstanding_balance: 0 };
+  }
+
+  const orderAuth = validateOrderAuthorization({
+    userMessage: ctx.userMessage,
+    customer,
+  });
+  if (!orderAuth.ok) {
+    return {
+      tool: "order.create",
+      status: "needs_clarification",
+      summary: orderAuth.reason || "Order requires explicit customer and intent confirmation.",
+    };
   }
 
   const resolvedItems: Array<{ productId: string; quantity: number; name: string }> = [];
@@ -537,6 +583,19 @@ export async function execPaymentRecord(
     };
   }
 
+  const payAuth = validatePaymentAuthorization({
+    userMessage: ctx.userMessage,
+    customer,
+    amount: args.amount,
+  });
+  if (!payAuth.ok) {
+    return {
+      tool: "payment.record",
+      status: "needs_clarification",
+      summary: payAuth.reason || "Payment requires explicit customer, direction, and amount.",
+    };
+  }
+
   const res = await recordPayment({
     shopId: ctx.shop.id,
     customerId: customer.id,
@@ -767,4 +826,188 @@ export async function execInvoicePdfLink(
     summary: `PDF ready for ${match.invoice_number} (${match.customer_name || "Customer"}, ₹${match.total_amount}): /api/invoices/${match.id}/pdf`,
     data: { invoiceId: match.id, invoiceNumber: match.invoice_number, pdfUrl: `/api/invoices/${match.id}/pdf` },
   };
+}
+
+export async function execOrderCorrect(
+  ctx: ToolExecutionContext,
+  rawArgs: unknown
+): Promise<ExecutedAction> {
+  const args = OrderCorrectSchema.parse(rawArgs);
+  const { match: customer, ambiguous } = await resolveCustomer(ctx.shop.id, args.customerNameOrId);
+  if (ambiguous.length > 1) {
+    return {
+      tool: "order.correct",
+      status: "needs_clarification",
+      summary: `Multiple customers match "${args.customerNameOrId}": ${ambiguous.map((c) => c.name).join(", ")}. Which customer's order should be corrected?`,
+      data: { candidates: ambiguous },
+    };
+  }
+  if (!customer) {
+    return {
+      tool: "order.correct",
+      status: "error",
+      summary: `Customer "${args.customerNameOrId}" not found.`,
+    };
+  }
+
+  const prodRes = await resolveProduct(ctx.shop.id, args.productNameOrId);
+  if (prodRes.ambiguous.length > 1) {
+    return {
+      tool: "order.correct",
+      status: "needs_clarification",
+      summary: `Multiple products match "${args.productNameOrId}": ${prodRes.ambiguous.map((p) => p.name).join(", ")}.`,
+    };
+  }
+  if (!prodRes.match) {
+    return {
+      tool: "order.correct",
+      status: "error",
+      summary: `Product "${args.productNameOrId}" not found in your catalogue.`,
+    };
+  }
+
+  const orders = await listOrders(ctx.shop.id, customer.id);
+  const activeOrders = orders.filter((o) => o.status !== "cancelled");
+  let targetOrder = args.orderNumberOrId
+    ? activeOrders.find(
+        (o) => o.id === args.orderNumberOrId || o.order_number.toLowerCase() === args.orderNumberOrId!.toLowerCase()
+      )
+    : undefined;
+
+  if (!targetOrder) {
+    const matchingOrders = activeOrders.filter((o) =>
+      (o.items || []).some((it) => it.product_id === prodRes.match!.id)
+    );
+    if (matchingOrders.length > 1) {
+      return {
+        tool: "order.correct",
+        status: "needs_clarification",
+        summary: `${customer.name} has ${matchingOrders.length} orders containing ${prodRes.match.name} (${matchingOrders.map((o) => `${o.order_number} ₹${o.total_amount}`).join(", ")}). Which order number should I correct?`,
+        data: { orders: matchingOrders.map((o) => ({ id: o.id, orderNumber: o.order_number, totalAmount: o.total_amount })) },
+      };
+    }
+    targetOrder = matchingOrders[0];
+  }
+
+  if (!targetOrder) {
+    return {
+      tool: "order.correct",
+      status: "error",
+      summary: `No active order found for ${customer.name} containing ${prodRes.match.name}.`,
+    };
+  }
+
+  try {
+    const result = await correctOrderItemQuantity({
+      shopId: ctx.shop.id,
+      orderId: targetOrder.id,
+      productId: prodRes.match.id,
+      newQuantity: args.newQuantity,
+      reason: args.reason,
+    });
+
+    await logActivity(ctx.shop.id, {
+      actorUserId: ctx.userId,
+      actionType: "order.correct",
+      entityType: "order",
+      entityId: result.orderId,
+      summary: `Corrected ${result.orderNumber} (${result.productName}: ${result.oldQuantity} -> ${result.newQuantity}). New total ₹${result.newTotal}, customer outstanding ₹${result.customerOutstanding}.`,
+    });
+
+    return {
+      tool: "order.correct",
+      status: "success",
+      summary: `Corrected ${result.orderNumber} for ${customer.name}: ${result.productName} ${result.oldQuantity} → ${result.newQuantity}. Total updated from ₹${result.oldTotal} to ₹${result.newTotal}. Stock adjusted by ${result.stockDelta >= 0 ? `+${result.stockDelta}` : result.stockDelta}. Customer outstanding: ₹${result.customerOutstanding}.`,
+      data: result as unknown as Record<string, unknown>,
+    };
+  } catch (err) {
+    if (err instanceof DhandlyError) {
+      return { tool: "order.correct", status: "error", summary: err.message };
+    }
+    throw err;
+  }
+}
+
+export async function execReturnCreate(
+  ctx: ToolExecutionContext,
+  rawArgs: unknown
+): Promise<ExecutedAction> {
+  const args = ReturnCreateSchema.parse(rawArgs);
+  const { match: customer, ambiguous } = await resolveCustomer(ctx.shop.id, args.customerNameOrId);
+  if (ambiguous.length > 1) {
+    return {
+      tool: "return.create",
+      status: "needs_clarification",
+      summary: `Multiple customers match "${args.customerNameOrId}": ${ambiguous.map((c) => c.name).join(", ")}. Which customer is returning the item?`,
+      data: { candidates: ambiguous },
+    };
+  }
+  if (!customer) {
+    return {
+      tool: "return.create",
+      status: "error",
+      summary: `Customer "${args.customerNameOrId}" not found.`,
+    };
+  }
+
+  const prodRes = await resolveProduct(ctx.shop.id, args.productNameOrId);
+  if (!prodRes.match) {
+    return {
+      tool: "return.create",
+      status: "error",
+      summary: `Product "${args.productNameOrId}" not found in your catalogue.`,
+    };
+  }
+
+  const invoices = (await listInvoices(ctx.shop.id)).filter(
+    (inv) => inv.customer_id === customer.id && inv.status !== "cancelled" && inv.status !== "void"
+  );
+  const targetInv = args.invoiceNumberOrId
+    ? invoices.find(
+        (i) => i.id === args.invoiceNumberOrId || i.invoice_number.toLowerCase() === args.invoiceNumberOrId!.toLowerCase()
+      )
+    : invoices[0];
+
+  if (!targetInv) {
+    return {
+      tool: "return.create",
+      status: "error",
+      summary: `No active invoice found for ${customer.name} to process a return against.`,
+    };
+  }
+
+  try {
+    const detail = await getInvoiceDetail(ctx.shop.id, targetInv.id);
+    const invItem = detail.items.find((it) => it.product_id === prodRes.match!.id);
+    if (!invItem) {
+      return {
+        tool: "return.create",
+        status: "error",
+        summary: `Product "${prodRes.match.name}" was not found on invoice ${targetInv.invoice_number}.`,
+      };
+    }
+
+    const settlementType =
+      args.refundMode === "cash_refund" ? "cash" : "advance";
+    const retRes = await createProductReturn({
+      shopId: ctx.shop.id,
+      invoiceId: targetInv.id,
+      settlementType,
+      restoreStock: true,
+      reason: args.reason || "Customer product return via chat",
+      items: [{ productId: prodRes.match.id, quantity: args.quantity }],
+    });
+
+    return {
+      tool: "return.create",
+      status: "success",
+      summary: `Recorded return for ${customer.name} against ${targetInv.invoice_number}: ${args.quantity} ${prodRes.match.unit} ${prodRes.match.name} (₹${retRes.returnRecord.total_amount} ${args.refundMode}).`,
+      data: retRes as unknown as Record<string, unknown>,
+    };
+  } catch (err) {
+    if (err instanceof DhandlyError) {
+      return { tool: "return.create", status: "error", summary: err.message };
+    }
+    throw err;
+  }
 }
