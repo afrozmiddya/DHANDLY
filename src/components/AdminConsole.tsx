@@ -151,7 +151,7 @@ export function AdminConsole() {
           </div>
           <p className="text-xs text-slate-600">{error.message}</p>
           <div className="flex gap-2 pt-1">
-            <Link href="/" className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white">
+            <Link href="/app" className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white">
               Go to Shop Dashboard
             </Link>
             <button

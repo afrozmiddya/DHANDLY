@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import Link from "next/link";
 import { DhandlyLogo } from "@/components/DhandlyLogo";
 import { createSupabaseBrowserClient } from "@/lib/supabase/client";
 
@@ -29,7 +30,7 @@ export default function LoginPage() {
         const { data, error } = await supabase.auth.signInWithPassword({ email, password });
         if (error) throw error;
         const role = data.user?.app_metadata?.role;
-        window.location.href = role === "admin" ? "/admin" : "/";
+        window.location.href = role === "admin" ? "/admin" : "/app";
       } else {
         const { error } = await supabase.auth.signUp({
           email,
@@ -110,7 +111,10 @@ export default function LoginPage() {
           </button>
         </form>
 
-        <div className="text-center text-xs text-slate-500">
+        <div className="flex items-center justify-between text-xs text-slate-500 pt-1">
+          <Link href="/" className="text-slate-500 hover:text-slate-800 hover:underline">
+            ← Back to Home
+          </Link>
           {mode === "signin" ? (
             <button type="button" onClick={() => setMode("signup")} className="text-teal-700 hover:underline">
               New shop owner? Register here

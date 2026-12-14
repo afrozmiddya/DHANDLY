@@ -1,5 +1,5 @@
-import { DhandlyWorkspace } from "@/components/DhandlyWorkspace";
+import { LandingPage } from "@/components/LandingPage";
 
 export default function HomePage() {
-  return <DhandlyWorkspace />;
+  return <LandingPage />;
 }
