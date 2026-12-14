@@ -24,8 +24,10 @@ import {
 } from "@/lib/db/erp-repository";
 import {
   validateOrderAuthorization,
+  validateOrderCorrectionAuthorization,
   validatePaymentAuthorization,
   validateProductUpdateAuthorization,
+  validateReturnAuthorization,
 } from "@/lib/ai/authorization";
 import {
   correctCustomerPaymentMemory,
@@ -330,9 +332,11 @@ export async function execOrderCreate(
     customer = { ...created, total_billed: 0, total_paid: 0, outstanding_balance: 0 };
   }
 
+  const allCustomers = await listCustomers(ctx.shop.id);
   const orderAuth = validateOrderAuthorization({
     userMessage: ctx.userMessage,
     customer,
+    allCustomers,
   });
   if (!orderAuth.ok) {
     return {
@@ -340,6 +344,21 @@ export async function execOrderCreate(
       status: "needs_clarification",
       summary: orderAuth.reason || "Order requires explicit customer and intent confirmation.",
     };
+  }
+  if (args.paymentAmount > 0) {
+    const payAuth = validatePaymentAuthorization({
+      userMessage: ctx.userMessage,
+      customer,
+      allCustomers,
+      amount: args.paymentAmount,
+    });
+    if (!payAuth.ok) {
+      return {
+        tool: "order.create",
+        status: "needs_clarification",
+        summary: payAuth.reason || "Payment amount in order requires explicit confirmation.",
+      };
+    }
   }
 
   const resolvedItems: Array<{ productId: string; quantity: number; name: string }> = [];
@@ -583,9 +602,11 @@ export async function execPaymentRecord(
     };
   }
 
+  const allCustomers = await listCustomers(ctx.shop.id);
   const payAuth = validatePaymentAuthorization({
     userMessage: ctx.userMessage,
     customer,
+    allCustomers,
     amount: args.amount,
   });
   if (!payAuth.ok) {
@@ -866,6 +887,22 @@ export async function execOrderCorrect(
     };
   }
 
+  const allCustomers = await listCustomers(ctx.shop.id);
+  const corrAuth = validateOrderCorrectionAuthorization({
+    userMessage: ctx.userMessage,
+    customer,
+    allCustomers,
+    productName: prodRes.match.name,
+    newQuantity: args.newQuantity,
+  });
+  if (!corrAuth.ok) {
+    return {
+      tool: "order.correct",
+      status: "needs_clarification",
+      summary: corrAuth.reason || "Order correction requires explicit customer, product, quantity, and correction intent.",
+    };
+  }
+
   const orders = await listOrders(ctx.shop.id, customer.id);
   const activeOrders = orders.filter((o) => o.status !== "cancelled");
   let targetOrder = args.orderNumberOrId
@@ -951,6 +988,13 @@ export async function execReturnCreate(
   }
 
   const prodRes = await resolveProduct(ctx.shop.id, args.productNameOrId);
+  if (prodRes.ambiguous.length > 1) {
+    return {
+      tool: "return.create",
+      status: "needs_clarification",
+      summary: `Multiple products match "${args.productNameOrId}": ${prodRes.ambiguous.map((p) => p.name).join(", ")}.`,
+    };
+  }
   if (!prodRes.match) {
     return {
       tool: "return.create",
@@ -959,14 +1003,49 @@ export async function execReturnCreate(
     };
   }
 
+  const allCustomers = await listCustomers(ctx.shop.id);
+  const retAuth = validateReturnAuthorization({
+    userMessage: ctx.userMessage,
+    customer,
+    allCustomers,
+    productName: prodRes.match.name,
+    quantity: args.quantity,
+  });
+  if (!retAuth.ok) {
+    return {
+      tool: "return.create",
+      status: "needs_clarification",
+      summary: retAuth.reason || "Product return requires explicit customer, product, quantity, and return intent.",
+    };
+  }
+
   const invoices = (await listInvoices(ctx.shop.id)).filter(
     (inv) => inv.customer_id === customer.id && inv.status !== "cancelled" && inv.status !== "void"
   );
-  const targetInv = args.invoiceNumberOrId
+
+  let targetInv = args.invoiceNumberOrId
     ? invoices.find(
         (i) => i.id === args.invoiceNumberOrId || i.invoice_number.toLowerCase() === args.invoiceNumberOrId!.toLowerCase()
       )
-    : invoices[0];
+    : undefined;
+
+  if (!targetInv) {
+    const candidateDetails: Array<{ invoice: (typeof invoices)[number]; item: Awaited<ReturnType<typeof getInvoiceDetail>>["items"][number] }> = [];
+    for (const inv of invoices) {
+      const d = await getInvoiceDetail(ctx.shop.id, inv.id);
+      const matchedItem = d.items.find((it) => it.product_id === prodRes.match!.id);
+      if (matchedItem) candidateDetails.push({ invoice: inv, item: matchedItem });
+    }
+    if (candidateDetails.length > 1) {
+      return {
+        tool: "return.create",
+        status: "needs_clarification",
+        summary: `${customer.name} has ${candidateDetails.length} active invoices containing ${prodRes.match.name} (${candidateDetails.map((c) => `${c.invoice.invoice_number} ₹${c.invoice.total_amount}`).join(", ")}). Which invoice number is this return for?`,
+        data: { invoices: candidateDetails.map((c) => ({ id: c.invoice.id, invoiceNumber: c.invoice.invoice_number, totalAmount: c.invoice.total_amount })) },
+      };
+    }
+    targetInv = candidateDetails[0]?.invoice;
+  }
 
   if (!targetInv) {
     return {

@@ -47,7 +47,7 @@ describe("DHANDLY Core Business Operations & Safeguards", () => {
   });
 
   it("executes first MVP interaction: Rahul orders 5 kg rice and 2 kg sugar, pays ₹500", async () => {
-    const ctx = getDemoCtx();
+    const ctx = { ...getDemoCtx(), userMessage: "Rahul ordered 5 kg rice and 2 kg sugar, paid ₹500" };
     const res = await execOrderCreate(ctx, {
       customerNameOrId: "Rahul",
       items: [
@@ -73,7 +73,7 @@ describe("DHANDLY Core Business Operations & Safeguards", () => {
   });
 
   it("prevents duplicate orders when the same idempotencyKey is retried", async () => {
-    const ctx = getDemoCtx();
+    const ctx = { ...getDemoCtx(), userMessage: "Rahul ordered 5 kg Basmati Rice and paid ₹400" };
     const first = await execOrderCreate(ctx, {
       customerNameOrId: "Rahul",
       items: [{ productNameOrId: "Basmati Rice", quantity: 5 }],
@@ -96,7 +96,7 @@ describe("DHANDLY Core Business Operations & Safeguards", () => {
   });
 
   it("rejects orders with insufficient stock without mutating inventory", async () => {
-    const ctx = getDemoCtx();
+    const ctx = { ...getDemoCtx(), userMessage: "Amit Roy ordered 50 Assam Tea Pack" };
     const res = await execOrderCreate(ctx, {
       customerNameOrId: "Amit Roy",
       items: [{ productNameOrId: "Assam Tea Pack", quantity: 50 }],
@@ -106,7 +106,7 @@ describe("DHANDLY Core Business Operations & Safeguards", () => {
   });
 
   it("reconstructs repeat order + 2 kg atta, requires confirmation, and executes cleanly", async () => {
-    const ctx = getDemoCtx();
+    const ctx = { ...getDemoCtx(), userMessage: "Rahul ordered 5 kg Basmati Rice and 2 kg Sugar, paid ₹500" };
     await execOrderCreate(ctx, {
       customerNameOrId: "Rahul",
       items: [
@@ -138,7 +138,7 @@ describe("DHANDLY Core Business Operations & Safeguards", () => {
   });
 
   it("records partial payment and updates customer outstanding balance", async () => {
-    const ctx = getDemoCtx();
+    const ctx = { ...getDemoCtx(), userMessage: "Priya Sen paid ₹200 via upi" };
     const payRes = await execPaymentRecord(ctx, {
       customerNameOrId: "Priya Sen",
       amount: 200,
@@ -157,7 +157,10 @@ describe("DHANDLY Core Business Operations & Safeguards", () => {
 
     const p = await execProductCreate(ctx, { name: "Moong Dal", unit: "kg", price: 130, stockQty: 25 });
     expect(p.status).toBe("success");
-    const pu = await execProductUpdate(ctx, { productNameOrId: "Moong Dal", addStock: 10 });
+    const pu = await execProductUpdate(
+      { ...ctx, userMessage: "Add 10 kg of Moong Dal to inventory" },
+      { productNameOrId: "Moong Dal", addStock: 10 }
+    );
     expect(pu.status).toBe("success");
 
     const del = await execReportDailyDeliveries(ctx);
@@ -173,24 +176,30 @@ describe("DHANDLY Core Business Operations & Safeguards", () => {
 
   it("verifies multi-payment ledger math: ₹1,000 order - ₹300 - ₹200 = ₹500 outstanding", async () => {
     const ctx = getDemoCtx();
-    const orderRes = await execOrderCreate(ctx, {
-      customerNameOrId: "Ledger Test Customer",
-      items: [
-        { productNameOrId: "Basmati Rice", quantity: 10 }, // 800
-        { productNameOrId: "Sugar", quantity: 4 }, // 200
-      ],
-      paymentAmount: 300,
-      paymentMethod: "cash",
-    });
+    const orderRes = await execOrderCreate(
+      { ...ctx, userMessage: "Ledger Test Customer ordered 10 kg Basmati Rice and 4 kg Sugar, paid ₹300" },
+      {
+        customerNameOrId: "Ledger Test Customer",
+        items: [
+          { productNameOrId: "Basmati Rice", quantity: 10 }, // 800
+          { productNameOrId: "Sugar", quantity: 4 }, // 200
+        ],
+        paymentAmount: 300,
+        paymentMethod: "cash",
+      }
+    );
     expect(orderRes.status).toBe("success");
     expect(orderRes.data?.totalAmount).toBe(1000);
     expect(orderRes.data?.customerOutstanding).toBe(700);
 
-    const pay2 = await execPaymentRecord(ctx, {
-      customerNameOrId: "Ledger Test Customer",
-      amount: 200,
-      method: "upi",
-    });
+    const pay2 = await execPaymentRecord(
+      { ...ctx, userMessage: "Ledger Test Customer paid ₹200 via upi" },
+      {
+        customerNameOrId: "Ledger Test Customer",
+        amount: 200,
+        method: "upi",
+      }
+    );
     expect(pay2.status).toBe("success");
     expect(pay2.data?.customerOutstanding).toBe(500);
   });

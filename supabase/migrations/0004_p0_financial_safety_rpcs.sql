@@ -1,9 +1,29 @@
 -- ============================================================================
 -- DHANDLY P0 Financial Safety Migration (0004)
--- 1. Atomic database-enforced idempotent payment recording: record_payment_tx
--- 2. Atomic order item quantity correction: correct_order_item_tx
+-- 1. Safe unique idempotency index verification (no silent deletion)
+-- 2. Atomic database-enforced idempotent payment recording: record_payment_tx
+-- 3. Atomic order item quantity correction with full tax/discount/charges math: correct_order_item_tx
+-- 4. Least-privilege SECURITY DEFINER grants (service_role only)
 -- Safe to apply on top of 0001+0002 OR 0001+0002+0003.
 -- ============================================================================
+
+DO $$
+DECLARE
+  v_dup_count integer;
+BEGIN
+  SELECT COUNT(*) INTO v_dup_count
+  FROM (
+    SELECT shop_id, key
+    FROM public.idempotency_keys
+    GROUP BY shop_id, key
+    HAVING COUNT(*) > 1
+  ) dupes;
+
+  IF v_dup_count > 0 THEN
+    RAISE EXCEPTION 'Cannot create unique index idx_idempotency_keys_shop_key: % duplicate (shop_id, key) groups exist in public.idempotency_keys. Resolve duplicates manually before applying.', v_dup_count;
+  END IF;
+END;
+$$;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_idempotency_keys_shop_key
   ON public.idempotency_keys (shop_id, key);
@@ -28,6 +48,7 @@ AS $$
 DECLARE
   v_existing jsonb;
   v_claimed boolean := false;
+  v_shop_exists boolean;
   v_customer_exists boolean;
   v_payment_id uuid;
   v_payment_row jsonb;
@@ -40,6 +61,19 @@ DECLARE
   v_outstanding numeric := 0;
   v_result jsonb;
 BEGIN
+  IF p_shop_id IS NULL OR p_customer_id IS NULL THEN
+    RAISE EXCEPTION 'Shop ID and Customer ID are required';
+  END IF;
+
+  IF auth.uid() IS NOT NULL AND NOT public.is_shop_member(p_shop_id) THEN
+    RAISE EXCEPTION 'Unauthorized shop access';
+  END IF;
+
+  SELECT EXISTS(SELECT 1 FROM public.shops WHERE id = p_shop_id) INTO v_shop_exists;
+  IF NOT v_shop_exists THEN
+    RAISE EXCEPTION 'Shop not found';
+  END IF;
+
   IF p_amount IS NULL OR p_amount <= 0 THEN
     RAISE EXCEPTION 'Payment amount must be greater than zero';
   END IF;
@@ -70,6 +104,12 @@ BEGIN
 
   IF NOT v_customer_exists THEN
     RAISE EXCEPTION 'Customer not found in shop';
+  END IF;
+
+  IF p_invoice_id IS NOT NULL AND NOT EXISTS(
+    SELECT 1 FROM public.invoices WHERE id = p_invoice_id AND shop_id = p_shop_id AND customer_id = p_customer_id
+  ) THEN
+    RAISE EXCEPTION 'Invoice not found for customer in shop';
   END IF;
 
   INSERT INTO public.payments (
@@ -152,7 +192,7 @@ END;
 $$;
 
 -- ----------------------------------------------------------------------------
--- 2. Atomic Order Item Quantity Correction (Order + Invoice + Stock + Ledger)
+-- 2. Atomic Order Item Quantity Correction (Full Tax / Discount / Charges Math)
 -- ----------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.correct_order_item_tx(
   p_shop_id uuid,
@@ -167,18 +207,44 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
+  v_shop_exists boolean;
   v_order record;
   v_item record;
   v_invoice record;
   v_product record;
   v_qty_delta numeric;
   v_new_line_total numeric;
-  v_old_total numeric;
-  v_new_total numeric;
-  v_total_delta numeric;
+  v_old_subtotal numeric;
+  v_new_subtotal numeric;
+  v_new_order_tax numeric;
+  v_new_order_discount numeric;
+  v_old_order_total numeric;
+  v_new_order_total numeric;
+  v_old_inv_total numeric;
+  v_new_inv_tax numeric;
+  v_new_inv_discount numeric;
+  v_inv_charges numeric := 0;
+  v_inv_adv_applied numeric := 0;
+  v_new_inv_total numeric;
+  v_inv_settled numeric;
   v_new_inv_status text;
+  v_payable_delta numeric;
   v_outstanding numeric := 0;
+  v_has_erp_cols boolean;
 BEGIN
+  IF p_shop_id IS NULL OR p_order_id IS NULL OR p_product_id IS NULL THEN
+    RAISE EXCEPTION 'Shop ID, Order ID, and Product ID are required';
+  END IF;
+
+  IF auth.uid() IS NOT NULL AND NOT public.is_shop_member(p_shop_id) THEN
+    RAISE EXCEPTION 'Unauthorized shop access';
+  END IF;
+
+  SELECT EXISTS(SELECT 1 FROM public.shops WHERE id = p_shop_id) INTO v_shop_exists;
+  IF NOT v_shop_exists THEN
+    RAISE EXCEPTION 'Shop not found';
+  END IF;
+
   IF p_new_quantity IS NULL OR p_new_quantity <= 0 THEN
     RAISE EXCEPTION 'Corrected quantity must be greater than zero';
   END IF;
@@ -214,7 +280,6 @@ BEGIN
     RAISE EXCEPTION 'Product not found in shop';
   END IF;
 
-  -- Positive delta means customer ordered MORE (deduct stock); negative means LESS (restore stock)
   v_qty_delta := round(p_new_quantity - v_item.quantity, 3);
   IF v_qty_delta = 0 THEN
     RAISE EXCEPTION 'New quantity matches existing quantity';
@@ -224,6 +289,8 @@ BEGIN
     RAISE EXCEPTION 'Insufficient stock for % (available: %, additional needed: %)', v_product.name, v_product.stock_qty, v_qty_delta;
   END IF;
 
+  v_old_subtotal := COALESCE(v_order.subtotal, 0);
+  v_old_order_total := COALESCE(v_order.total_amount, 0);
   v_new_line_total := round(p_new_quantity * v_item.unit_price, 2);
 
   UPDATE public.order_items
@@ -231,16 +298,24 @@ BEGIN
       line_total = v_new_line_total
   WHERE id = v_item.id;
 
-  SELECT COALESCE(SUM(line_total), 0) INTO v_new_total
+  SELECT COALESCE(SUM(line_total), 0) INTO v_new_subtotal
   FROM public.order_items
   WHERE order_id = p_order_id;
 
-  v_old_total := COALESCE(v_order.total_amount, 0);
-  v_total_delta := round(v_new_total - v_old_total, 2);
+  -- Preserve tax rate proportionally and cap discount at new subtotal
+  v_new_order_tax := CASE
+    WHEN v_old_subtotal > 0 AND COALESCE(v_order.tax_amount, 0) > 0
+      THEN round(v_new_subtotal * (v_order.tax_amount / v_old_subtotal), 2)
+    ELSE COALESCE(v_order.tax_amount, 0)
+  END;
+  v_new_order_discount := LEAST(COALESCE(v_order.discount_amount, 0), v_new_subtotal);
+  v_new_order_total := GREATEST(round(v_new_subtotal + v_new_order_tax - v_new_order_discount, 2), 0);
 
   UPDATE public.orders
-  SET subtotal = v_new_total,
-      total_amount = round(v_new_total + COALESCE(tax_amount, 0) - COALESCE(discount_amount, 0), 2),
+  SET subtotal = v_new_subtotal,
+      tax_amount = v_new_order_tax,
+      discount_amount = v_new_order_discount,
+      total_amount = v_new_order_total,
       updated_at = now()
   WHERE id = p_order_id;
 
@@ -250,23 +325,56 @@ BEGIN
   FOR UPDATE;
 
   IF FOUND THEN
+    v_old_inv_total := COALESCE(v_invoice.total_amount, 0);
+    v_new_inv_tax := CASE
+      WHEN COALESCE(v_invoice.subtotal, 0) > 0 AND COALESCE(v_invoice.tax_amount, 0) > 0
+        THEN round(v_new_subtotal * (v_invoice.tax_amount / v_invoice.subtotal), 2)
+      ELSE COALESCE(v_invoice.tax_amount, 0)
+    END;
+    v_new_inv_discount := LEAST(COALESCE(v_invoice.discount_amount, 0), v_new_subtotal);
+
+    SELECT EXISTS(
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'invoices' AND column_name = 'additional_charges'
+    ) INTO v_has_erp_cols;
+
+    IF v_has_erp_cols THEN
+      EXECUTE 'SELECT COALESCE(additional_charges, 0), COALESCE(advance_applied, 0) FROM public.invoices WHERE id = $1'
+        INTO v_inv_charges, v_inv_adv_applied
+        USING v_invoice.id;
+    END IF;
+
+    v_new_inv_total := GREATEST(round(v_new_subtotal + v_new_inv_tax - v_new_inv_discount + v_inv_charges, 2), 0);
+    v_inv_settled := COALESCE(v_invoice.paid_amount, 0) + v_inv_adv_applied;
+
     v_new_inv_status := CASE
-      WHEN COALESCE(v_invoice.paid_amount, 0) >= v_new_total THEN 'paid'
-      WHEN COALESCE(v_invoice.paid_amount, 0) > 0 THEN 'partial'
+      WHEN v_inv_settled >= v_new_inv_total THEN 'paid'
+      WHEN v_inv_settled > 0 THEN 'partial'
       ELSE 'unpaid'
     END;
 
     UPDATE public.invoices
-    SET subtotal = v_new_total,
-        total_amount = round(v_new_total + COALESCE(tax_amount, 0) - COALESCE(discount_amount, 0), 2),
+    SET subtotal = v_new_subtotal,
+        tax_amount = v_new_inv_tax,
+        discount_amount = v_new_inv_discount,
+        total_amount = v_new_inv_total,
         status = v_new_inv_status,
         updated_at = now()
     WHERE id = v_invoice.id;
+
+    IF v_has_erp_cols THEN
+      EXECUTE 'UPDATE public.invoices SET outstanding_amount = $1 WHERE id = $2'
+        USING GREATEST(round(v_new_inv_total - v_inv_settled, 2), 0), v_invoice.id;
+    END IF;
 
     UPDATE public.invoice_items
     SET quantity = p_new_quantity,
         line_total = v_new_line_total
     WHERE invoice_id = v_invoice.id AND product_id = p_product_id;
+
+    v_payable_delta := round(v_new_inv_total - v_old_inv_total, 2);
+  ELSE
+    v_payable_delta := round(v_new_order_total - v_old_order_total, 2);
   END IF;
 
   -- Adjust product stock by -v_qty_delta
@@ -285,7 +393,7 @@ BEGIN
     p_order_id
   );
 
-  IF to_regclass('public.customer_ledger_entries') IS NOT NULL AND v_total_delta <> 0 THEN
+  IF to_regclass('public.customer_ledger_entries') IS NOT NULL AND v_payable_delta <> 0 THEN
     INSERT INTO public.customer_ledger_entries (
       shop_id, customer_id, entry_date, entry_type, reference_type,
       reference_id, reference_number, debit, credit, description
@@ -297,8 +405,8 @@ BEGIN
       'order',
       p_order_id,
       v_order.order_number,
-      CASE WHEN v_total_delta > 0 THEN v_total_delta ELSE 0 END,
-      CASE WHEN v_total_delta < 0 THEN ABS(v_total_delta) ELSE 0 END,
+      CASE WHEN v_payable_delta > 0 THEN v_payable_delta ELSE 0 END,
+      CASE WHEN v_payable_delta < 0 THEN ABS(v_payable_delta) ELSE 0 END,
       COALESCE(p_reason, 'Order quantity correction') || ': ' || v_product.name || ' ' || v_item.quantity || ' -> ' || p_new_quantity
     );
   END IF;
@@ -317,10 +425,23 @@ BEGIN
     'productName', v_product.name,
     'oldQuantity', v_item.quantity,
     'newQuantity', p_new_quantity,
-    'oldTotal', v_old_total,
-    'newTotal', v_new_total,
+    'oldTotal', COALESCE(v_old_inv_total, v_old_order_total),
+    'newTotal', COALESCE(v_new_inv_total, v_new_order_total),
     'stockDelta', -v_qty_delta,
     'customerOutstanding', COALESCE(v_outstanding, 0)
   );
 END;
 $$;
+
+-- ----------------------------------------------------------------------------
+-- 3. Strict Privilege Lock-down (Service Role Only)
+-- ----------------------------------------------------------------------------
+REVOKE ALL ON FUNCTION public.record_payment_tx(uuid, uuid, numeric, text, uuid, text, text)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.record_payment_tx(uuid, uuid, numeric, text, uuid, text, text)
+  TO service_role;
+
+REVOKE ALL ON FUNCTION public.correct_order_item_tx(uuid, uuid, uuid, numeric, text)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.correct_order_item_tx(uuid, uuid, uuid, numeric, text)
+  TO service_role;

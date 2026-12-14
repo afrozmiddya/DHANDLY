@@ -758,7 +758,13 @@ export async function recordPayment(input: {
     // Apply payment to open invoices FIFO
     let remainingToApply = payment.amount;
     const openInvoices = ds.invoices
-      .filter((inv) => inv.customer_id === customer.id && inv.status !== "paid" && inv.status !== "void")
+      .filter(
+        (inv) =>
+          inv.customer_id === customer.id &&
+          inv.status !== "paid" &&
+          inv.status !== "void" &&
+          inv.status !== "cancelled"
+      )
       .sort((a, b) => a.created_at.localeCompare(b.created_at));
 
     for (const inv of openInvoices) {
@@ -979,6 +985,7 @@ export async function correctOrderItemQuantity(input: {
 
     const now = new Date().toISOString();
     const oldQuantity = item.quantity;
+    const oldSubtotal = order.subtotal;
     const oldTotal = order.total_amount;
     item.quantity = input.newQuantity;
     item.line_total = Number((input.newQuantity * item.unit_price).toFixed(2));
@@ -989,19 +996,49 @@ export async function correctOrderItemQuantity(input: {
         .reduce((sum, oi) => sum + oi.line_total, 0)
         .toFixed(2)
     );
-    const newTotal = Number((newSubtotal + order.tax_amount - order.discount_amount).toFixed(2));
+    const newOrderTax =
+      oldSubtotal > 0 && order.tax_amount > 0
+        ? Number((newSubtotal * (order.tax_amount / oldSubtotal)).toFixed(2))
+        : order.tax_amount;
+    const newOrderDiscount = Math.min(order.discount_amount, newSubtotal);
+    const newTotal = Math.max(
+      Number((newSubtotal + newOrderTax - newOrderDiscount).toFixed(2)),
+      0
+    );
     order.subtotal = newSubtotal;
+    order.tax_amount = newOrderTax;
+    order.discount_amount = newOrderDiscount;
     order.total_amount = newTotal;
     order.updated_at = now;
 
-    const invoice = ds.invoices.find((inv) => inv.order_id === order.id) || null;
+    const invoice = (ds.invoices.find((inv) => inv.order_id === order.id) || null) as
+      | (typeof ds.invoices[number] & { advance_applied?: number; outstanding_amount?: number })
+      | null;
+    const oldInvTotal = invoice ? invoice.total_amount : oldTotal;
+    let newInvTotal = newTotal;
     if (invoice) {
+      const oldInvSubtotal = invoice.subtotal;
+      const newInvTax =
+        oldInvSubtotal > 0 && invoice.tax_amount > 0
+          ? Number((newSubtotal * (invoice.tax_amount / oldInvSubtotal)).toFixed(2))
+          : invoice.tax_amount;
+      const newInvDiscount = Math.min(invoice.discount_amount, newSubtotal);
+      const charges = invoice.additional_charges ?? 0;
+      const advApplied = invoice.advance_applied ?? 0;
+      newInvTotal = Math.max(
+        Number((newSubtotal + newInvTax - newInvDiscount + charges).toFixed(2)),
+        0
+      );
+      const settled = invoice.paid_amount + advApplied;
       invoice.subtotal = newSubtotal;
-      invoice.total_amount = newTotal;
+      invoice.tax_amount = newInvTax;
+      invoice.discount_amount = newInvDiscount;
+      invoice.total_amount = newInvTotal;
+      invoice.outstanding_amount = Math.max(Number((newInvTotal - settled).toFixed(2)), 0);
       invoice.status =
-        invoice.paid_amount >= newTotal
+        settled >= newInvTotal
           ? "paid"
-          : invoice.paid_amount > 0
+          : settled > 0
             ? "partial"
             : "unpaid";
       invoice.updated_at = now;
@@ -1023,7 +1060,7 @@ export async function correctOrderItemQuantity(input: {
       created_at: now,
     });
 
-    const totalDelta = Number((newTotal - oldTotal).toFixed(2));
+    const totalDelta = Number((newInvTotal - oldInvTotal).toFixed(2));
     if (totalDelta !== 0) {
       ds.customerLedger.push({
         id: randomUUID(),
@@ -1052,8 +1089,8 @@ export async function correctOrderItemQuantity(input: {
       productName: product.name,
       oldQuantity,
       newQuantity: input.newQuantity,
-      oldTotal,
-      newTotal,
+      oldTotal: oldInvTotal,
+      newTotal: newInvTotal,
       stockDelta: -qtyDelta,
       customerOutstanding: custBal?.outstanding_balance ?? 0,
     };

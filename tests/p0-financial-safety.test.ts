@@ -1,6 +1,9 @@
+import fs from "node:fs";
+import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  correctOrderItemQuantity,
   createCustomer,
   createOrderTransaction,
   createProduct,
@@ -10,7 +13,7 @@ import {
   listProducts,
   recordPayment,
 } from "@/lib/db/repository";
-import { listCustomerLedger, listReturns } from "@/lib/db/erp-repository";
+import { createStandaloneInvoice, listCustomerLedger, listReturns } from "@/lib/db/erp-repository";
 import {
   execOrderCorrect,
   execOrderCreate,
@@ -18,29 +21,44 @@ import {
   execProductUpdate,
   execReturnCreate,
 } from "@/lib/ai/tools";
+import { getOrCreateShopDataset } from "@/lib/db/local-store";
 import type { Shop } from "@/lib/types";
 
 let TEST_SHOP: Shop;
+let OTHER_SHOP: Shop;
 
-describe("Phase 1 P0 Financial Safety Remediation", () => {
+describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
   beforeEach(() => {
-    const id = randomUUID();
+    const idA = randomUUID();
+    const idB = randomUUID();
     TEST_SHOP = {
-      id,
-      name: "Phase1 Safety Test Shop",
-      slug: `phase1-safety-${id.slice(0, 8)}`,
+      id: idA,
+      name: "Phase1.1 Safety Shop A",
+      slug: `phase11-a-${idA.slice(0, 8)}`,
       owner_id: "00000000-0000-4000-8000-000000000001",
       phone: null,
       address: null,
       currency: "INR",
-      geniffy_space_id: `shop_${id}`,
+      geniffy_space_id: `shop_${idA}`,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    OTHER_SHOP = {
+      id: idB,
+      name: "Phase1.1 Isolation Shop B",
+      slug: `phase11-b-${idB.slice(0, 8)}`,
+      owner_id: "00000000-0000-4000-8000-000000000002",
+      phone: null,
+      address: null,
+      currency: "INR",
+      geniffy_space_id: `shop_${idB}`,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
   });
 
-  it("1A: concurrent identical recordPayment calls with same idempotencyKey create exactly one payment", async () => {
-    const cust = await createCustomer(TEST_SHOP.id, { name: "Concurrent Payer", phone: "9876500001" });
+  it("1. Missing or empty userMessage cannot authorize payment, order, correction, or return (fail closed)", async () => {
+    const cust = await createCustomer(TEST_SHOP.id, { name: "FailClosed Buyer", phone: "9876500001" });
     const prod = await createProduct(TEST_SHOP.id, { name: "Basmati Rice", unit: "kg", price: 120, stockQty: 50 });
     await createOrderTransaction({
       shopId: TEST_SHOP.id,
@@ -49,41 +67,120 @@ describe("Phase 1 P0 Financial Safety Remediation", () => {
       paymentAmount: 0,
     });
 
-    const idemKey = "pay-idem-concurrent-001";
-    const [r1, r2] = await Promise.all([
-      recordPayment({ shopId: TEST_SHOP.id, customerId: cust.id, amount: 200, method: "cash", idempotencyKey: idemKey }),
-      recordPayment({ shopId: TEST_SHOP.id, customerId: cust.id, amount: 200, method: "cash", idempotencyKey: idemKey }),
-    ]);
+    for (const msg of [undefined, "", "   "]) {
+      const payRes = await execPaymentRecord(
+        { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: msg },
+        { customerNameOrId: cust.id, amount: 200, method: "cash" }
+      );
+      expect(payRes.status).toBe("needs_clarification");
 
-    expect(r1.payment.id).toBe(r2.payment.id);
-    expect(r1.customerOutstanding).toBe(400);
-    expect(r2.customerOutstanding).toBe(400);
+      const ordRes = await execOrderCreate(
+        { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: msg },
+        { customerNameOrId: cust.id, items: [{ productNameOrId: "Basmati Rice", quantity: 1 }], paymentAmount: 0 }
+      );
+      expect(ordRes.status).toBe("needs_clarification");
 
-    const payments = (await listPayments(TEST_SHOP.id)).filter((p) => p.customer_id === cust.id);
-    expect(payments).toHaveLength(1);
-    expect(payments[0].amount).toBe(200);
+      const corrRes = await execOrderCorrect(
+        { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: msg },
+        { customerNameOrId: cust.id, productNameOrId: "Basmati Rice", newQuantity: 2 }
+      );
+      expect(corrRes.status).toBe("needs_clarification");
+
+      const retRes = await execReturnCreate(
+        { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: msg },
+        { customerNameOrId: cust.id, productNameOrId: "Basmati Rice", quantity: 1 }
+      );
+      expect(retRes.status).toBe("needs_clarification");
+    }
+
+    expect(await listPayments(TEST_SHOP.id)).toHaveLength(0);
+    expect(await listReturns(TEST_SHOP.id)).toHaveLength(0);
   });
 
-  it("1B: blocks ambiguous, reversed-direction, speculative, and missing-amount payment mutations", async () => {
+  it("2. Wrong customer cannot be authorized through a partial common name token", async () => {
+    const rahulDas = await createCustomer(TEST_SHOP.id, { name: "Rahul Das", phone: "9876500011" });
+    await createCustomer(TEST_SHOP.id, { name: "Rahul Sen", phone: "9876500012" });
+    const prod = await createProduct(TEST_SHOP.id, { name: "Biscuits", unit: "carton", price: 300, stockQty: 20 });
+    await createOrderTransaction({
+      shopId: TEST_SHOP.id,
+      customerId: rahulDas.id,
+      items: [{ productId: prod.id, quantity: 2 }],
+      paymentAmount: 0,
+    });
+
+    // Even if LLM passes rahulDas.id directly, user only said "Rahul" -> MUST reject
+    const res1 = await execPaymentRecord(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Record ₹500 paid by Rahul" },
+      { customerNameOrId: rahulDas.id, amount: 500, method: "cash" }
+    );
+    expect(res1.status).toBe("needs_clarification");
+
+    // Even if LLM passes rahulDas.id when user explicitly said "Rahul Sen" -> MUST reject
+    const res2 = await execPaymentRecord(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Rahul Sen paid ₹500" },
+      { customerNameOrId: rahulDas.id, amount: 500, method: "cash" }
+    );
+    expect(res2.status).toBe("needs_clarification");
+
+    expect(await listPayments(TEST_SHOP.id)).toHaveLength(0);
+  });
+
+  it("3. Invoice number, date, phone number, and unit quantities cannot be mistaken for payment amounts", async () => {
+    const cust = await createCustomer(TEST_SHOP.id, { name: "Suresh Mondal", phone: "9876543210" });
+    const prod = await createProduct(TEST_SHOP.id, { name: "Mustard Oil", unit: "litre", price: 180, stockQty: 50 });
+    await createOrderTransaction({
+      shopId: TEST_SHOP.id,
+      customerId: cust.id,
+      items: [{ productId: prod.id, quantity: 5 }],
+      paymentAmount: 0,
+    });
+
+    // Prompt has invoice number ending in 500, date 2026-12-14, and 5 litres, but NO payment amount
+    const resInv = await execPaymentRecord(
+      {
+        shop: TEST_SHOP,
+        userId: TEST_SHOP.owner_id,
+        userMessage: "Suresh Mondal paid for INV-20261214-500 on 2026-12-14 for 5 litres",
+      },
+      { customerNameOrId: cust.id, amount: 500, method: "cash" }
+    );
+    expect(resInv.status).toBe("needs_clarification");
+
+    // Prompt has phone number 9876543210, not a payment amount
+    const resPhone = await execPaymentRecord(
+      {
+        shop: TEST_SHOP,
+        userId: TEST_SHOP.owner_id,
+        userMessage: "Suresh Mondal 9876543210 paid",
+      },
+      { customerNameOrId: cust.id, amount: 9876543210, method: "cash" }
+    );
+    expect(resPhone.status).toBe("needs_clarification");
+
+    expect(await listPayments(TEST_SHOP.id)).toHaveLength(0);
+  });
+
+  it("4. Ambiguous, speculative, and reversed-direction payment instructions create zero mutations", async () => {
     const cust = await createCustomer(TEST_SHOP.id, { name: "Edge Finance Buyer", phone: "9876500010" });
     const prod = await createProduct(TEST_SHOP.id, { name: "Soap", unit: "unit", price: 40, stockQty: 20 });
     await createOrderTransaction({
       shopId: TEST_SHOP.id,
       customerId: cust.id,
-      items: [{ productId: prod.id, quantity: 11 }], // ₹440
+      items: [{ productId: prod.id, quantity: 11 }],
       paymentAmount: 0,
     });
 
-    const blockedPrompts = [
+    const badPrompts = [
       "He paid me, not the other way around.",
       "He paid me.",
       "I made a mistake.",
       "I think he paid yesterday.",
-      "Maybe Edge Finance Buyer gave me 440.",
-      "Edge Finance Buyer paid me.",
+      "Maybe Edge Finance Buyer gave me ₹440.",
+      "I paid Edge Finance Buyer ₹440.",
+      "Edge Finance Buyer hasn't paid ₹440 yet.",
     ];
 
-    for (const userMessage of blockedPrompts) {
+    for (const userMessage of badPrompts) {
       const res = await execPaymentRecord(
         { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage },
         { customerNameOrId: "Edge Finance Buyer", amount: 440, method: "cash" }
@@ -91,60 +188,11 @@ describe("Phase 1 P0 Financial Safety Remediation", () => {
       expect(res.status).toBe("needs_clarification");
     }
 
-    const payments = (await listPayments(TEST_SHOP.id)).filter((p) => p.customer_id === cust.id);
-    expect(payments).toHaveLength(0);
+    expect(await listPayments(TEST_SHOP.id)).toHaveLength(0);
   });
 
-  it("1B: blocks order_create when user intends an order correction or return", async () => {
-    await createCustomer(TEST_SHOP.id, { name: "Rahul Das", phone: "9876500002" });
-    await createProduct(TEST_SHOP.id, { name: "Mustard Oil", unit: "litre", price: 180, stockQty: 100 });
-
-    const res = await execOrderCreate(
-      {
-        shop: TEST_SHOP,
-        userId: TEST_SHOP.owner_id,
-        userMessage: "By mistake, I put an order of 10L mustard oil for Rahul Das, but he only ordered 1L.",
-      },
-      {
-        customerNameOrId: "Rahul Das",
-        items: [{ productNameOrId: "Mustard Oil", quantity: 1 }],
-        paymentAmount: 0,
-      }
-    );
-
-    expect(res.status).toBe("needs_clarification");
-    expect(await listOrders(TEST_SHOP.id)).toHaveLength(0);
-  });
-
-  it("1C: blocks product_update from substituting for order correction or product return", async () => {
-    await createProduct(TEST_SHOP.id, { name: "Mustard Oil", unit: "litre", price: 180, stockQty: 90 });
-
-    const res1 = await execProductUpdate(
-      {
-        shop: TEST_SHOP,
-        userId: TEST_SHOP.owner_id,
-        userMessage: "By mistake, I put an order of 10L mustard oil, but he only ordered 1L.",
-      },
-      { productNameOrId: "Mustard Oil", addStock: 9 }
-    );
-    expect(res1.status).toBe("error");
-
-    const res2 = await execProductUpdate(
-      {
-        shop: TEST_SHOP,
-        userId: TEST_SHOP.owner_id,
-        userMessage: "Edge Finance Buyer returned 1 kg Mustard Oil.",
-      },
-      { productNameOrId: "Mustard Oil", addStock: 1 }
-    );
-    expect(res2.status).toBe("error");
-
-    const prods = await listProducts(TEST_SHOP.id);
-    expect(prods[0].stock_qty).toBe(90);
-  });
-
-  it("1C: execOrderCorrect atomically updates order, invoice, stock, and customer ledger", async () => {
-    const cust = await createCustomer(TEST_SHOP.id, { name: "Rahul Das", phone: "9876500003" });
+  it("5. Order correction without explicit correction intent is rejected", async () => {
+    const cust = await createCustomer(TEST_SHOP.id, { name: "Amit Roy", phone: "9876500021" });
     const prod = await createProduct(TEST_SHOP.id, { name: "Mustard Oil", unit: "litre", price: 180, stockQty: 100 });
     await createOrderTransaction({
       shopId: TEST_SHOP.id,
@@ -153,54 +201,270 @@ describe("Phase 1 P0 Financial Safety Remediation", () => {
       paymentAmount: 0,
     });
 
-    const corr = await execOrderCorrect(
+    const res = await execOrderCorrect(
       {
         shop: TEST_SHOP,
         userId: TEST_SHOP.owner_id,
-        userMessage: "By mistake, I put an order of 10L mustard oil for Rahul Das, but he only ordered 1L.",
+        userMessage: "Show Amit Roy 1 litre Mustard Oil",
       },
-      { customerNameOrId: "Rahul Das", productNameOrId: "Mustard Oil", newQuantity: 1 }
+      { customerNameOrId: "Amit Roy", productNameOrId: "Mustard Oil", newQuantity: 1 }
     );
-
-    expect(corr.status).toBe("success");
+    expect(res.status).toBe("needs_clarification");
     const orders = await listOrders(TEST_SHOP.id, cust.id);
-    expect(orders[0].total_amount).toBe(180);
-
-    const invoices = await listInvoices(TEST_SHOP.id);
-    expect(invoices[0].total_amount).toBe(180);
-
-    const prods = await listProducts(TEST_SHOP.id);
-    expect(prods[0].stock_qty).toBe(99);
-
-    const ledger = await listCustomerLedger(TEST_SHOP.id, cust.id);
-    expect(ledger.some((e) => e.credit === 1620)).toBe(true);
+    expect(orders[0].total_amount).toBe(1800);
   });
 
-  it("1C: execReturnCreate atomically creates return record, restores stock, and credits customer", async () => {
-    const cust = await createCustomer(TEST_SHOP.id, { name: "Return Buyer", phone: "9876500004" });
+  it("6. Return without explicit intent is rejected, and multiple candidate invoices require clarification", async () => {
+    const cust = await createCustomer(TEST_SHOP.id, { name: "Kiran Saha", phone: "9876500022" });
+    const prod = await createProduct(TEST_SHOP.id, { name: "Basmati Rice", unit: "kg", price: 120, stockQty: 100 });
+    await createOrderTransaction({
+      shopId: TEST_SHOP.id,
+      customerId: cust.id,
+      items: [{ productId: prod.id, quantity: 5 }],
+      paymentAmount: 0,
+    });
+    await createOrderTransaction({
+      shopId: TEST_SHOP.id,
+      customerId: cust.id,
+      items: [{ productId: prod.id, quantity: 3 }],
+      paymentAmount: 0,
+    });
+
+    const noIntent = await execReturnCreate(
+      {
+        shop: TEST_SHOP,
+        userId: TEST_SHOP.owner_id,
+        userMessage: "Kiran Saha bought 1 kg Basmati Rice",
+      },
+      { customerNameOrId: "Kiran Saha", productNameOrId: "Basmati Rice", quantity: 1 }
+    );
+    expect(noIntent.status).toBe("needs_clarification");
+
+    const multiInv = await execReturnCreate(
+      {
+        shop: TEST_SHOP,
+        userId: TEST_SHOP.owner_id,
+        userMessage: "Kiran Saha returned 1 kg Basmati Rice",
+      },
+      { customerNameOrId: "Kiran Saha", productNameOrId: "Basmati Rice", quantity: 1 }
+    );
+    expect(multiInv.status).toBe("needs_clarification");
+    expect(await listReturns(TEST_SHOP.id, cust.id)).toHaveLength(0);
+  });
+
+  it("7. Duplicate return exceeding sold quantity cannot credit a customer twice", async () => {
+    const cust = await createCustomer(TEST_SHOP.id, { name: "Neha Pal", phone: "9876500023" });
+    const prod = await createProduct(TEST_SHOP.id, { name: "Basmati Rice", unit: "kg", price: 120, stockQty: 50 });
+    await createOrderTransaction({
+      shopId: TEST_SHOP.id,
+      customerId: cust.id,
+      items: [{ productId: prod.id, quantity: 2 }],
+      paymentAmount: 0,
+    });
+
+    const first = await execReturnCreate(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Neha Pal returned 2 kg Basmati Rice" },
+      { customerNameOrId: "Neha Pal", productNameOrId: "Basmati Rice", quantity: 2 }
+    );
+    expect(first.status).toBe("success");
+
+    const dup = await execReturnCreate(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Neha Pal returned 1 kg Basmati Rice" },
+      { customerNameOrId: "Neha Pal", productNameOrId: "Basmati Rice", quantity: 1 }
+    );
+    expect(dup.status).toBe("error");
+    expect(dup.summary).toContain("max returnable remaining is 0");
+    expect(await listReturns(TEST_SHOP.id, cust.id)).toHaveLength(1);
+  });
+
+  it("8 & 14. Concurrent identical payment requests create exactly one payment and return original result", async () => {
+    const cust = await createCustomer(TEST_SHOP.id, { name: "Concurrent Payer", phone: "9876500024" });
     const prod = await createProduct(TEST_SHOP.id, { name: "Basmati Rice", unit: "kg", price: 120, stockQty: 50 });
     await createOrderTransaction({
       shopId: TEST_SHOP.id,
       customerId: cust.id,
       items: [{ productId: prod.id, quantity: 5 }],
-      paymentAmount: 200,
+      paymentAmount: 0,
     });
 
-    const ret = await execReturnCreate(
+    const idemKey = "pay-idem-100";
+    const [r1, r2, r3] = await Promise.all([
+      recordPayment({ shopId: TEST_SHOP.id, customerId: cust.id, amount: 250, method: "cash", idempotencyKey: idemKey }),
+      recordPayment({ shopId: TEST_SHOP.id, customerId: cust.id, amount: 250, method: "cash", idempotencyKey: idemKey }),
+      recordPayment({ shopId: TEST_SHOP.id, customerId: cust.id, amount: 250, method: "cash", idempotencyKey: idemKey }),
+    ]);
+
+    expect(r1.payment.id).toBe(r2.payment.id);
+    expect(r2.payment.id).toBe(r3.payment.id);
+    expect(r1.customerOutstanding).toBe(350);
+    expect(await listPayments(TEST_SHOP.id)).toHaveLength(1);
+  });
+
+  it("9. Failed payment or correction transactions leave zero partial mutations", async () => {
+    const cust = await createCustomer(TEST_SHOP.id, { name: "Rollback Buyer", phone: "9876500025" });
+    const prod = await createProduct(TEST_SHOP.id, { name: "Mustard Oil", unit: "litre", price: 180, stockQty: 12 });
+    const order = await createOrderTransaction({
+      shopId: TEST_SHOP.id,
+      customerId: cust.id,
+      items: [{ productId: prod.id, quantity: 5 }], // 7 left in stock
+      paymentAmount: 0,
+    });
+
+    await expect(
+      recordPayment({ shopId: TEST_SHOP.id, customerId: cust.id, amount: -50 })
+    ).rejects.toThrow();
+    expect(await listPayments(TEST_SHOP.id)).toHaveLength(0);
+
+    // Attempt to increase order from 5L -> 20L (needs +15L, only 7L available)
+    await expect(
+      correctOrderItemQuantity({
+        shopId: TEST_SHOP.id,
+        orderId: order.orderId,
+        productId: prod.id,
+        newQuantity: 20,
+      })
+    ).rejects.toThrow(/Insufficient stock/);
+
+    const prods = await listProducts(TEST_SHOP.id);
+    expect(prods[0].stock_qty).toBe(7);
+    const orders = await listOrders(TEST_SHOP.id, cust.id);
+    expect(orders[0].total_amount).toBe(900);
+  });
+
+  it("10. Migration 0004 enforces least-privilege SECURITY DEFINER grants (service_role only)", () => {
+    const sql = fs.readFileSync(
+      path.join(process.cwd(), "supabase/migrations/0004_p0_financial_safety_rpcs.sql"),
+      "utf8"
+    );
+    expect(sql).toContain("REVOKE ALL ON FUNCTION public.record_payment_tx");
+    expect(sql).toContain("FROM PUBLIC, anon, authenticated");
+    expect(sql).toContain("GRANT EXECUTE ON FUNCTION public.record_payment_tx");
+    expect(sql).toContain("TO service_role");
+    expect(sql).toContain("REVOKE ALL ON FUNCTION public.correct_order_item_tx");
+    expect(sql).toContain("GRANT EXECUTE ON FUNCTION public.correct_order_item_tx");
+    expect(sql).toContain("NOT public.is_shop_member(p_shop_id)");
+    expect(sql).toContain("SET search_path = public");
+  });
+
+  it("11. Cross-shop access is rejected for payments, order corrections, and returns", async () => {
+    const custB = await createCustomer(OTHER_SHOP.id, { name: "Shop B Victim", phone: "9876500099" });
+    const prodB = await createProduct(OTHER_SHOP.id, { name: "Saffron", unit: "kg", price: 5000, stockQty: 10 });
+    const ordB = await createOrderTransaction({
+      shopId: OTHER_SHOP.id,
+      customerId: custB.id,
+      items: [{ productId: prodB.id, quantity: 2 }],
+      paymentAmount: 0,
+    });
+
+    await expect(
+      recordPayment({ shopId: TEST_SHOP.id, customerId: custB.id, amount: 500 })
+    ).rejects.toThrow(/not found/i);
+
+    await expect(
+      correctOrderItemQuantity({
+        shopId: TEST_SHOP.id,
+        orderId: ordB.orderId,
+        productId: prodB.id,
+        newQuantity: 1,
+      })
+    ).rejects.toThrow(/not found/i);
+
+    const retCross = await execReturnCreate(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Shop B Victim returned 1 kg Saffron" },
+      { customerNameOrId: custB.id, invoiceNumberOrId: ordB.invoiceId, productNameOrId: prodB.id, quantity: 1 }
+    );
+    expect(retCross.status).toBe("error");
+  });
+
+  it("12. Order correction preserves tax, discounts, and charges and computes exact payable ledger delta", async () => {
+    const cust = await createCustomer(TEST_SHOP.id, { name: "Tax Buyer", phone: "9876500030" });
+    const prod = await createProduct(TEST_SHOP.id, { name: "Mustard Oil", unit: "litre", price: 100, stockQty: 50 });
+    const order = await createOrderTransaction({
+      shopId: TEST_SHOP.id,
+      customerId: cust.id,
+      items: [{ productId: prod.id, quantity: 10 }], // subtotal 1000
+      paymentAmount: 0,
+    });
+
+    // Simulate 10% tax (100), discount (50), additional_charges (20) => total 1070
+    const ds = getOrCreateShopDataset(TEST_SHOP.id);
+    const ordRow = ds.orders.find((o) => o.id === order.orderId)!;
+    const invRow = ds.invoices.find((i) => i.id === order.invoiceId)!;
+    ordRow.tax_amount = 100;
+    ordRow.discount_amount = 50;
+    ordRow.total_amount = 1050;
+    invRow.tax_amount = 100;
+    invRow.discount_amount = 50;
+    invRow.additional_charges = 20;
+    invRow.total_amount = 1070;
+
+    // Correct 10L -> 5L: new subtotal 500, proportional tax 50 (10%), discount 50, charges 20 => new invoice total 520
+    const res = await correctOrderItemQuantity({
+      shopId: TEST_SHOP.id,
+      orderId: order.orderId,
+      productId: prod.id,
+      newQuantity: 5,
+    });
+
+    expect(res.oldTotal).toBe(1070);
+    expect(res.newTotal).toBe(520);
+    expect(res.stockDelta).toBe(5);
+
+    const ledger = await listCustomerLedger(TEST_SHOP.id, cust.id);
+    const adj = ledger.find((e) => e.entry_type === "manual_adjustment");
+    expect(adj?.credit).toBe(550); // 1070 - 520 = 550 (NOT subtotal-only 500!)
+  });
+
+  it("13. Payment FIFO allocation across multiple invoices and ledger balances reconcile", async () => {
+    const cust = await createCustomer(TEST_SHOP.id, { name: "FIFO Buyer", phone: "9876500031" });
+    const prod = await createProduct(TEST_SHOP.id, { name: "Basmati Rice", unit: "kg", price: 100, stockQty: 50 });
+
+    const inv1 = await createStandaloneInvoice({
+      shopId: TEST_SHOP.id,
+      customerId: cust.id,
+      items: [{ productId: prod.id, quantity: 4 }], // 400
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    const inv2 = await createStandaloneInvoice({
+      shopId: TEST_SHOP.id,
+      customerId: cust.id,
+      items: [{ productId: prod.id, quantity: 6 }], // 600
+    });
+
+    const pay = await recordPayment({
+      shopId: TEST_SHOP.id,
+      customerId: cust.id,
+      amount: 550,
+      method: "upi",
+      idempotencyKey: "fifo-pay-1",
+    });
+
+    expect(pay.customerOutstanding).toBe(450); // 1000 - 550
+    const invoices = await listInvoices(TEST_SHOP.id);
+    const i1 = invoices.find((i) => i.id === inv1.invoice.id)!;
+    const i2 = invoices.find((i) => i.id === inv2.invoice.id)!;
+    expect(i1.paid_amount).toBe(400);
+    expect(i1.status).toBe("paid");
+    expect(i2.paid_amount).toBe(150);
+    expect(i2.status).toBe("partial");
+
+    const ledger = await listCustomerLedger(TEST_SHOP.id, cust.id);
+    const debits = ledger.reduce((s, e) => s + e.debit, 0);
+    const credits = ledger.reduce((s, e) => s + e.credit, 0);
+    expect(Number((debits - credits).toFixed(2))).toBe(450);
+  });
+
+  it("Extra: product_update still refuses to substitute for order correction or return", async () => {
+    await createProduct(TEST_SHOP.id, { name: "Mustard Oil", unit: "litre", price: 180, stockQty: 90 });
+    const res = await execProductUpdate(
       {
         shop: TEST_SHOP,
         userId: TEST_SHOP.owner_id,
-        userMessage: "Return Buyer returned 1 kg Basmati Rice.",
+        userMessage: "By mistake, I put an order of 10L mustard oil, but he only ordered 1L.",
       },
-      { customerNameOrId: "Return Buyer", productNameOrId: "Basmati Rice", quantity: 1 }
+      { productNameOrId: "Mustard Oil", addStock: 9 }
     );
-
-    expect(ret.status).toBe("success");
-    const returns = await listReturns(TEST_SHOP.id, cust.id);
-    expect(returns).toHaveLength(1);
-    expect(returns[0].total_amount).toBe(120);
-
-    const prods = await listProducts(TEST_SHOP.id);
-    expect(prods[0].stock_qty).toBe(46); // 50 - 5 + 1
+    expect(res.status).toBe("error");
+    expect((await listProducts(TEST_SHOP.id))[0].stock_qty).toBe(90);
   });
 });
