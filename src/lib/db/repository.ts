@@ -565,6 +565,56 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
     ds.orders.unshift(order);
     ds.orderItems.push(...orderItems);
     ds.invoices.unshift(invoice);
+    ds.invoiceItems.push(
+      ...orderItems.map((oi) => ({
+        id: randomUUID(),
+        shop_id: input.shopId,
+        invoice_id: invoiceId,
+        product_id: oi.product_id,
+        description: oi.product_name,
+        unit: oi.unit,
+        quantity: oi.quantity,
+        unit_price: oi.unit_price,
+        discount_percent: 0,
+        discount_amount: 0,
+        tax_rate: 0,
+        tax_amount: 0,
+        line_total: oi.line_total,
+        created_at: now,
+      }))
+    );
+    ds.customerLedger.push({
+      id: randomUUID(),
+      shop_id: input.shopId,
+      customer_id: customer.id,
+      entry_date: now,
+      entry_type: "invoice_debit",
+      reference_type: "invoice",
+      reference_id: invoiceId,
+      reference_number: invoiceNumber,
+      debit: totalAmount,
+      credit: 0,
+      description: `Invoice ${invoiceNumber} (${orderNumber})`,
+      created_by: null,
+      created_at: now,
+    });
+    if (paymentId && paidAmount > 0) {
+      ds.customerLedger.push({
+        id: randomUUID(),
+        shop_id: input.shopId,
+        customer_id: customer.id,
+        entry_date: now,
+        entry_type: "payment_credit",
+        reference_type: "payment",
+        reference_id: paymentId,
+        reference_number: invoiceNumber,
+        debit: 0,
+        credit: paidAmount,
+        description: `Payment (${input.paymentMethod || "cash"}) for ${invoiceNumber}`,
+        created_by: null,
+        created_at: now,
+      });
+    }
 
     const custBal = computeCustomerBalances(ds).find((b) => b.id === customer.id);
 
@@ -689,6 +739,21 @@ export async function recordPayment(input: {
       created_at: now,
     };
     ds.payments.unshift(payment);
+    ds.customerLedger.push({
+      id: randomUUID(),
+      shop_id: input.shopId,
+      customer_id: customer.id,
+      entry_date: now,
+      entry_type: "payment_credit",
+      reference_type: "payment",
+      reference_id: payment.id,
+      reference_number: payment.reference || "PAYMENT",
+      debit: 0,
+      credit: payment.amount,
+      description: payment.notes || `Payment (${payment.method})`,
+      created_by: null,
+      created_at: now,
+    });
 
     // Apply payment to open invoices FIFO
     let remainingToApply = payment.amount;
@@ -744,6 +809,19 @@ export async function recordPayment(input: {
     .select("*")
     .single();
   if (error) throw new Error(error.message);
+
+  await db.from("customer_ledger_entries").insert({
+    shop_id: input.shopId,
+    customer_id: input.customerId,
+    entry_date: new Date().toISOString(),
+    entry_type: "payment_credit",
+    reference_type: "payment",
+    reference_id: payment.id,
+    reference_number: payment.reference || "PAYMENT",
+    debit: 0,
+    credit: Number(input.amount),
+    description: input.notes ?? `Payment (${input.method ?? "cash"})`,
+  });
 
   // Update open invoices FIFO
   let remaining = Number(input.amount);

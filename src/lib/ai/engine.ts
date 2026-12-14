@@ -11,11 +11,15 @@ import {
 import { retrieveScopedMemory } from "@/lib/geniffy/memory";
 import {
   CustomerCreateSchema,
+  CustomerLedgerQuerySchema,
   CustomerSearchSchema,
+  execCustomerAdvanceGet,
   execCustomerCreate,
+  execCustomerLedgerGet,
   execCustomerSearch,
   execExpenseCreate,
   execInventoryGet,
+  execInvoicePdfLink,
   execOrderCreate,
   execOrderRepeat,
   execPaymentRecord,
@@ -27,6 +31,7 @@ import {
   execReportDailyDeliveries,
   execReportDues,
   execReportSales,
+  execSupplierDuesGet,
   ExpenseCreateSchema,
   OrderCreateSchema,
   OrderRepeatSchema,
@@ -230,6 +235,42 @@ const GEMINI_FUNCTION_DECLARATIONS = [
       required: ["customerNameOrId"],
     },
   },
+  {
+    name: "customer_advance_get",
+    description: "Check a customer's available advance credit and outstanding balance.",
+    parameters: {
+      type: "OBJECT",
+      properties: { query: { type: "STRING" } },
+      required: ["query"],
+    },
+  },
+  {
+    name: "customer_ledger_get",
+    description: "Retrieve a customer's ledger entries with optional date range.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        customerNameOrId: { type: "STRING" },
+        fromDate: { type: "STRING" },
+        toDate: { type: "STRING" },
+      },
+      required: ["customerNameOrId"],
+    },
+  },
+  {
+    name: "supplier_dues_get",
+    description: "Get all suppliers with pending balances owed by the shop.",
+    parameters: { type: "OBJECT", properties: {} },
+  },
+  {
+    name: "invoice_pdf_link",
+    description: "Generate the downloadable PDF link for a customer's invoice or invoice number.",
+    parameters: {
+      type: "OBJECT",
+      properties: { invoiceNumberOrCustomer: { type: "STRING" } },
+      required: ["invoiceNumberOrCustomer"],
+    },
+  },
 ];
 
 async function executeNamedTool(
@@ -270,6 +311,14 @@ async function executeNamedTool(
       return execReportDailyCollections(ctx);
     case "reminder_draft":
       return execReminderDraft(ctx, args);
+    case "customer_advance_get":
+      return execCustomerAdvanceGet(ctx, args);
+    case "customer_ledger_get":
+      return execCustomerLedgerGet(ctx, args);
+    case "supplier_dues_get":
+      return execSupplierDuesGet(ctx);
+    case "invoice_pdf_link":
+      return execInvoicePdfLink(ctx, args);
     default:
       return { tool: name, status: "error", summary: `Unknown tool: ${name}` };
   }
@@ -537,6 +586,26 @@ export async function runBusinessAssistantTurn(params: {
           description: "Draft a polite payment reminder message for a customer with dues.",
           parameters: ReminderDraftSchema,
           execute: async (args) => runTool(() => execReminderDraft(toolCtx, args)),
+        }),
+        customer_advance_get: tool({
+          description: "Check a customer's available advance credit and outstanding balance.",
+          parameters: CustomerSearchSchema,
+          execute: async (args) => runTool(() => execCustomerAdvanceGet(toolCtx, args)),
+        }),
+        customer_ledger_get: tool({
+          description: "Retrieve a customer's ledger entries with optional date range.",
+          parameters: CustomerLedgerQuerySchema,
+          execute: async (args) => runTool(() => execCustomerLedgerGet(toolCtx, args)),
+        }),
+        supplier_dues_get: tool({
+          description: "Get all suppliers with pending balances owed by the shop.",
+          parameters: z.object({}),
+          execute: async () => runTool(() => execSupplierDuesGet(toolCtx)),
+        }),
+        invoice_pdf_link: tool({
+          description: "Generate the downloadable PDF link for a customer's invoice.",
+          parameters: z.object({ invoiceNumberOrCustomer: z.string().min(1) }),
+          execute: async (args) => runTool(() => execInvoicePdfLink(toolCtx, args)),
         }),
       },
     });

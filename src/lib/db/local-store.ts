@@ -1,18 +1,28 @@
 import { randomUUID } from "node:crypto";
+import { fromPaise, toPaise } from "@/lib/finance/calculator";
 import type {
   ActivityLog,
   BusinessSettings,
   Customer,
+  CustomerLedgerEntry,
   CustomerWithBalance,
   Expense,
   Invoice,
+  InvoiceItem,
   Order,
   OrderItem,
   Payment,
   Product,
+  ProductReturn,
+  Purchase,
+  PurchaseItem,
   Reminder,
+  ReturnItem,
   Shop,
   StockMovement,
+  Supplier,
+  SupplierLedgerEntry,
+  SupplierPayment,
 } from "@/lib/types";
 
 export interface LocalChatMessage {
@@ -47,15 +57,24 @@ export interface GeniffyMemoryRef {
   created_at: string;
 }
 
-interface ShopDataset {
+export interface ShopDataset {
   shop: Shop;
   settings: BusinessSettings;
   customers: Customer[];
+  customerLedger: CustomerLedgerEntry[];
   products: Product[];
   orders: Order[];
   orderItems: OrderItem[];
   invoices: Invoice[];
+  invoiceItems: InvoiceItem[];
   payments: Payment[];
+  returns: ProductReturn[];
+  returnItems: ReturnItem[];
+  suppliers: Supplier[];
+  purchases: Purchase[];
+  purchaseItems: PurchaseItem[];
+  supplierPayments: SupplierPayment[];
+  supplierLedger: SupplierLedgerEntry[];
   stockMovements: StockMovement[];
   expenses: Expense[];
   reminders: Reminder[];
@@ -103,10 +122,20 @@ function seedDefaultShop(store: Map<string, ShopDataset>) {
   const settings: BusinessSettings = {
     id: randomUUID(),
     shop_id: DEMO_SHOP_ID,
+    business_name: "Maa Tara Store",
+    address: "14B Rashbehari Avenue, Kolkata",
+    phone: "+91 98300 00001",
+    currency: "INR",
+    timezone: "Asia/Kolkata",
     invoice_prefix: "DHN",
+    invoice_next_number: 1001,
     default_tax_rate: 0,
     delivery_cutoff_hour: 19,
     reminder_tone: "polite",
+    default_payment_terms: "Due on receipt",
+    invoice_footer: "Thank you for your business!",
+    return_policy: "Returns accepted within 7 days with original invoice.",
+    default_low_stock_threshold: 5,
     auto_generate_invoice: true,
   };
 
@@ -122,11 +151,15 @@ function seedDefaultShop(store: Map<string, ShopDataset>) {
       id: prodRiceId,
       shop_id: DEMO_SHOP_ID,
       category_id: null,
+      category_name: "Grains & Staples",
       name: "Basmati Rice",
       sku: "RICE-KG",
       unit: "kg",
       price: 80,
       cost_price: 68,
+      wholesale_price: 76,
+      tax_rate: 0,
+      default_discount: 0,
       stock_qty: 120,
       low_stock_threshold: 15,
       is_active: true,
@@ -137,11 +170,15 @@ function seedDefaultShop(store: Map<string, ShopDataset>) {
       id: prodSugarId,
       shop_id: DEMO_SHOP_ID,
       category_id: null,
+      category_name: "Kitchen Essentials",
       name: "Sugar",
       sku: "SUGAR-KG",
       unit: "kg",
       price: 50,
       cost_price: 42,
+      wholesale_price: 48,
+      tax_rate: 0,
+      default_discount: 0,
       stock_qty: 80,
       low_stock_threshold: 10,
       is_active: true,
@@ -152,11 +189,15 @@ function seedDefaultShop(store: Map<string, ShopDataset>) {
       id: prodAttaId,
       shop_id: DEMO_SHOP_ID,
       category_id: null,
+      category_name: "Grains & Staples",
       name: "Whole Wheat Atta",
       sku: "ATTA-KG",
       unit: "kg",
       price: 45,
       cost_price: 38,
+      wholesale_price: 42,
+      tax_rate: 0,
+      default_discount: 0,
       stock_qty: 100,
       low_stock_threshold: 15,
       is_active: true,
@@ -167,11 +208,15 @@ function seedDefaultShop(store: Map<string, ShopDataset>) {
       id: prodOilId,
       shop_id: DEMO_SHOP_ID,
       category_id: null,
+      category_name: "Kitchen Essentials",
       name: "Mustard Oil",
       sku: "OIL-LTR",
       unit: "litre",
       price: 160,
       cost_price: 140,
+      wholesale_price: 154,
+      tax_rate: 0,
+      default_discount: 0,
       stock_qty: 40,
       low_stock_threshold: 8,
       is_active: true,
@@ -182,11 +227,15 @@ function seedDefaultShop(store: Map<string, ShopDataset>) {
       id: prodDalId,
       shop_id: DEMO_SHOP_ID,
       category_id: null,
+      category_name: "Grains & Staples",
       name: "Masoor Dal",
       sku: "DAL-KG",
       unit: "kg",
       price: 110,
       cost_price: 92,
+      wholesale_price: 105,
+      tax_rate: 0,
+      default_discount: 0,
       stock_qty: 60,
       low_stock_threshold: 10,
       is_active: true,
@@ -197,11 +246,15 @@ function seedDefaultShop(store: Map<string, ShopDataset>) {
       id: prodTeaId,
       shop_id: DEMO_SHOP_ID,
       category_id: null,
+      category_name: "Kitchen Essentials",
       name: "Assam Tea Pack",
       sku: "TEA-PKT",
       unit: "pack",
       price: 120,
       cost_price: 95,
+      wholesale_price: 112,
+      tax_rate: 0,
+      default_discount: 0,
       stock_qty: 6,
       low_stock_threshold: 10,
       is_active: true,
@@ -220,8 +273,13 @@ function seedDefaultShop(store: Map<string, ShopDataset>) {
       name: "Priya Sen",
       phone: "+91 98300 11223",
       address: "22 Lake Gardens, Kolkata",
+      customer_type: "retail",
       notes: "Prefers morning delivery before 11 AM",
       credit_limit: 5000,
+      is_active: true,
+      opening_balance_type: "none",
+      opening_balance_amount: 0,
+      opening_balance_set: false,
       created_at: now,
       updated_at: now,
     },
@@ -231,14 +289,18 @@ function seedDefaultShop(store: Map<string, ShopDataset>) {
       name: "Amit Roy",
       phone: "+91 98300 44556",
       address: "8 Gariahat Road, Kolkata",
+      customer_type: "wholesale",
       notes: "Regular wholesale buyer",
       credit_limit: 10000,
+      is_active: true,
+      opening_balance_type: "none",
+      opening_balance_amount: 0,
+      opening_balance_set: false,
       created_at: now,
       updated_at: now,
     },
   ];
 
-  // Synthetic transaction for Priya Sen: 5 kg rice (400) + 1 kg sugar (50) + 2 kg atta (90) = 540, paid 90 -> ₹450 outstanding
   const orderPriyaId = "55555555-5555-4555-8555-555555555501";
   const invPriyaId = "66666666-6666-4666-8666-666666666601";
 
@@ -281,6 +343,23 @@ function seedDefaultShop(store: Map<string, ShopDataset>) {
     },
   ];
 
+  const invoiceItems: InvoiceItem[] = orderItems.map((oi) => ({
+    id: randomUUID(),
+    shop_id: DEMO_SHOP_ID,
+    invoice_id: invPriyaId,
+    product_id: oi.product_id,
+    description: oi.product_name,
+    unit: oi.unit,
+    quantity: oi.quantity,
+    unit_price: oi.unit_price,
+    discount_percent: 0,
+    discount_amount: 0,
+    tax_rate: 0,
+    tax_amount: 0,
+    line_total: oi.line_total,
+    created_at: now,
+  }));
+
   const orders: Order[] = [
     {
       id: orderPriyaId,
@@ -315,8 +394,12 @@ function seedDefaultShop(store: Map<string, ShopDataset>) {
       subtotal: 540,
       tax_amount: 0,
       discount_amount: 0,
+      discount_percent: 0,
+      additional_charges: 0,
+      advance_used: 0,
       total_amount: 540,
       paid_amount: 90,
+      invoice_date: today,
       due_date: today,
       created_at: now,
       updated_at: now,
@@ -336,6 +419,39 @@ function seedDefaultShop(store: Map<string, ShopDataset>) {
       reference: "UPI-SEED-001",
       notes: "Initial partial payment",
       paid_at: now,
+      created_at: now,
+    },
+  ];
+
+  const customerLedger: CustomerLedgerEntry[] = [
+    {
+      id: randomUUID(),
+      shop_id: DEMO_SHOP_ID,
+      customer_id: custPriyaId,
+      entry_date: now,
+      entry_type: "invoice_debit",
+      reference_type: "invoice",
+      reference_id: invPriyaId,
+      reference_number: "INV-SEED-001",
+      debit: 540,
+      credit: 0,
+      description: "Invoice INV-SEED-001",
+      created_by: DEMO_USER_ID,
+      created_at: now,
+    },
+    {
+      id: randomUUID(),
+      shop_id: DEMO_SHOP_ID,
+      customer_id: custPriyaId,
+      entry_date: now,
+      entry_type: "payment_credit",
+      reference_type: "payment",
+      reference_id: payments[0].id,
+      reference_number: "UPI-SEED-001",
+      debit: 0,
+      credit: 90,
+      description: "Initial partial payment (upi)",
+      created_by: DEMO_USER_ID,
       created_at: now,
     },
   ];
@@ -372,11 +488,20 @@ function seedDefaultShop(store: Map<string, ShopDataset>) {
     shop,
     settings,
     customers,
+    customerLedger,
     products,
     orders,
     orderItems,
     invoices,
+    invoiceItems,
     payments,
+    returns: [],
+    returnItems: [],
+    suppliers: [],
+    purchases: [],
+    purchaseItems: [],
+    supplierPayments: [],
+    supplierLedger: [],
     stockMovements,
     expenses: [
       {
@@ -384,6 +509,8 @@ function seedDefaultShop(store: Map<string, ShopDataset>) {
         shop_id: DEMO_SHOP_ID,
         category: "transport",
         description: "Wholesale market tempo delivery",
+        vendor: "Kolkata Tempo Union",
+        status: "active",
         amount: 350,
         payment_method: "cash",
         expense_date: today,
@@ -416,24 +543,43 @@ export function getOrCreateShopDataset(shopId: string, shopName = "My Shop", own
       address: null,
       currency: "INR",
       geniffy_space_id: `shop_${shopId}`,
+      status: "active",
+      is_active: true,
       created_at: now,
       updated_at: now,
     },
     settings: {
       id: randomUUID(),
       shop_id: shopId,
+      business_name: shopName,
+      currency: "INR",
+      timezone: "Asia/Kolkata",
       invoice_prefix: "DHN",
+      invoice_next_number: 1001,
       default_tax_rate: 0,
       delivery_cutoff_hour: 19,
       reminder_tone: "polite",
+      default_payment_terms: "Due on receipt",
+      invoice_footer: "Thank you for your business!",
+      return_policy: "Returns accepted within 7 days with original invoice.",
+      default_low_stock_threshold: 5,
       auto_generate_invoice: true,
     },
     customers: [],
+    customerLedger: [],
     products: [],
     orders: [],
     orderItems: [],
     invoices: [],
+    invoiceItems: [],
     payments: [],
+    returns: [],
+    returnItems: [],
+    suppliers: [],
+    purchases: [],
+    purchaseItems: [],
+    supplierPayments: [],
+    supplierLedger: [],
     stockMovements: [],
     expenses: [],
     reminders: [],
@@ -486,18 +632,34 @@ export function listAllLocalActivityLogs(limit = 50): ActivityLog[] {
 
 export function computeCustomerBalances(dataset: ShopDataset): CustomerWithBalance[] {
   return dataset.customers.map((c) => {
-    const total_billed = dataset.invoices
-      .filter((inv) => inv.customer_id === c.id && inv.status !== "void")
-      .reduce((sum, inv) => sum + Number(inv.total_amount), 0);
-    const total_paid = dataset.payments
+    const activeInvoices = dataset.invoices.filter(
+      (inv) => inv.customer_id === c.id && inv.status !== "void" && inv.status !== "cancelled"
+    );
+    const totalBilledPaise = activeInvoices.reduce((sum, inv) => sum + toPaise(Number(inv.total_amount)), 0);
+
+    const totalPaidPaise = dataset.payments
       .filter((p) => p.customer_id === c.id)
-      .reduce((sum, p) => sum + Number(p.amount), 0);
-    const outstanding_balance = Math.max(Number((total_billed - total_paid).toFixed(2)), 0);
+      .reduce((sum, p) => sum + toPaise(Number(p.amount) * (p.is_reversal ? -1 : 1)), 0);
+
+    const totalReturnsPaise = dataset.returns
+      .filter((r) => r.customer_id === c.id && r.status === "accepted")
+      .reduce((sum, r) => sum + toPaise(Number(r.total_amount)), 0);
+
+    const openingDuePaise =
+      c.opening_balance_type === "due" ? toPaise(Number(c.opening_balance_amount ?? 0)) : 0;
+    const openingAdvancePaise =
+      c.opening_balance_type === "advance" ? toPaise(Number(c.opening_balance_amount ?? 0)) : 0;
+
+    // Net positive = customer owes shop; net negative = customer has advance credit
+    const netPaise = openingDuePaise + totalBilledPaise - openingAdvancePaise - totalPaidPaise - totalReturnsPaise;
+
     return {
       ...c,
-      total_billed: Number(total_billed.toFixed(2)),
-      total_paid: Number(total_paid.toFixed(2)),
-      outstanding_balance,
+      total_billed: fromPaise(totalBilledPaise),
+      total_paid: fromPaise(totalPaidPaise),
+      total_returns: fromPaise(totalReturnsPaise),
+      outstanding_balance: netPaise > 0 ? fromPaise(netPaise) : 0,
+      advance_balance: netPaise < 0 ? fromPaise(Math.abs(netPaise)) : 0,
     };
   });
 }

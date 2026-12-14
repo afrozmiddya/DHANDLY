@@ -2,12 +2,18 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireShopContext } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
-import { createCustomer, listCustomers, logActivity } from "@/lib/db/repository";
+import { createCustomer, logActivity } from "@/lib/db/repository";
+import { listCustomersWithAdvances, updateCustomerDetails } from "@/lib/db/erp-repository";
 
 const CreateCustomerSchema = z.object({
   name: z.string().min(1),
   phone: z.string().optional(),
+  email: z.string().optional(),
   address: z.string().optional(),
+  shipping_address: z.string().optional(),
+  business_name: z.string().optional(),
+  gstin: z.string().optional(),
+  customer_type: z.string().optional(),
   notes: z.string().optional(),
 });
 
@@ -15,7 +21,7 @@ export async function GET(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
     const q = req.nextUrl.searchParams.get("q") || undefined;
-    const customers = await listCustomers(ctx.shop.id, q);
+    const customers = await listCustomersWithAdvances(ctx.shop.id, q);
     return NextResponse.json({ customers });
   } catch (err) {
     return handleApiError(err);
@@ -26,7 +32,23 @@ export async function POST(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
     const body = CreateCustomerSchema.parse(await req.json());
-    const customer = await createCustomer(ctx.shop.id, body);
+    const base = await createCustomer(ctx.shop.id, {
+      name: body.name,
+      phone: body.phone,
+      address: body.address,
+      notes: body.notes,
+    });
+    const customer =
+      body.email || body.business_name || body.gstin || body.shipping_address || body.customer_type
+        ? await updateCustomerDetails(ctx.shop.id, base.id, {
+            email: body.email || null,
+            business_name: body.business_name || null,
+            gstin: body.gstin || null,
+            shipping_address: body.shipping_address || null,
+            customer_type: body.customer_type || "retail",
+          })
+        : base;
+
     await logActivity(ctx.shop.id, {
       actorUserId: ctx.userId,
       actionType: "customer.create",

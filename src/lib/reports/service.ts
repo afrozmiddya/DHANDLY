@@ -1,39 +1,87 @@
 import {
   listActivityLogs,
-  listCustomers,
   listExpenses,
   listInvoices,
   listOrders,
   listPayments,
   listProducts,
 } from "@/lib/db/repository";
+import {
+  listCustomersWithAdvances,
+  listPurchases,
+  listReturns,
+  listSuppliers,
+} from "@/lib/db/erp-repository";
 
 export async function getDashboardSummary(shopId: string) {
-  const [customers, products, orders, invoices, payments, expenses, activityLogs] =
+  const [customers, products, orders, invoices, payments, expenses, returns, purchases, suppliers, activityLogs] =
     await Promise.all([
-      listCustomers(shopId),
+      listCustomersWithAdvances(shopId),
       listProducts(shopId),
       listOrders(shopId),
       listInvoices(shopId),
       listPayments(shopId),
       listExpenses(shopId),
+      listReturns(shopId),
+      listPurchases(shopId),
+      listSuppliers(shopId),
       listActivityLogs(shopId, 15),
     ]);
 
   const today = new Date().toISOString().slice(0, 10);
 
+  const activeInvoices = invoices.filter((i) => i.status !== "cancelled" && i.status !== "void" && i.status !== "draft");
+  const todaysInvoices = activeInvoices.filter((i) => (i.invoice_date || i.created_at).slice(0, 10) === today);
   const todaysOrders = orders.filter((o) => o.created_at.slice(0, 10) === today && o.status !== "cancelled");
+
   const todaysSales = Number(
-    todaysOrders.reduce((sum, o) => sum + o.total_amount, 0).toFixed(2)
+    (todaysInvoices.length > 0
+      ? todaysInvoices.reduce((sum, i) => sum + Number(i.total_amount), 0)
+      : todaysOrders.reduce((sum, o) => sum + Number(o.total_amount), 0)
+    ).toFixed(2)
+  );
+
+  const totalRevenue = Number(
+    activeInvoices.reduce((sum, i) => sum + Number(i.total_amount), 0).toFixed(2)
   );
 
   const totalOutstanding = Number(
     customers.reduce((sum, c) => sum + c.outstanding_balance, 0).toFixed(2)
   );
 
+  const totalAdvances = Number(
+    customers.reduce((sum, c) => sum + (c.advance_balance ?? 0), 0).toFixed(2)
+  );
+
+  const totalReturns = Number(
+    returns
+      .filter((r) => r.status === "accepted")
+      .reduce((sum, r) => sum + r.total_amount, 0)
+      .toFixed(2)
+  );
+
+  const totalPurchases = Number(
+    purchases.reduce((sum, p) => sum + p.total_amount, 0).toFixed(2)
+  );
+
+  const totalSupplierDues = Number(
+    suppliers.reduce((sum, s) => sum + (s.outstanding_balance ?? 0), 0).toFixed(2)
+  );
+
+  const inventoryValuation = Number(
+    products
+      .filter((p) => p.is_active)
+      .reduce((sum, p) => sum + p.stock_qty * (p.cost_price > 0 ? p.cost_price : p.price), 0)
+      .toFixed(2)
+  );
+
   const customersWithDues = customers
     .filter((c) => c.outstanding_balance > 0)
     .sort((a, b) => b.outstanding_balance - a.outstanding_balance);
+
+  const topCustomers = [...customers]
+    .sort((a, b) => b.total_billed - a.total_billed)
+    .slice(0, 10);
 
   const lowStockProducts = products.filter(
     (p) => p.is_active && p.stock_qty <= p.low_stock_threshold
@@ -57,22 +105,39 @@ export async function getDashboardSummary(shopId: string) {
 
   const todaysPaymentsReceived = Number(
     payments
-      .filter((p) => p.paid_at.slice(0, 10) === today)
+      .filter((p) => p.paid_at.slice(0, 10) === today && !p.is_reversal)
+      .reduce((sum, p) => sum + p.amount, 0)
+      .toFixed(2)
+  );
+
+  const totalPaymentsReceived = Number(
+    payments
+      .filter((p) => !p.is_reversal)
       .reduce((sum, p) => sum + p.amount, 0)
       .toFixed(2)
   );
 
   const totalExpenses = Number(
-    expenses.reduce((sum, e) => sum + e.amount, 0).toFixed(2)
+    expenses
+      .filter((e) => e.status !== "reversed")
+      .reduce((sum, e) => sum + e.amount, 0)
+      .toFixed(2)
   );
 
   return {
     today,
     kpis: {
       todaysSales,
-      todaysOrderCount: todaysOrders.length,
+      todaysOrderCount: Math.max(todaysOrders.length, todaysInvoices.length),
       todaysPaymentsReceived,
+      totalRevenue,
+      totalPaymentsReceived,
       totalOutstanding,
+      totalAdvances,
+      totalReturns,
+      totalPurchases,
+      totalSupplierDues,
+      inventoryValuation,
       customersWithDuesCount: customersWithDues.length,
       lowStockCount: lowStockProducts.length,
       pendingDeliveriesCount: todaysDeliveries.length,
@@ -80,6 +145,7 @@ export async function getDashboardSummary(shopId: string) {
       totalInvoices: invoices.length,
     },
     customersWithDues,
+    topCustomers,
     lowStockProducts,
     todaysDeliveries,
     todaysCollections,

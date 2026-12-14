@@ -13,21 +13,27 @@ import {
   Menu,
   Package,
   Receipt,
+  RotateCcw,
   Settings,
   ShoppingBag,
   Sparkles,
   Store,
+  Truck,
   Users,
   X,
 } from "lucide-react";
 import { DhandlyLogo } from "@/components/DhandlyLogo";
 import { ChatAssistant } from "@/components/ChatAssistant";
 import {
+  ProInvoicesModule,
+  ReturnsModule,
+  SuppliersPurchasesModule,
+} from "@/components/ErpModules";
+import {
   CustomersModule,
   DailyOpsModule,
   ExpensesModule,
   InventoryModule,
-  InvoicesModule,
   OrdersModule,
   PaymentsModule,
   ProductsModule,
@@ -76,7 +82,9 @@ const NAV_ITEMS: Array<{ key: SectionKey; label: string; icon: React.ComponentTy
   { key: "orders", label: "Orders", icon: ShoppingBag },
   { key: "invoices", label: "Invoices", icon: FileText },
   { key: "payments", label: "Digital Khata", icon: BookOpen },
+  { key: "returns", label: "Returns", icon: RotateCcw },
   { key: "inventory", label: "Inventory", icon: Boxes },
+  { key: "suppliers", label: "Suppliers", icon: Truck },
   { key: "expenses", label: "Expenses", icon: Receipt },
   { key: "daily", label: "Daily Ops", icon: CalendarCheck },
   { key: "reports", label: "Reports", icon: BarChart3 },
@@ -410,11 +418,19 @@ export function DhandlyWorkspace() {
             <ProductsModule onNotify={notify} onRefresh={loadDashboard} />
           )}
           {section === "orders" && <OrdersModule />}
-          {section === "invoices" && <InvoicesModule />}
+          {section === "invoices" && (
+            <ProInvoicesModule onNotify={notify} onRefresh={loadDashboard} />
+          )}
           {section === "payments" && (
             <PaymentsModule onNotify={notify} onRefresh={loadDashboard} />
           )}
+          {section === "returns" && (
+            <ReturnsModule onNotify={notify} onRefresh={loadDashboard} />
+          )}
           {section === "inventory" && <InventoryModule />}
+          {section === "suppliers" && (
+            <SuppliersPurchasesModule onNotify={notify} onRefresh={loadDashboard} />
+          )}
           {section === "expenses" && (
             <ExpensesModule onNotify={notify} onRefresh={loadDashboard} />
           )}

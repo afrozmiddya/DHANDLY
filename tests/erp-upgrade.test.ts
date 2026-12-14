@@ -1,0 +1,192 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { DEMO_SHOP_ID, DEMO_USER_ID, getOrCreateShopDataset, resetLocalDemoStore } from "@/lib/db/local-store";
+import { createCustomer, createProduct, recordPayment } from "@/lib/db/repository";
+import {
+  adjustProductStock,
+  cancelInvoice,
+  createProductReturn,
+  createPurchase,
+  createStandaloneInvoice,
+  createSupplier,
+  getInvoiceDetail,
+  listCustomerLedger,
+  listCustomersWithAdvances,
+  listSuppliers,
+  setCustomerOpeningBalance,
+} from "@/lib/db/erp-repository";
+import { generateInvoicePdfBytes } from "@/lib/pdf/invoice-pdf";
+
+describe("DHANDLY Wholesale ERP Upgrade — Financial & Isolation Suite", () => {
+  beforeEach(() => {
+    resetLocalDemoStore();
+  });
+
+  it("Case 1 — Opening Advance: ₹1,000 advance + ₹3,000 invoice + ₹1,000 payment = ₹1,000 outstanding", async () => {
+    const cust = await createCustomer(DEMO_SHOP_ID, { name: "Advance Buyer" });
+    const ob = await setCustomerOpeningBalance(DEMO_SHOP_ID, cust.id, {
+      type: "advance",
+      amount: 1000,
+      userId: DEMO_USER_ID,
+    });
+    expect(ob.customer.advance_balance).toBe(1000);
+    expect(ob.customer.outstanding_balance).toBe(0);
+
+    // Prevent duplicate opening balance
+    await expect(
+      setCustomerOpeningBalance(DEMO_SHOP_ID, cust.id, { type: "due", amount: 500 })
+    ).rejects.toThrow("already been initialized");
+
+    const prod = await createProduct(DEMO_SHOP_ID, { name: "Bulk Sugar", price: 100, stockQty: 50 });
+
+    const inv = (await createStandaloneInvoice({
+      shopId: DEMO_SHOP_ID,
+      customerId: cust.id,
+      items: [{ productId: prod.id, quantity: 30 }], // 3000
+      useAdvance: true,
+      immediatePayment: 1000,
+      userId: DEMO_USER_ID,
+    })) as { invoice: { total_amount: number; advance_used: number; paid_amount: number }; customerOutstanding: number; customerAdvance: number };
+
+    expect(inv.invoice.total_amount).toBe(3000);
+    expect(inv.invoice.advance_used).toBe(1000);
+    expect(inv.invoice.paid_amount).toBe(1000);
+    expect(inv.customerOutstanding).toBe(1000);
+    expect(inv.customerAdvance).toBe(0);
+
+    const ledger = await listCustomerLedger(DEMO_SHOP_ID, cust.id);
+    expect(ledger.length).toBe(3); // opening_advance, invoice_debit, payment_credit
+    expect(ledger[ledger.length - 1].running_balance).toBe(1000);
+    expect(ledger[ledger.length - 1].balance_type).toBe("due");
+  });
+
+  it("Case 2 — Partial Payment: ₹5,000 invoice - ₹2,000 - ₹1,000 = ₹2,000 outstanding", async () => {
+    const cust = await createCustomer(DEMO_SHOP_ID, { name: "Partial Buyer" });
+    const prod = await createProduct(DEMO_SHOP_ID, { name: "Wholesale Oil", price: 500, stockQty: 30 });
+
+    await createStandaloneInvoice({
+      shopId: DEMO_SHOP_ID,
+      customerId: cust.id,
+      items: [{ productId: prod.id, quantity: 10 }], // 5000
+      immediatePayment: 2000,
+    });
+
+    const pay2 = await recordPayment({
+      shopId: DEMO_SHOP_ID,
+      customerId: cust.id,
+      amount: 1000,
+      method: "upi",
+    });
+    expect(pay2.customerOutstanding).toBe(2000);
+  });
+
+  it("Case 3 & 4 — Product Return & Inventory: 100 - 10 + 3 = 93 stock & ₹1,000 return credit", async () => {
+    const cust = await createCustomer(DEMO_SHOP_ID, { name: "Return Buyer" });
+    const prod = await createProduct(DEMO_SHOP_ID, { name: "Ghee Tin", price: 500, stockQty: 100 });
+
+    const inv = (await createStandaloneInvoice({
+      shopId: DEMO_SHOP_ID,
+      customerId: cust.id,
+      items: [{ productId: prod.id, quantity: 10 }], // 5000
+      immediatePayment: 0,
+    })) as { invoice: { id: string } };
+
+    const ds = getOrCreateShopDataset(DEMO_SHOP_ID);
+    expect(ds.products.find((p) => p.id === prod.id)?.stock_qty).toBe(90);
+
+    const ret = await createProductReturn({
+      shopId: DEMO_SHOP_ID,
+      invoiceId: inv.invoice.id,
+      items: [{ productId: prod.id, quantity: 3 }], // 1500
+      restoreStock: true,
+      settlementType: "advance",
+      reason: "Damaged outer seal",
+    });
+
+    expect(ret.returnRecord.total_amount).toBe(1500);
+    expect(ret.customerOutstanding).toBe(3500);
+    expect(ds.products.find((p) => p.id === prod.id)?.stock_qty).toBe(93);
+
+    // Cannot return more than remaining invoice quantity (10 - 3 = 7)
+    await expect(
+      createProductReturn({
+        shopId: DEMO_SHOP_ID,
+        invoiceId: inv.invoice.id,
+        items: [{ productId: prod.id, quantity: 8 }],
+      })
+    ).rejects.toThrow("max returnable remaining is 7");
+  });
+
+  it("Case 5 — Duplicate Invoice/Payment Prevention via Idempotency Key", async () => {
+    const cust = await createCustomer(DEMO_SHOP_ID, { name: "Idempotent Buyer" });
+    const prod = await createProduct(DEMO_SHOP_ID, { name: "Tea Box", price: 100, stockQty: 20 });
+
+    const first = (await createStandaloneInvoice({
+      shopId: DEMO_SHOP_ID,
+      customerId: cust.id,
+      items: [{ productId: prod.id, quantity: 5 }],
+      idempotencyKey: "inv-idem-001",
+    })) as { invoice: { id: string } };
+
+    const second = (await createStandaloneInvoice({
+      shopId: DEMO_SHOP_ID,
+      customerId: cust.id,
+      items: [{ productId: prod.id, quantity: 5 }],
+      idempotencyKey: "inv-idem-001",
+    })) as { invoice: { id: string } };
+
+    expect(first.invoice.id).toBe(second.invoice.id);
+    const ds = getOrCreateShopDataset(DEMO_SHOP_ID);
+    expect(ds.products.find((p) => p.id === prod.id)?.stock_qty).toBe(15);
+  });
+
+  it("Case 6 — Tenant Isolation across Shop A and Shop B", async () => {
+    const shopBId = "99999999-9999-4999-8999-999999999999";
+    getOrCreateShopDataset(shopBId, "Shop B");
+    const shopACustomers = await listCustomersWithAdvances(DEMO_SHOP_ID);
+    const shopBCustomers = await listCustomersWithAdvances(shopBId);
+    expect(shopACustomers.length).toBeGreaterThan(0);
+    expect(shopBCustomers.length).toBe(0);
+  });
+
+  it("Case 7 — Genuine A4 PDF Generation returns valid %PDF binary", async () => {
+    const ds = getOrCreateShopDataset(DEMO_SHOP_ID);
+    const invId = ds.invoices[0].id;
+    const detail = await getInvoiceDetail(DEMO_SHOP_ID, invId);
+    const pdfBytes = await generateInvoicePdfBytes(detail);
+    const header = Buffer.from(pdfBytes.slice(0, 5)).toString("ascii");
+    expect(header).toBe("%PDF-");
+    expect(pdfBytes.length).toBeGreaterThan(1000);
+  });
+
+  it("Case 8 — Invoice Cancellation, Stock Adjustment & Supplier Purchase", async () => {
+    const cust = await createCustomer(DEMO_SHOP_ID, { name: "Cancel Test" });
+    const prod = await createProduct(DEMO_SHOP_ID, { name: "Flour Bag", price: 200, stockQty: 20 });
+
+    const inv = (await createStandaloneInvoice({
+      shopId: DEMO_SHOP_ID,
+      customerId: cust.id,
+      items: [{ productId: prod.id, quantity: 5 }],
+    })) as { invoice: { id: string } };
+
+    const ds = getOrCreateShopDataset(DEMO_SHOP_ID);
+    expect(ds.products.find((p) => p.id === prod.id)?.stock_qty).toBe(15);
+
+    await cancelInvoice(DEMO_SHOP_ID, inv.invoice.id, "Customer cancelled order");
+    expect(ds.products.find((p) => p.id === prod.id)?.stock_qty).toBe(20);
+
+    await adjustProductStock(DEMO_SHOP_ID, prod.id, { delta: 5, reason: "Physical audit count" });
+    expect(ds.products.find((p) => p.id === prod.id)?.stock_qty).toBe(25);
+
+    const sup = await createSupplier(DEMO_SHOP_ID, { name: "Bengal Mills" });
+    const pur = await createPurchase(DEMO_SHOP_ID, {
+      supplierId: sup.id,
+      paidAmount: 400,
+      items: [{ productId: prod.id, quantity: 10, unitCost: 150 }],
+    });
+    expect(pur.total_amount).toBe(1500);
+    expect(ds.products.find((p) => p.id === prod.id)?.stock_qty).toBe(35);
+
+    const sups = await listSuppliers(DEMO_SHOP_ID);
+    expect(sups[0].outstanding_balance).toBe(1100);
+  });
+});

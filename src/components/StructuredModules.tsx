@@ -4,11 +4,14 @@ import React, { useEffect, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
+  Download,
+  Eye,
   Plus,
   RefreshCw,
   Search,
   Send,
 } from "lucide-react";
+import { CustomerProfileView } from "@/components/ErpModules";
 import type {
   BusinessSettings,
   CustomerWithBalance,
@@ -31,7 +34,9 @@ export type SectionKey =
   | "orders"
   | "invoices"
   | "payments"
+  | "returns"
   | "inventory"
+  | "suppliers"
   | "expenses"
   | "reports"
   | "daily"
@@ -49,6 +54,7 @@ export function CustomersModule({
   onRefresh: () => void;
 }) {
   const [customers, setCustomers] = useState<CustomerWithBalance[]>([]);
+  const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
@@ -106,16 +112,59 @@ export function CustomersModule({
     }
   }
 
+  if (selectedCustomerId) {
+    return (
+      <CustomerProfileView
+        customerId={selectedCustomerId}
+        onBack={() => setSelectedCustomerId(null)}
+        onNotify={onNotify}
+        onRefresh={() => {
+          load(query);
+          onRefresh();
+        }}
+      />
+    );
+  }
+
+  function exportCustomersCsv() {
+    const rows = [
+      ["Name", "Phone", "Total Billed", "Total Paid", "Outstanding Due", "Advance Balance"],
+      ...customers.map((c) => [
+        c.name,
+        c.phone || "",
+        String(c.total_billed),
+        String(c.total_paid),
+        String(c.outstanding_balance),
+        String(c.advance_balance ?? 0),
+      ]),
+    ];
+    const csv = rows.map((r) => r.map((v) => `"${v.replace(/"/g, '""')}"`).join(",")).join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "dhandly-customers.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold text-slate-900">Customers &amp; Khata Balances</h2>
           <p className="text-xs text-slate-500">
-            Authoritative balances calculated from PostgreSQL invoices and payments.
+            Authoritative balances, advances &amp; opening balances from PostgreSQL.
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={exportCustomersCsv}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <Download className="h-3.5 w-3.5" /> CSV
+          </button>
           <div className="relative">
             <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-2.5" />
             <input
@@ -177,6 +226,7 @@ export function CustomersModule({
               <th className="px-4 py-2.5 font-medium text-right">Billed</th>
               <th className="px-4 py-2.5 font-medium text-right">Paid</th>
               <th className="px-4 py-2.5 font-medium text-right">Outstanding</th>
+              <th className="px-4 py-2.5 font-medium text-right">Advance</th>
               <th className="px-4 py-2.5 font-medium text-right">Action</th>
             </tr>
           </thead>
@@ -197,7 +247,18 @@ export function CustomersModule({
                     {formatInr(c.outstanding_balance)}
                   </span>
                 </td>
-                <td className="px-4 py-2.5 text-right">
+                <td className="px-4 py-2.5 text-right tabular-nums font-semibold text-teal-700">
+                  {formatInr(c.advance_balance ?? 0)}
+                </td>
+                <td className="px-4 py-2.5 text-right space-x-1 whitespace-nowrap">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCustomerId(c.id)}
+                    className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-100"
+                  >
+                    <Eye className="h-3 w-3" />
+                    Profile
+                  </button>
                   {c.outstanding_balance > 0 && (
                     <button
                       type="button"
@@ -205,7 +266,7 @@ export function CustomersModule({
                       className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-100"
                     >
                       <Send className="h-3 w-3" />
-                      Draft Reminder
+                      Remind
                     </button>
                   )}
                 </td>
@@ -213,7 +274,7 @@ export function CustomersModule({
             ))}
             {customers.length === 0 && (
               <tr>
-                <td colSpan={6} className="px-4 py-8 text-center text-slate-400">
+                <td colSpan={7} className="px-4 py-8 text-center text-slate-400">
                   No customers found.
                 </td>
               </tr>

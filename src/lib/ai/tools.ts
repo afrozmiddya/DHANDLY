@@ -7,12 +7,18 @@ import {
   createReminder,
   DhandlyError,
   listCustomers,
+  listInvoices,
   listOrders,
   listProducts,
   logActivity,
   recordPayment,
   updateProduct,
 } from "@/lib/db/repository";
+import {
+  listCustomerLedger,
+  listCustomersWithAdvances,
+  listSuppliers,
+} from "@/lib/db/erp-repository";
 import {
   correctCustomerPaymentMemory,
   retrieveScopedMemory,
@@ -676,5 +682,89 @@ export async function execReminderDraft(
     status: "success",
     summary: `Drafted payment reminder for ${customer.name} (₹${due} due).`,
     data: { reminder },
+  };
+}
+
+export const CustomerLedgerQuerySchema = z.object({
+  customerNameOrId: z.string().min(1),
+  fromDate: z.string().optional(),
+  toDate: z.string().optional(),
+});
+
+export async function execCustomerAdvanceGet(
+  ctx: ToolExecutionContext,
+  rawArgs: unknown
+): Promise<ExecutedAction> {
+  const args = CustomerSearchSchema.parse(rawArgs);
+  const all = await listCustomersWithAdvances(ctx.shop.id, args.query);
+  if (all.length === 0) {
+    return { tool: "customer.advance", status: "error", summary: `Customer "${args.query}" not found.` };
+  }
+  const c = all[0];
+  return {
+    tool: "customer.advance",
+    status: "success",
+    summary: `${c.name} has ₹${c.advance_balance ?? 0} advance credit and ₹${c.outstanding_balance} outstanding due.`,
+    data: { customer: c },
+  };
+}
+
+export async function execCustomerLedgerGet(
+  ctx: ToolExecutionContext,
+  rawArgs: unknown
+): Promise<ExecutedAction> {
+  const args = CustomerLedgerQuerySchema.parse(rawArgs);
+  const all = await listCustomersWithAdvances(ctx.shop.id, args.customerNameOrId);
+  if (all.length === 0) {
+    return { tool: "customer.ledger", status: "error", summary: `Customer "${args.customerNameOrId}" not found.` };
+  }
+  const c = all[0];
+  const entries = await listCustomerLedger(ctx.shop.id, c.id, {
+    fromDate: args.fromDate,
+    toDate: args.toDate,
+  });
+  return {
+    tool: "customer.ledger",
+    status: "success",
+    summary: `${c.name}'s ledger has ${entries.length} entries. Current due: ₹${c.outstanding_balance}, Advance: ₹${c.advance_balance ?? 0}.`,
+    data: { customer: c, entries: entries.slice(-15) },
+  };
+}
+
+export async function execSupplierDuesGet(ctx: ToolExecutionContext): Promise<ExecutedAction> {
+  const suppliers = await listSuppliers(ctx.shop.id);
+  const withDues = suppliers.filter((s) => (s.outstanding_balance ?? 0) > 0);
+  const totalDue = withDues.reduce((s, x) => s + (x.outstanding_balance ?? 0), 0);
+  return {
+    tool: "supplier.dues",
+    status: "success",
+    summary: `${withDues.length} supplier(s) have pending payments totaling ₹${totalDue.toFixed(2)}.`,
+    data: { suppliers: withDues, totalDue },
+  };
+}
+
+export async function execInvoicePdfLink(
+  ctx: ToolExecutionContext,
+  rawArgs: unknown
+): Promise<ExecutedAction> {
+  const args = z.object({ invoiceNumberOrCustomer: z.string().min(1) }).parse(rawArgs);
+  const invoices = await listInvoices(ctx.shop.id);
+  const q = args.invoiceNumberOrCustomer.trim().toLowerCase();
+  const match =
+    invoices.find((i) => i.invoice_number.toLowerCase() === q) ||
+    invoices.find((i) => (i.customer_name || "").toLowerCase().includes(q));
+
+  if (!match) {
+    return {
+      tool: "invoice.pdf",
+      status: "error",
+      summary: `No invoice found matching "${args.invoiceNumberOrCustomer}".`,
+    };
+  }
+  return {
+    tool: "invoice.pdf",
+    status: "success",
+    summary: `PDF ready for ${match.invoice_number} (${match.customer_name || "Customer"}, ₹${match.total_amount}): /api/invoices/${match.id}/pdf`,
+    data: { invoiceId: match.id, invoiceNumber: match.invoice_number, pdfUrl: `/api/invoices/${match.id}/pdf` },
   };
 }
