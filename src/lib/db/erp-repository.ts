@@ -665,7 +665,7 @@ export async function createStandaloneInvoice(input: CreateStandaloneInvoiceInpu
     for (const ci of calc.items) {
       const prod = prodMap.get(ci.productId)!;
       const nextStock = Number((Number(prod.stock_qty) - ci.quantity).toFixed(3));
-      await db.from("products").update({ stock_qty: nextStock, updated_at: now }).eq("id", prod.id);
+      await db.from("products").update({ stock_qty: nextStock, updated_at: now }).eq("id", prod.id).eq("shop_id", input.shopId);
       await db.from("stock_movements").insert({
         shop_id: input.shopId,
         product_id: prod.id,
@@ -864,6 +864,21 @@ export async function cancelInvoice(
   }
 
   const db = getAdmin();
+  const { data: rpcInv, error: rpcErr } = await db.rpc("cancel_invoice_tx", {
+    p_shop_id: shopId,
+    p_invoice_id: invoiceId,
+    p_reason: reason,
+    p_user_id: userId ?? null,
+  });
+  if (!rpcErr && rpcInv) {
+    return rpcInv;
+  }
+  if (rpcErr && !isMissingTableErr(rpcErr.message) && !rpcErr.message.includes("cancel_invoice_tx")) {
+    if (rpcErr.message.includes("already cancelled")) throw new DhandlyError(rpcErr.message, "CONFLICT");
+    if (rpcErr.message.includes("not found")) throw new DhandlyError(rpcErr.message, "NOT_FOUND");
+    throw new Error(rpcErr.message);
+  }
+
   const { data: inv } = await db
     .from("invoices")
     .select("*")
@@ -880,18 +895,19 @@ export async function cancelInvoice(
     .from("invoices")
     .update({ status: "cancelled", cancelled_at: now, cancel_reason: reason, updated_at: now })
     .eq("id", invoiceId)
+    .eq("shop_id", shopId)
     .select("*")
     .single();
   if (error) throw new Error(error.message);
 
   if (!wasDraft) {
-    const { data: items } = await db.from("invoice_items").select("*").eq("invoice_id", invoiceId);
+    const { data: items } = await db.from("invoice_items").select("*").eq("invoice_id", invoiceId).eq("shop_id", shopId);
     for (const it of items || []) {
       if (!it.product_id) continue;
-      const { data: prod } = await db.from("products").select("stock_qty, name").eq("id", it.product_id).maybeSingle();
+      const { data: prod } = await db.from("products").select("stock_qty, name").eq("id", it.product_id).eq("shop_id", shopId).maybeSingle();
       if (prod) {
         const nextStock = Number((Number(prod.stock_qty) + Number(it.quantity)).toFixed(3));
-        await db.from("products").update({ stock_qty: nextStock, updated_at: now }).eq("id", it.product_id);
+        await db.from("products").update({ stock_qty: nextStock, updated_at: now }).eq("id", it.product_id).eq("shop_id", shopId);
         await db.from("stock_movements").insert({
           shop_id: shopId,
           product_id: it.product_id,
@@ -1173,10 +1189,10 @@ export async function createProductReturn(input: {
   if (status === "accepted") {
     if (restoreStock) {
       for (const ri of resolvedReturnItems) {
-        const { data: prod } = await db.from("products").select("stock_qty").eq("id", ri.productId).maybeSingle();
+        const { data: prod } = await db.from("products").select("stock_qty").eq("id", ri.productId).eq("shop_id", input.shopId).maybeSingle();
         if (prod) {
           const nextStock = Number((Number(prod.stock_qty) + ri.quantity).toFixed(3));
-          await db.from("products").update({ stock_qty: nextStock, updated_at: now }).eq("id", ri.productId);
+          await db.from("products").update({ stock_qty: nextStock, updated_at: now }).eq("id", ri.productId).eq("shop_id", input.shopId);
           await db.from("stock_movements").insert({
             shop_id: input.shopId,
             product_id: ri.productId,

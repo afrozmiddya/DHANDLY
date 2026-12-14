@@ -1,18 +1,19 @@
 # DHANDLY — Wholesale ERP Feature Matrix
 
-| Module | Feature | Backend / DB | API Route | UI Module | AI Tool | Automated Test |
-|---|---|---|---|---|---|---|
-| **Customers** | Directory, Search, CSV Export | `customers`, `erp-repository` | `GET /api/customers` | `CustomersModule` | `customer_search` | Yes |
-| **Customers** | Customer Profile (6 Tabs) | `getCustomerProfile` | `GET /api/customers/[id]` | `CustomerProfileView` | — | Yes |
-| **Customers** | Opening Balance (Due / Advance / Zero) | `setCustomerOpeningBalance`, `customer_ledger_entries` | `POST /api/customers/[id]` | `CustomerProfileView` | — | Yes |
-| **Customers** | Auditable Running Ledger & CSV Export | `listCustomerLedger` | `GET /api/customers/[id]` | `CustomerProfileView` | `customer_ledger_get` | Yes |
-| **Customers** | Advance Balance Tracking | `computeCustomerBalances` | `GET /api/customers` | `CustomersModule` | `customer_advance_get` | Yes |
-| **Invoices** | Pro Invoice Builder (Discounts, Tax, Charges, Advance) | `calculateInvoice` (paise), `createStandaloneInvoice` | `POST /api/invoices` | `ProInvoicesModule` | `order_create` | Yes |
-| **Invoices** | Genuine A4 PDF Download (`%PDF-`) | `generateInvoicePdfBytes` (`pdf-lib`) | `GET /api/invoices/[id]/pdf` | `ProInvoicesModule` | `invoice_pdf_link` | Yes |
-| **Invoices** | Invoice Cancellation with Stock & Ledger Reversal | `cancelInvoice` | `POST /api/invoices/[id]` | `ProInvoicesModule` | — | Yes |
-| **Returns** | Multi-Product Return, Qty Validation & Refund/Advance | `returns`, `return_items`, `createProductReturn` | `GET/POST /api/returns` | `ReturnsModule` | — | Yes |
-| **Inventory** | Stock Movement Ledger & Reason-Required Adjustments | `stock_movements`, `adjustProductStock` | `GET/POST /api/inventory` | `InventoryModule` | `inventory_get` | Yes |
-| **Suppliers & Purchases** | Supplier Directory, Purchases, Stock Increase & Ledger | `suppliers`, `purchases`, `supplier_payments`, `supplier_ledger_entries` | `GET/POST /api/suppliers`, `GET/POST /api/purchases` | `SuppliersPurchasesModule` | `supplier_dues_get` | Yes |
-| **Expenses** | Create, Auditable Edit, Vendor & Reference | `expenses`, `updateExpenseDetails` | `GET/POST/PATCH /api/expenses` | `ExpensesModule` | `expense_create` | Yes |
-| **Reports** | Real DB KPIs (Revenue, Dues, Advances, Returns, Purchases, Valuation) | `getDashboardSummary` | `GET /api/dashboard` | `ReportsModule` | `report_sales`, `report_dues` | Yes |
-| **Settings** | Business Profile, GSTIN, Invoice Prefix/Seq, Terms, Footer | `business_settings` | `GET/PATCH /api/settings` | `SettingsModule` | — | Yes |
+| Module | Feature | Verification Status | Notes |
+|---|---|---|---|
+| **Customers** | Directory, Search, CSV Export | **Unit Tested + Locally Verified** | Live Supabase DB verified on `0001`/`0002` |
+| **Customers** | Customer Profile (6 Tabs) | **Unit Tested** | Requires `0003` migration for live Supabase ledger/returns |
+| **Customers** | Opening Balance (Due / Advance / Zero) | **Unit Tested** | Duplicate-init blocked (`CONFLICT`); requires `0003` on Supabase |
+| **Customers** | Auditable Running Ledger & CSV Export | **Unit Tested** | Requires `0003` on Supabase |
+| **Customers** | Advance Balance Tracking | **Unit Tested** | Reconciled via `customer_balances_v` in `0003` |
+| **Invoices** | Pro Invoice Builder (Discounts, Tax, Charges, Advance) | **Unit Tested** | Integer paise `calculateInvoice()`; requires `0003` on Supabase |
+| **Invoices** | Genuine A4 PDF Download (`%PDF-`, multi-page) | **Unit Tested (35-item multi-page PDF)** | Verified `%PDF-` signature & page count >= 2 |
+| **Invoices** | Invoice Cancellation with Stock & Ledger Reversal | **Unit Tested** | `cancel_invoice_tx` RPC in `0003` |
+| **Returns** | Multi-Product Return, Qty Validation & Refund/Advance | **Unit Tested** | Prevents over-return & double credit; requires `0003` on Supabase |
+| **Inventory** | Stock Movement Ledger & Reason-Required Adjustments | **Unit Tested + Locally Verified** | `POST /api/inventory` requires non-empty `reason` |
+| **Suppliers & Purchases** | Supplier Directory, Purchases & Ledger | **Unit Tested** | Composite same-shop FKs in `0003` |
+| **Expenses** | Create, Auditable Edit, Vendor & Reference | **Unit Tested + Locally Verified** | Extended fields require `0003` on Supabase |
+| **Reports** | Real DB KPIs & Valuation | **Unit Tested + Locally Verified** | Graceful fallback when `0003` not yet applied |
+| **Settings** | Business Profile, GSTIN, Invoice Prefix/Seq, Terms, Footer | **Unit Tested + Locally Verified** | Extended fields require `0003` on Supabase |
+| **AI & Geniffy** | `customer_advance_get`, `customer_ledger_get`, `supplier_dues_get`, `invoice_pdf_link` | **Live Gemini + Geniffy Verified** (existing tools) / **Typechecked** (new tools) | — |

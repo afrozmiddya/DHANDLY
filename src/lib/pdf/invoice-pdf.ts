@@ -128,16 +128,6 @@ export async function generateInvoicePdfBytes(params: {
   y -= 26;
 
   // Table Header
-  page.drawRectangle({
-    x: margin,
-    y: y - 16,
-    width: pageWidth - margin * 2,
-    height: 22,
-    color: rgb(0.95, 0.96, 0.98),
-    borderColor: border,
-    borderWidth: 1,
-  });
-
   const cols = {
     sl: margin + 8,
     item: margin + 32,
@@ -147,25 +137,51 @@ export async function generateInvoicePdfBytes(params: {
     total: 480,
   };
 
-  page.drawText("#", { x: cols.sl, y: y - 10, size: 8.5, font: fontBold, color: navy });
-  page.drawText("ITEM DESCRIPTION", { x: cols.item, y: y - 10, size: 8.5, font: fontBold, color: navy });
-  page.drawText("QTY", { x: cols.qty, y: y - 10, size: 8.5, font: fontBold, color: navy });
-  page.drawText("RATE", { x: cols.rate, y: y - 10, size: 8.5, font: fontBold, color: navy });
-  page.drawText("DISC%", { x: cols.disc, y: y - 10, size: 8.5, font: fontBold, color: navy });
-  page.drawText("TOTAL", { x: cols.total, y: y - 10, size: 8.5, font: fontBold, color: navy });
+  const drawTableHeader = (targetPage: typeof page, topY: number) => {
+    targetPage.drawRectangle({
+      x: margin,
+      y: topY - 16,
+      width: pageWidth - margin * 2,
+      height: 22,
+      color: rgb(0.95, 0.96, 0.98),
+      borderColor: border,
+      borderWidth: 1,
+    });
+    targetPage.drawText("#", { x: cols.sl, y: topY - 10, size: 8.5, font: fontBold, color: navy });
+    targetPage.drawText("ITEM DESCRIPTION", { x: cols.item, y: topY - 10, size: 8.5, font: fontBold, color: navy });
+    targetPage.drawText("QTY", { x: cols.qty, y: topY - 10, size: 8.5, font: fontBold, color: navy });
+    targetPage.drawText("RATE", { x: cols.rate, y: topY - 10, size: 8.5, font: fontBold, color: navy });
+    targetPage.drawText("DISC%", { x: cols.disc, y: topY - 10, size: 8.5, font: fontBold, color: navy });
+    targetPage.drawText("TOTAL", { x: cols.total, y: topY - 10, size: 8.5, font: fontBold, color: navy });
+  };
 
+  let currentPage = page;
+  drawTableHeader(currentPage, y);
   y -= 28;
 
   items.forEach((item, index) => {
-    if (y < 170) return;
-    page.drawText(String(index + 1), { x: cols.sl, y, size: 9, font: fontRegular, color: slate });
-    page.drawText(item.description.slice(0, 38), { x: cols.item, y, size: 9, font: fontBold, color: navy });
-    page.drawText(`${item.quantity} ${item.unit}`, { x: cols.qty, y, size: 9, font: fontRegular, color: slate });
-    page.drawText(item.unit_price.toFixed(2), { x: cols.rate, y, size: 9, font: fontRegular, color: slate });
-    page.drawText(`${(item.discount_percent ?? 0).toFixed(1)}%`, { x: cols.disc, y, size: 9, font: fontRegular, color: slate });
-    page.drawText(item.line_total.toFixed(2), { x: cols.total, y, size: 9, font: fontBold, color: navy });
+    if (y < 140) {
+      currentPage = pdf.addPage([595.28, 841.89]);
+      y = 790;
+      currentPage.drawText(`${businessTitle} — ${invoice.invoice_number} (cont.)`, {
+        x: margin,
+        y,
+        size: 9,
+        font: fontBold,
+        color: slate,
+      });
+      y -= 22;
+      drawTableHeader(currentPage, y);
+      y -= 28;
+    }
+    currentPage.drawText(String(index + 1), { x: cols.sl, y, size: 9, font: fontRegular, color: slate });
+    currentPage.drawText(item.description.slice(0, 38), { x: cols.item, y, size: 9, font: fontBold, color: navy });
+    currentPage.drawText(`${item.quantity} ${item.unit}`, { x: cols.qty, y, size: 9, font: fontRegular, color: slate });
+    currentPage.drawText(item.unit_price.toFixed(2), { x: cols.rate, y, size: 9, font: fontRegular, color: slate });
+    currentPage.drawText(`${(item.discount_percent ?? 0).toFixed(1)}%`, { x: cols.disc, y, size: 9, font: fontRegular, color: slate });
+    currentPage.drawText(item.line_total.toFixed(2), { x: cols.total, y, size: 9, font: fontBold, color: navy });
 
-    page.drawLine({
+    currentPage.drawLine({
       start: { x: margin, y: y - 6 },
       end: { x: pageWidth - margin, y: y - 6 },
       thickness: 0.5,
@@ -173,6 +189,11 @@ export async function generateInvoicePdfBytes(params: {
     });
     y -= 20;
   });
+
+  if (y < 210) {
+    currentPage = pdf.addPage([595.28, 841.89]);
+    y = 780;
+  }
 
   y -= 10;
 
@@ -198,14 +219,14 @@ export async function generateInvoicePdfBytes(params: {
   ];
 
   for (const [label, val, bold] of rows) {
-    page.drawText(label, {
+    currentPage.drawText(label, {
       x: summaryX,
       y,
       size: bold ? 9.5 : 8.5,
       font: bold ? fontBold : fontRegular,
       color: bold ? navy : slate,
     });
-    page.drawText(val, {
+    currentPage.drawText(val, {
       x: valX,
       y,
       size: bold ? 9.5 : 8.5,
@@ -217,28 +238,28 @@ export async function generateInvoicePdfBytes(params: {
 
   // Footer & Signature
   const footerY = 85;
-  page.drawLine({
+  currentPage.drawLine({
     start: { x: margin, y: footerY + 28 },
     end: { x: pageWidth - margin, y: footerY + 28 },
     thickness: 0.75,
     color: border,
   });
 
-  page.drawText(`Terms: ${invoice.payment_terms || settings.default_payment_terms || "Due on receipt"}`, {
+  currentPage.drawText(`Terms: ${invoice.payment_terms || settings.default_payment_terms || "Due on receipt"}`, {
     x: margin,
     y: footerY + 12,
     size: 8,
     font: fontRegular,
     color: slate,
   });
-  page.drawText(settings.invoice_footer || "Thank you for your business!", {
+  currentPage.drawText(settings.invoice_footer || "Thank you for your business!", {
     x: margin,
     y: footerY - 2,
     size: 8.5,
     font: fontBold,
     color: teal,
   });
-  page.drawText("Authorised Signatory", {
+  currentPage.drawText("Authorised Signatory", {
     x: pageWidth - margin - 105,
     y: footerY - 2,
     size: 8.5,

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import { PDFDocument } from "pdf-lib";
 import { DEMO_SHOP_ID, DEMO_USER_ID, getOrCreateShopDataset, resetLocalDemoStore } from "@/lib/db/local-store";
 import { createCustomer, createProduct, recordPayment } from "@/lib/db/repository";
 import {
@@ -8,6 +9,7 @@ import {
   createPurchase,
   createStandaloneInvoice,
   createSupplier,
+  getCustomerProfile,
   getInvoiceDetail,
   listCustomerLedger,
   listCustomersWithAdvances,
@@ -188,5 +190,65 @@ describe("DHANDLY Wholesale ERP Upgrade — Financial & Isolation Suite", () => 
 
     const sups = await listSuppliers(DEMO_SHOP_ID);
     expect(sups[0].outstanding_balance).toBe(1100);
+  });
+
+  it("Case 9 — Cross-Shop IDOR Security: Shop B cannot read or mutate Shop A records", async () => {
+    const shopBId = "99999999-9999-4999-8999-999999999999";
+    getOrCreateShopDataset(shopBId, "Shop B");
+    const dsA = getOrCreateShopDataset(DEMO_SHOP_ID);
+    const shopACustId = dsA.customers[0].id;
+    const shopAInvId = dsA.invoices[0].id;
+    const supA = await createSupplier(DEMO_SHOP_ID, { name: "Shop A Supplier" });
+
+    await expect(getCustomerProfile(shopBId, shopACustId)).rejects.toThrow("Customer not found");
+    await expect(getInvoiceDetail(shopBId, shopAInvId)).rejects.toThrow("Invoice not found");
+    await expect(cancelInvoice(shopBId, shopAInvId, "Malicious cancel")).rejects.toThrow("Invoice not found");
+    await expect(
+      createProductReturn({
+        shopId: shopBId,
+        invoiceId: shopAInvId,
+        items: [{ productId: dsA.products[0].id, quantity: 1 }],
+      })
+    ).rejects.toThrow("Invoice not found");
+    await expect(
+      createPurchase(shopBId, {
+        supplierId: supA.id,
+        items: [{ productId: dsA.products[0].id, quantity: 1, unitCost: 50 }],
+      })
+    ).rejects.toThrow("Supplier not found");
+  });
+
+  it("Case 10 — Multi-Page PDF: 35 line items paginate cleanly across 2+ pages", async () => {
+    const ds = getOrCreateShopDataset(DEMO_SHOP_ID);
+    const detail = await getInvoiceDetail(DEMO_SHOP_ID, ds.invoices[0].id);
+    const longItems = Array.from({ length: 35 }, (_, idx) => ({
+      ...detail.items[0],
+      id: `long-${idx}`,
+      description: `Wholesale Item #${idx + 1}`,
+    }));
+    const pdfBytes = await generateInvoicePdfBytes({ ...detail, items: longItems });
+    expect(Buffer.from(pdfBytes.slice(0, 5)).toString("ascii")).toBe("%PDF-");
+    const loaded = await PDFDocument.load(pdfBytes);
+    expect(loaded.getPageCount()).toBeGreaterThanOrEqual(2);
+  });
+
+  it("Case 11 — Rollback on Insufficient Stock: Item 1 stock remains untouched when Item 2 fails", async () => {
+    const cust = await createCustomer(DEMO_SHOP_ID, { name: "Rollback Test" });
+    const p1 = await createProduct(DEMO_SHOP_ID, { name: "Item One", price: 100, stockQty: 20 });
+    const p2 = await createProduct(DEMO_SHOP_ID, { name: "Item Two", price: 100, stockQty: 2 });
+
+    await expect(
+      createStandaloneInvoice({
+        shopId: DEMO_SHOP_ID,
+        customerId: cust.id,
+        items: [
+          { productId: p1.id, quantity: 5 },
+          { productId: p2.id, quantity: 10 },
+        ],
+      })
+    ).rejects.toThrow("Insufficient stock");
+
+    const ds = getOrCreateShopDataset(DEMO_SHOP_ID);
+    expect(ds.products.find((p) => p.id === p1.id)?.stock_qty).toBe(20);
   });
 });
