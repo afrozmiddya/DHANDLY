@@ -101,3 +101,29 @@ While single-turn happy paths (creating a customer, placing a simple order, reco
   - P1 multi-turn conversation history in `runGeminiToolLoop` (`src/lib/ai/engine.ts`), `customer_update` tool, `order_cancel` / `invoice_cancel` AI tools, `customer_ledger` UUID lookup, and Geniffy customer-level briefing filtering remain open for Phase 2+.
 - **Production Deployment Status:** **NOT DEPLOYED / NOT READY FOR PRODUCTION** — local tests pass, but live PostgreSQL RPC execution, `0003` + `0004` migration parity on a disposable Supabase database, and live re-testing remain unverified.
 
+---
+
+## Phase 1.2 — Resolution of Remaining P0 Blockers Update
+
+- **Branch:** `fix/p0-remediation-phase-1`
+- **Code Commit SHA:** `4deb034755c19358ae62994a93d560c72888b321` (prior Phase 1.1 commit: `7f01294b339ee2ce4c8c6d81a51f5d2d9b8d64d3`)
+- **Defects Fixed in Phase 1.2:**
+  1. **Schema Mismatch (`0003` vs `0004` vs `repository.ts`):** Standardized on canonical `invoices.additional_charges` and `invoices.advance_used` (removing non-existent `advance_applied` and stored `outstanding_amount` from `0004_p0_financial_safety_rpcs.sql` and `correctOrderItemQuantity`), and fixed `stock_movements` inserts in `0004` to use `(shop_id, product_id, movement_type, quantity_delta, balance_after, reference_type, reference_id, notes)`.
+  2. **Strict Order Creation Authorization (`authorization.ts` & `tools.ts`):** `validateOrderAuthorization` now requires explicit order placement intent, unambiguous customer identity, and explicit product/quantity match in `userMessage` while rejecting questions and speculative statements; `execOrderCreate` now validates all products, quantities, and authorization **before** creating any new customer record.
+  3. **Multi-Amount Payment Clause Attribution (`authorization.ts`):** `hasExplicitPaymentAmount` now parses clauses and excludes owed/due/invoice/refund clauses so `"Rahul Verma paid ₹500 but still owes ₹200"` authorizes `500` and rejects `200`, `"invoice is ₹500; he paid ₹300"` authorizes `300` and rejects `500`, `"may pay ₹500 tomorrow"` is rejected, and mixed payment + refund statements are rejected.
+  4. **Atomic Product Return RPC (`create_product_return_tx` in `0004` & `erp-repository.ts`):** Replaced separate non-atomic REST writes in `createProductReturn` with transactional `create_product_return_tx` (`FOR UPDATE` invoice lock, DB-enforced `idempotency_keys`, returnable-quantity check, `returns` + `return_items` + `products` + `stock_movements` + `customer_ledger_entries`, `service_role`-only grants).
+- **Database Environment Used:** Local in-memory store (`Vitest` test mode). No `psql`, `docker`, `supabase` CLI, or disposable PostgreSQL/Supabase test project is available locally, and production Supabase was intentionally not modified.
+- **Migration Execution Results (`0001 → 0002 → 0003 → 0004`):** **NOT EXECUTED** against live PostgreSQL due to unavailability of a disposable PostgreSQL/Supabase test environment. In-memory unit/regression tests and static SQL assertions do **not** replace real PostgreSQL execution.
+- **Tests Executed & Actual Results:**
+  - `npm run typecheck`: **PASS** (0 errors)
+  - `npm test` (`vitest run`): **38 passed | 2 skipped** across 4 files (`tests/p0-financial-safety.test.ts` **16/16 passed**, `tests/dhandly.test.ts` **12/12 passed**, `tests/erp-upgrade.test.ts` **10/10 passed**, `tests/live-ai-geniffy.test.ts` **2 skipped** without `LIVE_VERIFY=true`)
+  - `npm run lint`: **PASS** (`No ESLint warnings or errors`)
+  - `npm run build`: **PASS** (all 26 routes compiled cleanly)
+  - **PostgreSQL RPC integration tests:** **NOT EXECUTED** (no disposable PostgreSQL/Supabase test environment available).
+- **Remaining P0/P1 Defects & Blockers:**
+  - Real PostgreSQL execution of `0001 → 0002 → 0003 → 0004` and live concurrency/RLS/RPC tests against a disposable PostgreSQL/Supabase instance remain unverified.
+  - Production Supabase still lacks `0003` and `0004`.
+  - P1 multi-turn conversation history in `runGeminiToolLoop`, `customer_update`, `order_cancel`/`invoice_cancel` AI tools, `customer_ledger` UUID lookup, and Geniffy customer-level briefing filtering remain open for subsequent phases.
+- **Explicit Production Readiness Verdict:** **NOT READY FOR PRODUCTION** — real PostgreSQL integration tests have not passed against an actual database yet.
+
+
