@@ -31,7 +31,8 @@ Execute sequentially in Supabase SQL Editor (or `supabase db push` if linked):
 8. `0010_phase3_mandatory_idempotency.sql` -> Verify `set_opening_balance_tx` and `adjust_stock_tx` reject empty keys.
 9. `0011_schema_readiness_check.sql` -> Verify `SELECT public.check_schema_readiness();` exists.
 10. `0012_harden_schema_readiness_signatures.sql` -> Verify `check_schema_readiness()` exists.
-11. `0013_harden_schema_readiness_catalog_oids.sql` -> Verify `SELECT public.check_schema_readiness();` returns `ready: true` with `pg_catalog` search_path and OID-level RPC signature + grant checks.
+11. `0013_harden_schema_readiness_catalog_oids.sql` -> Verify `check_schema_readiness()` exists.
+12. `0014_harden_public_acl_check.sql` -> Verify `SELECT public.check_schema_readiness();` returns `ready: true` with explicit `aclexplode` PUBLIC ACL checks.
 
 ## 5. Environment Configuration Sequence (Vercel Production)
 Configure in Vercel Project Settings -> Environment Variables (**Production**):
