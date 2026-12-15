@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
+  addOrderItem,
   correctOrderItemQuantity,
   createCustomer,
   createExpense,
@@ -29,6 +30,7 @@ import {
 import {
   validateCancelAuthorization,
   validateCustomerUpdateAuthorization,
+  validateOrderAddItemAuthorization,
   validateOrderAuthorization,
   validateOrderCorrectionAuthorization,
   validatePaymentAuthorization,
@@ -72,6 +74,7 @@ function deriveMessageScopedKey(
     | "order.repeat"
     | "payment.record"
     | "order.correct"
+    | "order.add_item"
     | "return.create"
     | "expense.create"
     | "invoice.cancel",
@@ -91,11 +94,13 @@ function deriveMessageScopedKey(
           ? "pay"
           : operation === "order.correct"
             ? "cor"
-            : operation === "expense.create"
-              ? "exp"
-              : operation === "invoice.cancel"
-                ? "can"
-                : "ret";
+            : operation === "order.add_item"
+              ? "add"
+              : operation === "expense.create"
+                ? "exp"
+                : operation === "invoice.cancel"
+                  ? "can"
+                  : "ret";
   const digest = createHash("sha256")
     .update(`${ctx.shop.id}|${ctx.messageId}|${operation}|${seq}`)
     .digest("hex")
@@ -1556,6 +1561,214 @@ export async function execInvoiceCancel(
   } catch (err) {
     if (err instanceof DhandlyError) {
       return { tool: "invoice.cancel", status: "error", summary: err.message };
+    }
+    throw err;
+  }
+}
+
+export const OrderAddItemSchema = z.object({
+  customerNameOrId: z.string().optional(),
+  orderNumberOrId: z.string().optional(),
+  invoiceNumberOrId: z.string().optional(),
+  productNameOrId: z.string().min(1),
+  quantity: z.number().positive(),
+  reason: z.string().trim().optional(),
+  idempotencyKey: z.string().optional(),
+});
+
+export async function execOrderAddItem(
+  ctx: ToolExecutionContext,
+  rawArgs: unknown
+): Promise<ExecutedAction> {
+  const args = OrderAddItemSchema.parse(rawArgs);
+  const prodRes = await resolveProduct(ctx.shop.id, args.productNameOrId);
+  if (prodRes.ambiguous.length > 1) {
+    return {
+      tool: "order.add_item",
+      status: "needs_clarification",
+      summary: `Multiple products match "${args.productNameOrId}": ${prodRes.ambiguous.map((p) => p.name).join(", ")}. Which product should be added?`,
+      data: { candidates: prodRes.ambiguous },
+    };
+  }
+  if (!prodRes.match) {
+    return {
+      tool: "order.add_item",
+      status: "error",
+      summary: `Product "${args.productNameOrId}" was not found in your catalogue.`,
+    };
+  }
+
+  const allCustomers = await listCustomers(ctx.shop.id);
+  let customer: (typeof allCustomers)[number] | null = null;
+  if (args.customerNameOrId?.trim()) {
+    const custRes = await resolveCustomer(ctx.shop.id, args.customerNameOrId);
+    if (custRes.ambiguous.length > 1) {
+      return {
+        tool: "order.add_item",
+        status: "needs_clarification",
+        summary: `Multiple customers match "${args.customerNameOrId}": ${custRes.ambiguous.map((c) => c.name).join(", ")}. Which customer's order should be updated?`,
+        data: { candidates: custRes.ambiguous },
+      };
+    }
+    if (!custRes.match) {
+      return {
+        tool: "order.add_item",
+        status: "error",
+        summary: `Customer "${args.customerNameOrId}" was not found in your shop.`,
+      };
+    }
+    customer = custRes.match;
+  }
+
+  const allInvoices = await listInvoices(ctx.shop.id);
+  const allOrders = await listOrders(ctx.shop.id);
+  let targetOrder: (typeof allOrders)[number] | undefined;
+  let targetInv: (typeof allInvoices)[number] | undefined;
+
+  if (args.invoiceNumberOrId?.trim()) {
+    const ref = args.invoiceNumberOrId.trim().toLowerCase();
+    targetInv = allInvoices.find(
+      (i) => i.id.toLowerCase() === ref || i.invoice_number.toLowerCase() === ref
+    );
+    if (!targetInv) {
+      return {
+        tool: "order.add_item",
+        status: "error",
+        summary: `Invoice "${args.invoiceNumberOrId}" was not found in your shop.`,
+      };
+    }
+    if (customer && targetInv.customer_id !== customer.id) {
+      return {
+        tool: "order.add_item",
+        status: "error",
+        summary: `Invoice ${targetInv.invoice_number} does not belong to ${customer.name}.`,
+      };
+    }
+    if (!customer) {
+      customer = allCustomers.find((c) => c.id === targetInv!.customer_id) || null;
+    }
+    if (targetInv.order_id) {
+      targetOrder = allOrders.find((o) => o.id === targetInv!.order_id);
+    }
+  } else if (args.orderNumberOrId?.trim()) {
+    const ref = args.orderNumberOrId.trim().toLowerCase();
+    targetOrder = allOrders.find(
+      (o) => o.id.toLowerCase() === ref || o.order_number.toLowerCase() === ref
+    );
+    if (!targetOrder) {
+      return {
+        tool: "order.add_item",
+        status: "error",
+        summary: `Order "${args.orderNumberOrId}" was not found in your shop.`,
+      };
+    }
+    if (customer && targetOrder.customer_id !== customer.id) {
+      return {
+        tool: "order.add_item",
+        status: "error",
+        summary: `Order ${targetOrder.order_number} does not belong to ${customer.name}.`,
+      };
+    }
+    if (!customer) {
+      customer = allCustomers.find((c) => c.id === targetOrder!.customer_id) || null;
+    }
+    targetInv = allInvoices.find((i) => i.order_id === targetOrder!.id);
+  } else if (customer) {
+    const activeOrders = allOrders.filter(
+      (o) => o.customer_id === customer!.id && o.status !== "cancelled"
+    );
+    const activeInvoices = allInvoices.filter(
+      (i) => i.customer_id === customer!.id && i.status !== "cancelled" && i.status !== "void"
+    );
+    if (activeOrders.length > 1 || activeInvoices.length > 1) {
+      const listStr =
+        activeInvoices.length > 1
+          ? activeInvoices.slice(0, 5).map((i) => `${i.invoice_number} ₹${i.total_amount}`).join(", ")
+          : activeOrders.slice(0, 5).map((o) => `${o.order_number} ₹${o.total_amount}`).join(", ");
+      return {
+        tool: "order.add_item",
+        status: "needs_clarification",
+        summary: `${customer.name} has multiple active orders/invoices (${listStr}). Please specify which order or invoice number to add to.`,
+        data: { candidates: activeInvoices.length > 1 ? activeInvoices.slice(0, 5) : activeOrders.slice(0, 5) },
+      };
+    }
+    if (activeOrders.length === 1) {
+      targetOrder = activeOrders[0];
+      targetInv = allInvoices.find((i) => i.order_id === targetOrder!.id);
+    } else if (activeInvoices.length === 1) {
+      targetInv = activeInvoices[0];
+    } else {
+      return {
+        tool: "order.add_item",
+        status: "error",
+        summary: `No active order or invoice found for ${customer.name}.`,
+      };
+    }
+  } else {
+    return {
+      tool: "order.add_item",
+      status: "needs_clarification",
+      summary: "Please specify the customer name, order number, or invoice number to add items to.",
+    };
+  }
+
+  const authCheck = validateOrderAddItemAuthorization({
+    userMessage: ctx.userMessage,
+    customer,
+    allCustomers,
+    invoiceNumber: targetInv?.invoice_number,
+    orderNumber: targetOrder?.order_number,
+    productName: prodRes.match.name,
+    quantity: args.quantity,
+  });
+  if (!authCheck.ok) {
+    return {
+      tool: "order.add_item",
+      status: "needs_clarification",
+      summary: authCheck.reason || "Adding items requires explicit customer/invoice, product, and quantity confirmation.",
+    };
+  }
+
+  try {
+    await ensureActiveLease(ctx);
+    const addIdemKey = deriveMessageScopedKey(ctx, "order.add_item", args.idempotencyKey);
+    if (!addIdemKey) {
+      return {
+        tool: "order.add_item",
+        status: "error",
+        summary: "A persistent messageId or explicit idempotencyKey is required for atomic order updates.",
+      };
+    }
+
+    const res = await addOrderItem({
+      shopId: ctx.shop.id,
+      orderId: targetOrder?.id,
+      invoiceId: targetInv?.id,
+      productId: prodRes.match.id,
+      quantity: args.quantity,
+      reason: args.reason,
+      idempotencyKey: addIdemKey,
+    });
+
+    if (!res.idempotentReplay) {
+      await logActivity(ctx.shop.id, {
+        actorUserId: ctx.userId,
+        actionType: "order.add_item",
+        entityType: res.orderId ? "order" : "invoice",
+        entityId: (res.orderId || res.invoiceId)!,
+        summary: `Added ${res.addedQuantity} ${prodRes.match.unit} ${res.productName} to ${res.invoiceNumber || res.orderNumber}. New total ₹${res.newTotal}, customer outstanding ₹${res.customerOutstanding}.`,
+      });
+    }
+
+    return {
+      tool: "order.add_item",
+      status: "success",
+      summary: `Added ${res.addedQuantity} ${prodRes.match.unit} ${res.productName} to ${res.invoiceNumber || res.orderNumber}. Total updated from ₹${res.oldTotal} to ₹${res.newTotal}. Customer outstanding: ₹${res.customerOutstanding}.`,
+      data: res as unknown as Record<string, unknown>,
+    };
+  } catch (err) {
+    if (err instanceof DhandlyError) {
+      return { tool: "order.add_item", status: "error", summary: err.message };
     }
     throw err;
   }
