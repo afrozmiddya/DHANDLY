@@ -158,5 +158,41 @@ While single-turn happy paths (creating a customer, placing a simple order, reco
   - P1 defects remain for Phase 2+: multi-turn conversation history in `runGeminiToolLoop`, `customer_update` tool, `order_cancel`/`invoice_cancel` AI tools, `customer_ledger` UUID lookup, and Geniffy customer-level briefing filtering.
 - **Explicit Production Readiness Verdict:** **NOT READY FOR PRODUCTION** — P0 financial-safety RPCs, concurrency, rollbacks, and migrations `0001→0004` are now verified on real PostgreSQL 19.0 (`PGlite`), but production Supabase still lacks `0003`/`0004` and P1 conversational defects remain open.
 
+---
+
+## Phase 1.4 — Final Financial Integrity & Independent-Connection PostgreSQL Verification
+
+- **Branch:** `fix/p0-remediation-phase-1`
+- **Code Commit SHA:** `86b81232cc87f8038406e82bffbec03548588599` (prior Phase 1.4 commit: `96fb426a9d3cd9c7cf700a092bc3bfd7f164a288`)
+- **CI PostgreSQL Run:** `https://github.com/afrozmiddya/DHANDLY/actions/runs/49462038734` (**PASS**)
+- **PostgreSQL Server Version & Test Environment:**
+  - `PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu, 64-bit` (disposable GitHub Actions `postgres:16` service container).
+  - **Independent Connections Used:** **3** separate `pg.Client` TCP connections (`c1`, `c2`, `c3`) in `tests/postgres-concurrency.test.ts` applying `0001 → 0002 → 0003 → 0004` to a clean schema.
+  - Production Supabase was **not** modified.
+- **Changes Implemented in Phase 1.4:**
+  1. **Persistent `messageId`-Based Idempotency (`appendChatMessage`, `engine.ts`, `route.ts`, `tools.ts`):** Each user chat message persists a stable `messageId` (reused on server retries). `execReturnCreate`, `execPaymentRecord`, and `execOrderCreate` derive deterministic SHA-256 idempotency keys from `ctx.messageId` (preserving explicit `args.idempotencyKey` from trusted internal callers and failing closed on returns if neither `messageId` nor `idempotencyKey` is supplied).
+  2. **Removed Unsafe `cancelInvoice` Fallback (`erp-repository.ts`):** Removed the multi-step REST fallback when `cancel_invoice_tx` is missing; `cancelInvoice` now fails closed with `CONFIG_ERROR` requiring migration `0003`.
+  3. **Fixed `advance_used` Settlement in `record_payment_tx` (`0004_p0_financial_safety_rpcs.sql`):** Caught by the multi-item PostgreSQL 16 CI test: `record_payment_tx` now accounts for `invoices.advance_used` when computing `v_due` and transitioning invoice `status` to `'paid'`.
+- **Exact Concurrency, Financial & Rollback Results (PostgreSQL 16.16, 3 Independent Connections):**
+  - `npm run typecheck`: **PASS** (0 errors)
+  - `npm test` (`vitest run` in CI with `TEST_DATABASE_URL`): **49 passed | 2 skipped** across 6 files:
+    - `tests/postgres-concurrency.test.ts`: **4/4 passed**:
+      1. 3 concurrent `record_payment_tx` calls with identical `idempotencyKey` across `c1`/`c2`/`c3` -> **1** `payments` row, **1** `customer_ledger_entries` row, `paid_amount = 250`, `status = 'partial'`, `customerOutstanding = 350`.
+      2. 3 concurrent identical `create_product_return_tx` calls -> **1** return; 3 competing over-return calls -> **1** fulfilled, **2** rejected, total returned qty = `3` (never exceeds invoiced `3`), stock reconciled to `30`.
+      3. Multi-item invoice (5% GST + 10% item discount on Sugar; 18% GST + 5% item discount on Almonds; ₹50 invoice discount; ₹25 charges; ₹100 `advance_used`; ₹1,000 paid) followed by quantity decrease (`10 → 6`) and increase (`4 → 5`) -> exact parity with `calculateInvoice()`, net `manual_adjustment` ledger delta matches `expectedAfter2.grandTotal - calc0.grandTotal`, and paying remaining balance transitions `status` to `'paid'`.
+      4. Forced failures (`create_product_return_tx` over-return and `correct_order_item_tx` insufficient stock) -> `0` return rows, `0` dangling `idempotency_keys` rows, stock and order totals unchanged.
+    - `tests/postgres-integration.test.ts`: **6/6 passed**
+    - `tests/p0-financial-safety.test.ts`: **17/17 passed** (including all 5 `messageId` return idempotency scenarios)
+    - `tests/dhandly.test.ts`: **12/12 passed**
+    - `tests/erp-upgrade.test.ts`: **10/10 passed**
+    - `tests/live-ai-geniffy.test.ts`: **2 skipped** (`LIVE_VERIFY=true` not set)
+  - `npm run lint`: **PASS** (`No ESLint warnings or errors`)
+  - `npm run build`: **PASS** (26/26 routes compiled cleanly)
+- **Remaining Defects & Limitations:**
+  - Migrations `0003` and `0004` are not yet applied to production Supabase.
+  - P1 conversational defects (multi-turn conversation history in `runGeminiToolLoop`, `customer_update`, `order_cancel`/`invoice_cancel` AI tools, `customer_ledger` UUID lookup, Geniffy customer-level briefing filtering) remain open for Phase 2+.
+- **Phase 1 Verdict:** **PHASE 1 COMPLETE (P0 Financial Integrity Verified on Disposable PostgreSQL 16.16 with 3 Independent Connections)** — **NOT READY FOR PRODUCTION** until migrations `0003`/`0004` are applied to production Supabase and Phase 2+ P1 fixes are completed.
+
+
 
 
