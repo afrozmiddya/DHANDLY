@@ -129,10 +129,11 @@ BEGIN
   WHERE shop_id = p_shop_id
     AND message_id = p_message_id
     AND lease_token = p_lease_token
-    AND status = 'processing';
+    AND status = 'processing'
+    AND lease_expires_at > now();
 
   IF NOT FOUND THEN
-    RAISE EXCEPTION 'Chat request ownership lost or expired; aborting mutation';
+    RAISE EXCEPTION 'Chat request lease lost or expired; aborting mutation';
   END IF;
 
   RETURN true;
@@ -168,10 +169,11 @@ BEGIN
   WHERE shop_id = p_shop_id
     AND message_id = p_message_id
     AND lease_token = p_lease_token
-    AND status = 'processing';
+    AND status = 'processing'
+    AND lease_expires_at > now();
 
   IF NOT FOUND THEN
-    RAISE EXCEPTION 'Chat request ownership lost; cannot complete';
+    RAISE EXCEPTION 'Chat request ownership lost or expired; cannot complete';
   END IF;
 
   RETURN true;
@@ -207,7 +209,8 @@ BEGIN
   WHERE shop_id = p_shop_id
     AND message_id = p_message_id
     AND lease_token = p_lease_token
-    AND status = 'processing';
+    AND status = 'processing'
+    AND lease_expires_at > now();
 
   RETURN FOUND;
 END;

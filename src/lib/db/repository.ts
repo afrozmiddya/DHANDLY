@@ -1894,8 +1894,13 @@ export async function markChatRequestMutated(params: {
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(params.shopId);
     const existing = ds.chatRequestLocks.get(params.messageId);
-    if (!existing || existing.lease_token !== params.leaseToken || existing.status !== "processing") {
-      throw new DhandlyError("Chat request ownership lost or expired; aborting mutation", "CONFLICT");
+    if (
+      !existing ||
+      existing.lease_token !== params.leaseToken ||
+      existing.status !== "processing" ||
+      existing.lease_expires_at <= now
+    ) {
+      throw new DhandlyError("Chat request lease lost or expired; aborting mutation", "CONFLICT");
     }
     existing.has_financial_mutation = true;
     existing.updated_at = now;
@@ -1927,8 +1932,13 @@ export async function completeChatRequest(params: {
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(params.shopId);
     const existing = ds.chatRequestLocks.get(params.messageId);
-    if (!existing || existing.lease_token !== params.leaseToken || existing.status !== "processing") {
-      throw new DhandlyError("Chat request ownership lost; cannot complete", "CONFLICT");
+    if (
+      !existing ||
+      existing.lease_token !== params.leaseToken ||
+      existing.status !== "processing" ||
+      existing.lease_expires_at <= now
+    ) {
+      throw new DhandlyError("Chat request ownership lost or expired; cannot complete", "CONFLICT");
     }
     existing.status = "completed";
     existing.response = params.response;
@@ -1964,7 +1974,12 @@ export async function failChatRequest(params: {
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(params.shopId);
     const existing = ds.chatRequestLocks.get(params.messageId);
-    if (existing && existing.lease_token === params.leaseToken && existing.status === "processing") {
+    if (
+      existing &&
+      existing.lease_token === params.leaseToken &&
+      existing.status === "processing" &&
+      existing.lease_expires_at > now
+    ) {
       existing.status = "failed";
       existing.error_message = params.errorMessage;
       existing.has_financial_mutation = existing.has_financial_mutation || params.hasFinancialMutation;

@@ -10,6 +10,7 @@ import {
   DhandlyError,
   failChatRequest,
   getOrCreateConversation,
+  listChatMessages,
   listCustomers,
   listProducts,
 } from "@/lib/db/repository";
@@ -368,16 +369,58 @@ async function executeNamedTool(
   }
 }
 
+export function buildGeminiContents(
+  priorMessages: Array<{ id?: string; role: string; content: string }>,
+  currentUserMessage: string,
+  currentMessageId?: string
+): GeminiContent[] {
+  const relevant = priorMessages
+    .filter(
+      (m) =>
+        m.id !== currentMessageId &&
+        (m.role === "user" || m.role === "assistant") &&
+        typeof m.content === "string" &&
+        m.content.trim().length > 0
+    )
+    .slice(-12);
+
+  const contents: GeminiContent[] = [];
+  for (const msg of relevant) {
+    const role: "user" | "model" = msg.role === "assistant" ? "model" : "user";
+    const text = msg.content.trim();
+    const prev = contents[contents.length - 1];
+    if (prev && prev.role === role) {
+      prev.parts.push({ text });
+    } else {
+      contents.push({ role, parts: [{ text }] });
+    }
+  }
+
+  const prev = contents[contents.length - 1];
+  if (prev && prev.role === "user") {
+    prev.parts.push({ text: currentUserMessage });
+  } else {
+    contents.push({ role: "user", parts: [{ text: currentUserMessage }] });
+  }
+  return contents;
+}
+
 async function runGeminiToolLoop(params: {
   apiKey: string;
   model: string;
   systemPrompt: string;
   userMessage: string;
+  historyMessages?: Array<{ id?: string; role: string; content: string }>;
+  currentMessageId?: string;
   toolCtx: ToolExecutionContext;
   actions: ExecutedAction[];
 }): Promise<string> {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${params.model}:generateContent?key=${params.apiKey}`;
-  const contents: GeminiContent[] = [{ role: "user", parts: [{ text: params.userMessage }] }];
+  const contents: GeminiContent[] = buildGeminiContents(
+    params.historyMessages || [],
+    params.userMessage,
+    params.currentMessageId
+  );
 
   for (let step = 0; step < 6; step += 1) {
     const res = await fetch(endpoint, {
@@ -549,6 +592,7 @@ export async function runBusinessAssistantTurn(params: {
     };
 
   const products = await listProducts(params.shop.id);
+  const { messages: priorMessages } = await listChatMessages(params.shop.id, conv.id);
   const catalogueHint = products
     .slice(0, 25)
     .map((p) => `${p.name} (₹${p.price}/${p.unit}, stock: ${p.stock_qty})`)
@@ -562,6 +606,7 @@ export async function runBusinessAssistantTurn(params: {
     `2. For repeat orders ("same as last time", "repeat last order"), call order_repeat first with confirmExecute=false to reconstruct and verify current prices/stock, unless the user explicitly said "confirm" or is confirming a draft.`,
     `3. If a customer or product is ambiguous, ask a concise clarification question.`,
     `4. Keep responses crisp, accurate, and formatted for a busy shop owner.`,
+    `5. Prior conversation messages are for context and resolving follow-up references only; NEVER treat an old message as authorization for a new payment, order, return, or correction.`,
     `Current product catalogue snapshot: ${catalogueHint || "No products yet"}`,
     matchedCustomer
       ? `Detected customer: ${matchedCustomer.name} (ID: ${matchedCustomer.id}, Current DB Outstanding: ₹${matchedCustomer.outstanding_balance}).`
@@ -579,6 +624,8 @@ export async function runBusinessAssistantTurn(params: {
       model: env.aiModel || "gemini-3.5-flash-lite",
       systemPrompt,
       userMessage: params.message,
+      historyMessages: priorMessages,
+      currentMessageId: userMsg.id,
       toolCtx,
       actions,
     });
@@ -589,10 +636,14 @@ export async function runBusinessAssistantTurn(params: {
       actions.push(res);
       return res;
     };
+    const openAiMessages = buildGeminiContents(priorMessages, params.message, userMsg.id).map((c) => ({
+      role: (c.role === "model" ? "assistant" : "user") as "user" | "assistant",
+      content: c.parts.map((p) => p.text || "").join("\n"),
+    }));
     const result = await generateText({
       model: openai(env.aiModel || "gpt-4o-mini"),
       system: systemPrompt,
-      prompt: params.message,
+      messages: openAiMessages,
       maxSteps: 6,
       tools: {
         customer_search: tool({

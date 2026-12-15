@@ -33,6 +33,7 @@ import {
   execProductUpdate,
   execReturnCreate,
 } from "@/lib/ai/tools";
+import { buildGeminiContents } from "@/lib/ai/engine";
 import { getOrCreateShopDataset } from "@/lib/db/local-store";
 import type { Shop } from "@/lib/types";
 
@@ -789,19 +790,38 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
   it("Phase 1 Final Closure: lease fencing, expense idempotency, atomic customer creation, and repeat-order confirmation", async () => {
     await createProduct(TEST_SHOP.id, { name: "Basmati Rice", unit: "kg", price: 100, stockQty: 10 });
 
-    // 1. Lease fencing: expired claim cannot be completed by old worker
+    // 1. Lease fencing: expired claim cannot be mutated or completed by old worker even BEFORE another worker reclaims
     const conv = await getOrCreateConversation(TEST_SHOP.id, TEST_SHOP.owner_id);
     const leaseMsgId = randomUUID();
     const w1 = await claimChatRequest({ shopId: TEST_SHOP.id, messageId: leaseMsgId, conversationId: conv.id, userId: TEST_SHOP.owner_id, leaseSeconds: 1 });
     expect(w1.state).toBe("claimed");
     await new Promise((r) => setTimeout(r, 1100));
+    if (w1.state === "claimed") {
+      await expect(
+        markChatRequestMutated({ shopId: TEST_SHOP.id, messageId: leaseMsgId, leaseToken: w1.leaseToken })
+      ).rejects.toThrow(/lost or expired/i);
+      await expect(
+        completeChatRequest({
+          shopId: TEST_SHOP.id,
+          messageId: leaseMsgId,
+          leaseToken: w1.leaseToken,
+          response: {
+            conversationId: conv.id,
+            reply: "Stale before reclaim",
+            actions: [],
+            memoryContext: { used: false, provider: "geniffy", spaceId: TEST_SHOP.geniffy_space_id, savedCount: 0, correctedCount: 0 },
+          },
+          hasFinancialMutation: false,
+        })
+      ).rejects.toThrow(/lost or expired/i);
+    }
     const w2 = await claimChatRequest({ shopId: TEST_SHOP.id, messageId: leaseMsgId, conversationId: conv.id, userId: TEST_SHOP.owner_id, leaseSeconds: 120 });
     expect(w2.state).toBe("claimed");
     if (w1.state === "claimed" && w2.state === "claimed") {
       expect(w2.fenceVersion).toBe(2);
       await expect(
         markChatRequestMutated({ shopId: TEST_SHOP.id, messageId: leaseMsgId, leaseToken: w1.leaseToken })
-      ).rejects.toThrow(/ownership lost/i);
+      ).rejects.toThrow(/lost or expired/i);
       await expect(
         completeChatRequest({
           shopId: TEST_SHOP.id,
@@ -815,7 +835,7 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
           },
           hasFinancialMutation: false,
         })
-      ).rejects.toThrow(/ownership lost/i);
+      ).rejects.toThrow(/lost or expired/i);
     }
 
     // 2. Expense idempotency, conflict, missing key fail-closed, and zero duplicate activity logs
@@ -919,5 +939,69 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
         }
       )
     ).rejects.toThrow(/Idempotency conflict/i);
+  });
+
+  it("Multi-turn conversation history context vs current-message-only financial authorization", async () => {
+    await createProduct(TEST_SHOP.id, { name: "Basmati Rice", unit: "kg", price: 100, stockQty: 20 });
+    const rahulDas = await createCustomer(TEST_SHOP.id, { name: "Rahul Das" });
+    const rahulSen = await createCustomer(TEST_SHOP.id, { name: "Rahul Sen" });
+    const conv = await getOrCreateConversation(TEST_SHOP.id, TEST_SHOP.owner_id);
+
+    const m1 = await appendChatMessage(TEST_SHOP.id, conv.id, "user", "Rahul Das ordered 5 kg Basmati Rice");
+    const m2 = await appendChatMessage(TEST_SHOP.id, conv.id, "assistant", "Created order for Rahul Das (₹500).");
+    const currentId = randomUUID();
+    await appendChatMessage(TEST_SHOP.id, conv.id, "user", "What is his balance?", undefined, currentId);
+
+    // 1. Follow-up references: buildGeminiContents preserves prior turns cleanly and puts current message last
+    const { messages } = await listChatMessages(TEST_SHOP.id, conv.id);
+    const contents = buildGeminiContents(messages, "What is his balance?", currentId);
+    expect(contents).toHaveLength(3);
+    expect(contents[0]).toEqual({ role: "user", parts: [{ text: "Rahul Das ordered 5 kg Basmati Rice" }] });
+    expect(contents[1]).toEqual({ role: "model", parts: [{ text: "Created order for Rahul Das (₹500)." }] });
+    expect(contents[2]).toEqual({ role: "user", parts: [{ text: "What is his balance?" }] });
+    expect(m1.id).toBeTruthy();
+    expect(m2.id).toBeTruthy();
+
+    // 2. Old messages CANNOT authorize a new payment, order, correction, or return
+    const payReplayAttempt = await execPaymentRecord(
+      {
+        shop: TEST_SHOP,
+        userId: TEST_SHOP.owner_id,
+        conversationId: conv.id,
+        messageId: randomUUID(),
+        userMessage: "Do it again",
+      },
+      { customerNameOrId: rahulDas.id, amount: 500, method: "cash" }
+    );
+    expect(payReplayAttempt.status).toBe("needs_clarification");
+    expect(await listPayments(TEST_SHOP.id)).toHaveLength(0);
+
+    const orderReplayAttempt = await execOrderCreate(
+      {
+        shop: TEST_SHOP,
+        userId: TEST_SHOP.owner_id,
+        conversationId: conv.id,
+        messageId: randomUUID(),
+        userMessage: "Same thing",
+      },
+      { customerNameOrId: rahulDas.id, items: [{ productNameOrId: "Basmati Rice", quantity: 5 }], paymentAmount: 0 }
+    );
+    expect(orderReplayAttempt.status).toBe("needs_clarification");
+    expect(await listOrders(TEST_SHOP.id)).toHaveLength(0);
+
+    // 3. Ambiguous customer reference ("Rahul") still triggers clarification even with prior Rahul Das history
+    const ambigPay = await execPaymentRecord(
+      {
+        shop: TEST_SHOP,
+        userId: TEST_SHOP.owner_id,
+        conversationId: conv.id,
+        messageId: randomUUID(),
+        userMessage: "Record ₹200 from Rahul",
+      },
+      { customerNameOrId: "Rahul", amount: 200, method: "cash" }
+    );
+    expect(ambigPay.status).toBe("needs_clarification");
+    expect(ambigPay.summary).toContain(rahulDas.name);
+    expect(ambigPay.summary).toContain(rahulSen.name);
   });
 });

@@ -455,8 +455,20 @@ describePg("Independent-Connection PostgreSQL Concurrency & Financial Reconcilia
       ])
     ).rejects.toThrow(/already being processed/i);
 
-    // Wait for 1-second lease to expire, then Worker 2 recovers stale lock (fenceVersion = 2)
+    // Wait for 1-second lease to expire -> BEFORE any other worker claims, expired Worker 1 MUST already be rejected!
     await new Promise((r) => setTimeout(r, 1200));
+    await expect(
+      c1.query(`SELECT public.mark_chat_request_mutated_tx($1, $2, $3)`, [SHOP_A, msgLease, oldLease])
+    ).rejects.toThrow(/lost or expired/i);
+    await expect(
+      c1.query(`SELECT public.complete_chat_request_tx($1, $2, $3, '{}'::jsonb, false)`, [
+        SHOP_A,
+        msgLease,
+        oldLease,
+      ])
+    ).rejects.toThrow(/lost or expired/i);
+
+    // Then Worker 2 recovers stale lock (fenceVersion = 2)
     const claim2 = await c2.query<{ res: { state: string; leaseToken: string; fenceVersion: number } }>(
       `SELECT public.claim_chat_request_tx($1, $2, $3, $4, 120) AS res`,
       [SHOP_A, msgLease, convA, OWNER_A]
@@ -465,17 +477,17 @@ describePg("Independent-Connection PostgreSQL Concurrency & Financial Reconcilia
     expect(claim2.rows[0].res.fenceVersion).toBe(2);
     const newLease = claim2.rows[0].res.leaseToken;
 
-    // Old Worker 1 attempts to mutate or complete using oldLease -> FENCED / REJECTED!
+    // Old Worker 1 attempts to mutate or complete using oldLease AFTER Worker 2 claimed -> FENCED / REJECTED!
     await expect(
       c1.query(`SELECT public.mark_chat_request_mutated_tx($1, $2, $3)`, [SHOP_A, msgLease, oldLease])
-    ).rejects.toThrow(/ownership lost/i);
+    ).rejects.toThrow(/lost or expired/i);
     await expect(
       c1.query(`SELECT public.complete_chat_request_tx($1, $2, $3, '{}'::jsonb, false)`, [
         SHOP_A,
         msgLease,
         oldLease,
       ])
-    ).rejects.toThrow(/ownership lost/i);
+    ).rejects.toThrow(/lost or expired/i);
 
     // Worker 2 marks financial mutation, then simulates crash (fail_chat_request_tx) -> subsequent reclaim MUST fail closed!
     await c2.query(`SELECT public.mark_chat_request_mutated_tx($1, $2, $3)`, [SHOP_A, msgLease, newLease]);
@@ -590,5 +602,33 @@ describePg("Independent-Connection PostgreSQL Concurrency & Financial Reconcilia
         [SHOP_A, custId, JSON.stringify([{ product_id: prodId, quantity: 3 }]), confirmKey]
       )
     ).rejects.toThrow(/Idempotency conflict/i);
+  });
+
+  it("13. Concurrent claim-vs-mutation race after lease expiry on independent connections", async () => {
+    const convA = "e5555555-5555-4555-8555-555555555551";
+    const msgRace = "f7777777-7777-4777-8777-777777777771";
+
+    const claim1 = await c1.query<{ res: { state: string; leaseToken: string } }>(
+      `SELECT public.claim_chat_request_tx($1, $2, $3, $4, 1) AS res`,
+      [SHOP_A, msgRace, convA, OWNER_A]
+    );
+    const oldLease = claim1.rows[0].res.leaseToken;
+
+    // Wait for lease expiry, then race c1's mark_chat_request_mutated_tx against c2's reclaim
+    await new Promise((r) => setTimeout(r, 1200));
+    const [mutRes, reclaimRes] = await Promise.allSettled([
+      c1.query(`SELECT public.mark_chat_request_mutated_tx($1, $2, $3)`, [SHOP_A, msgRace, oldLease]),
+      c2.query<{ res: { state: string; fenceVersion: number } }>(
+        `SELECT public.claim_chat_request_tx($1, $2, $3, $4, 120) AS res`,
+        [SHOP_A, msgRace, convA, OWNER_A]
+      ),
+    ]);
+
+    expect(mutRes.status).toBe("rejected");
+    expect(reclaimRes.status).toBe("fulfilled");
+    if (reclaimRes.status === "fulfilled") {
+      expect(reclaimRes.value.rows[0].res.state).toBe("claimed");
+      expect(reclaimRes.value.rows[0].res.fenceVersion).toBe(2);
+    }
   });
 });
