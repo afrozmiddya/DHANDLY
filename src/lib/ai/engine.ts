@@ -19,10 +19,12 @@ import {
   CustomerCreateSchema,
   CustomerLedgerQuerySchema,
   CustomerSearchSchema,
+  CustomerUpdateSchema,
   execCustomerAdvanceGet,
   execCustomerCreate,
   execCustomerLedgerGet,
   execCustomerSearch,
+  execCustomerUpdate,
   execExpenseCreate,
   execInventoryGet,
   execInvoicePdfLink,
@@ -88,6 +90,26 @@ const GEMINI_FUNCTION_DECLARATIONS = [
         notes: { type: "STRING" },
       },
       required: ["name"],
+    },
+  },
+  {
+    name: "customer_update",
+    description: "Update an existing customer's name, phone, email, address, business name, GSTIN, or notes.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        customerNameOrId: { type: "STRING", description: "Existing customer ID, exact name, or phone" },
+        name: { type: "STRING" },
+        phone: { type: "STRING" },
+        email: { type: "STRING" },
+        address: { type: "STRING" },
+        shipping_address: { type: "STRING" },
+        business_name: { type: "STRING" },
+        gstin: { type: "STRING" },
+        customer_type: { type: "STRING" },
+        notes: { type: "STRING" },
+      },
+      required: ["customerNameOrId"],
     },
   },
   {
@@ -324,6 +346,8 @@ async function executeNamedTool(
       return execCustomerSearch(ctx, args);
     case "customer_create":
       return execCustomerCreate(ctx, args);
+    case "customer_update":
+      return execCustomerUpdate(ctx, args);
     case "product_search":
       return execProductSearch(ctx, args);
     case "product_create":
@@ -655,6 +679,11 @@ export async function runBusinessAssistantTurn(params: {
           description: "Create a new customer profile.",
           parameters: CustomerCreateSchema,
           execute: async (args) => runTool(() => execCustomerCreate(toolCtx, args)),
+        }),
+        customer_update: tool({
+          description: "Update an existing customer's name, phone, email, address, business name, GSTIN, or notes.",
+          parameters: CustomerUpdateSchema,
+          execute: async (args) => runTool(() => execCustomerUpdate(toolCtx, args)),
         }),
         product_search: tool({
           description: "Search products in the shop catalogue.",
