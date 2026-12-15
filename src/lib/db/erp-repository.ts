@@ -4,11 +4,14 @@ import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import { calculateInvoice, fromPaise, toPaise } from "@/lib/finance/calculator";
 import { computeCustomerBalances, getOrCreateShopDataset } from "@/lib/db/local-store";
 import {
+  checkLocalIdempotency,
+  computePayloadHash,
   DhandlyError,
   getBusinessSettings,
   getShopById,
   listCustomers,
   logActivity,
+  saveLocalIdempotency,
 } from "@/lib/db/repository";
 import type {
   BusinessSettings,
@@ -940,7 +943,7 @@ export async function createProductReturn(input: {
   reason?: string;
   idempotencyKey?: string;
   userId?: string;
-}): Promise<{ returnRecord: ProductReturn; customerOutstanding: number; customerAdvance: number }> {
+}): Promise<{ returnRecord: ProductReturn; customerOutstanding: number; customerAdvance: number; idempotentReplay?: boolean }> {
   if (input.items.length === 0) throw new DhandlyError("Select at least one returned item.", "VALIDATION");
   if (!input.idempotencyKey || !input.idempotencyKey.trim()) {
     throw new DhandlyError("Idempotency key is required for product returns.", "VALIDATION");
@@ -1004,13 +1007,20 @@ export async function createProductReturn(input: {
 
   if (shouldUseLocal()) {
     const ds = getOrCreateShopDataset(input.shopId);
-    if (input.idempotencyKey && ds.idempotencyKeys.has(input.idempotencyKey)) {
-      return ds.idempotencyKeys.get(input.idempotencyKey) as unknown as {
-        returnRecord: ProductReturn;
-        customerOutstanding: number;
-        customerAdvance: number;
-      };
-    }
+    const payloadHash = computePayloadHash({
+      shopId: input.shopId,
+      invoiceId: input.invoiceId,
+      items: input.items,
+      settlementType,
+      restoreStock,
+      status,
+    });
+    const replayed = checkLocalIdempotency<{
+      returnRecord: ProductReturn;
+      customerOutstanding: number;
+      customerAdvance: number;
+    }>(ds, input.idempotencyKey, "return.create", payloadHash);
+    if (replayed) return replayed;
 
     const retId = randomUUID();
     const retItems: ReturnItem[] = resolvedReturnItems.map((ri) => ({
@@ -1093,7 +1103,15 @@ export async function createProductReturn(input: {
       customerAdvance: updatedCust.advance_balance ?? 0,
     };
     if (input.idempotencyKey) {
-      ds.idempotencyKeys.set(input.idempotencyKey, res as unknown as Record<string, unknown>);
+      const payloadHash = computePayloadHash({
+        shopId: input.shopId,
+        invoiceId: input.invoiceId,
+        items: input.items,
+        settlementType,
+        restoreStock,
+        status,
+      });
+      saveLocalIdempotency(ds, input.idempotencyKey, "return.create", payloadHash, res);
     }
     return res;
   }
@@ -1116,11 +1134,13 @@ export async function createProductReturn(input: {
       returnRecord: ProductReturn;
       customerOutstanding: number;
       customerAdvance: number;
+      idempotentReplay?: boolean;
     };
     return {
       returnRecord: { ...parsed.returnRecord, customer_name: customer.name },
       customerOutstanding: Number(parsed.customerOutstanding ?? 0),
       customerAdvance: Number(parsed.customerAdvance ?? 0),
+      idempotentReplay: Boolean(parsed.idempotentReplay),
     };
   }
 
@@ -1137,7 +1157,12 @@ export async function createProductReturn(input: {
     if (rpcError.message.includes("not found")) {
       throw new DhandlyError(rpcError.message, "NOT_FOUND");
     }
-    if (rpcError.message.includes("max returnable") || rpcError.message.includes("cancelled")) {
+    if (
+      rpcError.message.includes("max returnable") ||
+      rpcError.message.includes("cancelled") ||
+      rpcError.message.includes("Idempotency conflict") ||
+      rpcError.message.includes("already used for operation")
+    ) {
       throw new DhandlyError(rpcError.message, "CONFLICT");
     }
     throw new DhandlyError(rpcError.message, "VALIDATION");

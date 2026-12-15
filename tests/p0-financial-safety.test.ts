@@ -4,10 +4,13 @@ import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   appendChatMessage,
+  claimChatRequest,
+  completeChatRequest,
   correctOrderItemQuantity,
   createCustomer,
   createOrderTransaction,
   createProduct,
+  failChatRequest,
   getOrCreateConversation,
   listChatMessages,
   listCustomers,
@@ -613,8 +616,8 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
       userMessage: "Idem Returner returned 1 kg Basmati Rice",
     };
     const [r1, r2] = await Promise.all([
-      execReturnCreate(ctxMsg1, { customerNameOrId: cust.id, productNameOrId: "Basmati Rice", quantity: 1 }),
-      execReturnCreate(ctxMsg1, { customerNameOrId: cust.id, productNameOrId: "Basmati Rice", quantity: 1 }),
+      execReturnCreate({ ...ctxMsg1, operationCounters: {} }, { customerNameOrId: cust.id, productNameOrId: "Basmati Rice", quantity: 1 }),
+      execReturnCreate({ ...ctxMsg1, operationCounters: {} }, { customerNameOrId: cust.id, productNameOrId: "Basmati Rice", quantity: 1 }),
     ]);
     expect(r1.status).toBe("success");
     expect(r2.status).toBe("success");
@@ -677,5 +680,96 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
     );
     expect(payFail.status).toBe("error");
     expect(payFail.summary).toContain("messageId");
+  });
+
+  it("Phase 1.4.2: message-only key + payload fingerprint blocks changed amount/customer/items, deduplicates activityLogs, and enforces chat_request_locks", async () => {
+    const cust1 = await createCustomer(TEST_SHOP.id, { name: "Replay One", phone: "9876500111" });
+    const cust2 = await createCustomer(TEST_SHOP.id, { name: "Replay Two", phone: "9876500112" });
+    const prod = await createProduct(TEST_SHOP.id, { name: "Basmati Rice", unit: "kg", price: 100, stockQty: 50 });
+
+    const msgOrdId = randomUUID();
+    const ord1 = await execOrderCreate(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: msgOrdId, userMessage: "Replay One ordered 5 kg Basmati Rice" },
+      { customerNameOrId: cust1.id, items: [{ productNameOrId: "Basmati Rice", quantity: 5 }], paymentAmount: 0 }
+    );
+    expect(ord1.status).toBe("success");
+
+    // Same messageId + same payload -> replay returns original, activityLogs NOT duplicated
+    const ds = getOrCreateShopDataset(TEST_SHOP.id);
+    const logsBefore = ds.activityLogs.length;
+    const ordReplay = await execOrderCreate(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: msgOrdId, userMessage: "Replay One ordered 5 kg Basmati Rice" },
+      { customerNameOrId: cust1.id, items: [{ productNameOrId: "Basmati Rice", quantity: 5 }], paymentAmount: 0 }
+    );
+    expect(ordReplay.status).toBe("success");
+    expect(ds.activityLogs.length).toBe(logsBefore);
+
+    // Same messageId + changed order items -> CONFLICT, no second order
+    const ordChanged = await execOrderCreate(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: msgOrdId, userMessage: "Replay One ordered 2 kg Basmati Rice" },
+      { customerNameOrId: cust1.id, items: [{ productNameOrId: "Basmati Rice", quantity: 2 }], paymentAmount: 0 }
+    );
+    expect(ordChanged.status).toBe("error");
+    expect(ordChanged.summary).toMatch(/Idempotency conflict/i);
+    expect(await listOrders(TEST_SHOP.id)).toHaveLength(1);
+
+    // Same messageId + changed payment amount or changed customer -> CONFLICT, no second payment
+    const msgPayId = randomUUID();
+    const pay1 = await execPaymentRecord(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: msgPayId, userMessage: "Replay One paid ₹200" },
+      { customerNameOrId: cust1.id, amount: 200, method: "cash" }
+    );
+    expect(pay1.status).toBe("success");
+
+    await expect(
+      execPaymentRecord(
+        { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: msgPayId, userMessage: "Replay One paid ₹300" },
+        { customerNameOrId: cust1.id, amount: 300, method: "cash" }
+      )
+    ).rejects.toThrow(/Idempotency conflict/i);
+
+    await expect(
+      execPaymentRecord(
+        { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: msgPayId, userMessage: "Replay Two paid ₹200" },
+        { customerNameOrId: cust2.id, amount: 200, method: "cash" }
+      )
+    ).rejects.toThrow(/Idempotency conflict/i);
+    expect(await listPayments(TEST_SHOP.id)).toHaveLength(1);
+
+    // Chat request lock lifecycle: concurrent claim, completed replay, interrupted mutation recovery, cross-shop isolation
+    const convA = await getOrCreateConversation(TEST_SHOP.id, TEST_SHOP.owner_id);
+    const lockMsgId = randomUUID();
+    const c1 = await claimChatRequest({ shopId: TEST_SHOP.id, messageId: lockMsgId, conversationId: convA.id, userId: TEST_SHOP.owner_id });
+    expect(c1.state).toBe("claimed");
+
+    // Concurrent duplicate while processing -> CONFLICT
+    await expect(
+      claimChatRequest({ shopId: TEST_SHOP.id, messageId: lockMsgId, conversationId: convA.id, userId: TEST_SHOP.owner_id })
+    ).rejects.toThrow(/already being processed/i);
+
+    // Same messageId in OTHER_SHOP -> isolated, succeeds!
+    const convB = await getOrCreateConversation(OTHER_SHOP.id, OTHER_SHOP.owner_id);
+    const otherClaim = await claimChatRequest({ shopId: OTHER_SHOP.id, messageId: lockMsgId, conversationId: convB.id, userId: OTHER_SHOP.owner_id });
+    expect(otherClaim.state).toBe("claimed");
+
+    // Completed replay returns stored response
+    const storedResp = {
+      conversationId: convA.id,
+      reply: "Stored reply",
+      actions: [],
+      memoryContext: { used: false, provider: "geniffy" as const, spaceId: TEST_SHOP.geniffy_space_id, savedCount: 0, correctedCount: 0 },
+    };
+    await completeChatRequest({ shopId: TEST_SHOP.id, messageId: lockMsgId, response: storedResp, hasFinancialMutation: true });
+    const replayedTurn = await claimChatRequest({ shopId: TEST_SHOP.id, messageId: lockMsgId, conversationId: convA.id, userId: TEST_SHOP.owner_id });
+    expect(replayedTurn.state).toBe("completed");
+    if (replayedTurn.state === "completed") expect(replayedTurn.response.reply).toBe("Stored reply");
+
+    // Interrupted request with committed financial mutation cannot blindly re-execute
+    const failMsgId = randomUUID();
+    await claimChatRequest({ shopId: TEST_SHOP.id, messageId: failMsgId, conversationId: convA.id, userId: TEST_SHOP.owner_id });
+    await failChatRequest({ shopId: TEST_SHOP.id, messageId: failMsgId, errorMessage: "Timeout", hasFinancialMutation: true });
+    await expect(
+      claimChatRequest({ shopId: TEST_SHOP.id, messageId: failMsgId, conversationId: convA.id, userId: TEST_SHOP.owner_id })
+    ).rejects.toThrow(/already recorded a financial mutation/i);
   });
 });

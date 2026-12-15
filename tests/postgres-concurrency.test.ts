@@ -55,6 +55,7 @@ describePg("Independent-Connection PostgreSQL Concurrency & Financial Reconcilia
       "0002_admin_and_roles.sql",
       "0003_wholesale_erp_upgrade.sql",
       "0004_p0_financial_safety_rpcs.sql",
+      "0005_strict_replay_protection.sql",
     ]) {
       const sql = fs.readFileSync(path.join(process.cwd(), "supabase/migrations", file), "utf8");
       await c1.query(sql);
@@ -363,5 +364,70 @@ describePg("Independent-Connection PostgreSQL Concurrency & Financial Reconcilia
         custId,
       ])
     ).rejects.toThrow(/already used for operation/i);
+  });
+
+  it("7. Payload fingerprint protection: same key with changed amount, customer, or order items is rejected in PostgreSQL", async () => {
+    const custId = "c5555555-5555-4555-8555-555555555555";
+    const custOther = "c5555555-5555-4555-8555-555555555556";
+    const prodId = "d5555555-5555-4555-8555-555555555556";
+    await c1.query(`
+      INSERT INTO public.customers (id, shop_id, name, phone)
+      VALUES ('${custOther}', '${SHOP_A}', 'Other Buyer', '9000000106')
+      ON CONFLICT (id) DO NOTHING;
+    `);
+
+    // 7a. Same order key 'ord-3conn-retry-1' with changed items -> Idempotency conflict!
+    await expect(
+      c2.query(
+        `SELECT public.create_order_tx($1, $2, $3::jsonb, 100, 'cash', CURRENT_DATE, NULL, 'chat', 'ord-3conn-retry-1')`,
+        [SHOP_A, custId, JSON.stringify([{ product_id: prodId, quantity: 2 }])]
+      )
+    ).rejects.toThrow(/Idempotency conflict/i);
+
+    // 7b. Record payment with 'fp-pay-1', then retry same key with changed amount or changed customer -> conflict!
+    await c1.query(
+      `SELECT public.record_payment_tx($1, $2, 100, 'cash', NULL, 'FP pay', 'fp-pay-1')`,
+      [SHOP_A, custId]
+    );
+    await expect(
+      c2.query(
+        `SELECT public.record_payment_tx($1, $2, 150, 'cash', NULL, 'Changed amt', 'fp-pay-1')`,
+        [SHOP_A, custId]
+      )
+    ).rejects.toThrow(/Idempotency conflict/i);
+    await expect(
+      c3.query(
+        `SELECT public.record_payment_tx($1, $2, 100, 'cash', NULL, 'Changed cust', 'fp-pay-1')`,
+        [SHOP_A, custOther]
+      )
+    ).rejects.toThrow(/Idempotency conflict/i);
+  });
+
+  it("8. Concurrent chat_request_locks claims & cross-shop message_id isolation in PostgreSQL", async () => {
+    const convA = "e5555555-5555-4555-8555-555555555551";
+    const convB = "e5555555-5555-4555-8555-555555555552";
+    const sharedMsgId = "f5555555-5555-4555-8555-555555555551";
+
+    await c1.query(`
+      INSERT INTO public.conversations (id, shop_id, user_id, title) VALUES
+        ('${convA}', '${SHOP_A}', '${OWNER_A}', 'Conv A'),
+        ('${convB}', '${SHOP_B}', '${OWNER_B}', 'Conv B')
+      ON CONFLICT (id) DO NOTHING;
+    `);
+
+    // 3 concurrent claims for the same (SHOP_A, sharedMsgId) -> exactly 1 wins!
+    const claimSql = `INSERT INTO public.chat_request_locks (shop_id, message_id, conversation_id, user_id, status) VALUES ($1, $2, $3, $4, 'processing')`;
+    const settled = await Promise.allSettled([
+      c1.query(claimSql, [SHOP_A, sharedMsgId, convA, OWNER_A]),
+      c2.query(claimSql, [SHOP_A, sharedMsgId, convA, OWNER_A]),
+      c3.query(claimSql, [SHOP_A, sharedMsgId, convA, OWNER_A]),
+    ]);
+    expect(settled.filter((s) => s.status === "fulfilled")).toHaveLength(1);
+    expect(settled.filter((s) => s.status === "rejected")).toHaveLength(2);
+
+    // Same message_id in SHOP_B is isolated and succeeds independently!
+    await expect(
+      c2.query(claimSql, [SHOP_B, sharedMsgId, convB, OWNER_B])
+    ).resolves.toBeDefined();
   });
 });

@@ -4,6 +4,10 @@ import { z } from "zod";
 import { getEnv, getIntegrationStatus } from "@/lib/env";
 import {
   appendChatMessage,
+  claimChatRequest,
+  completeChatRequest,
+  DhandlyError,
+  failChatRequest,
   getOrCreateConversation,
   listCustomers,
   listProducts,
@@ -456,7 +460,21 @@ export async function runBusinessAssistantTurn(params: {
   conversationId?: string;
   messageId?: string;
 }): Promise<ChatTurnResponse> {
+  if (!params.messageId || !params.messageId.trim()) {
+    throw new DhandlyError("messageId is required for chat assistant execution.", "VALIDATION");
+  }
+
   const conv = await getOrCreateConversation(params.shop.id, params.userId, params.conversationId);
+  const claim = await claimChatRequest({
+    shopId: params.shop.id,
+    messageId: params.messageId,
+    conversationId: conv.id,
+    userId: params.userId,
+  });
+  if (claim.state === "completed") {
+    return claim.response;
+  }
+
   const userMsg = await appendChatMessage(
     params.shop.id,
     conv.id,
@@ -466,57 +484,66 @@ export async function runBusinessAssistantTurn(params: {
     params.messageId
   );
 
-  const matchedCustomer = await detectCustomerFromMessage(params.shop.id, params.message);
-  const memory = await retrieveScopedMemory({
-    shopId: params.shop.id,
-    spaceId: params.shop.geniffy_space_id,
-    customerId: matchedCustomer?.id,
-    customerName: matchedCustomer?.name,
-    query: params.message,
-  });
+  const actions: ExecutedAction[] = [];
+  try {
+    const matchedCustomer = await detectCustomerFromMessage(params.shop.id, params.message);
+    const memory = await retrieveScopedMemory({
+      shopId: params.shop.id,
+      spaceId: params.shop.geniffy_space_id,
+      customerId: matchedCustomer?.id,
+      customerName: matchedCustomer?.name,
+      query: params.message,
+    });
 
-  const status = getIntegrationStatus();
-  const env = getEnv();
+    const status = getIntegrationStatus();
+    const env = getEnv();
 
-  if (!status.aiConfigured) {
-    const errReply =
-      "AI model provider is not configured. Add GEMINI_API_KEY (or OPENAI_API_KEY) to .env.local to enable natural-language business execution. Your structured modules and database remain active.";
-    await appendChatMessage(params.shop.id, conv.id, "assistant", errReply);
-    return {
+    if (!status.aiConfigured) {
+      const errReply =
+        "AI model provider is not configured. Add GEMINI_API_KEY (or OPENAI_API_KEY) to .env.local to enable natural-language business execution. Your structured modules and database remain active.";
+      await appendChatMessage(params.shop.id, conv.id, "assistant", errReply);
+      const response: ChatTurnResponse = {
+        conversationId: conv.id,
+        reply: errReply,
+        actions: [],
+        memoryContext: {
+          used: memory.used,
+          provider: memory.provider,
+          spaceId: params.shop.geniffy_space_id,
+          customerId: matchedCustomer?.id,
+          customerName: matchedCustomer?.name,
+          briefingSnippet: memory.briefingText || undefined,
+          savedCount: 0,
+          correctedCount: 0,
+          error: memory.error,
+        },
+      };
+      await completeChatRequest({
+        shopId: params.shop.id,
+        messageId: params.messageId,
+        response,
+        hasFinancialMutation: false,
+      });
+      return response;
+    }
+
+    let savedCount = 0;
+    let correctedCount = 0;
+
+    const toolCtx: ToolExecutionContext = {
+      shop: params.shop,
+      userId: params.userId,
       conversationId: conv.id,
-      reply: errReply,
-      actions: [],
-      memoryContext: {
-        used: memory.used,
-        provider: memory.provider,
-        spaceId: params.shop.geniffy_space_id,
-        customerId: matchedCustomer?.id,
-        customerName: matchedCustomer?.name,
-        briefingSnippet: memory.briefingText || undefined,
-        savedCount: 0,
-        correctedCount: 0,
-        error: memory.error,
+      messageId: userMsg.id,
+      userMessage: params.message,
+      operationCounters: {},
+      onMemorySaved: () => {
+        savedCount += 1;
+      },
+      onMemoryCorrected: () => {
+        correctedCount += 1;
       },
     };
-  }
-
-  let savedCount = 0;
-  let correctedCount = 0;
-  const actions: ExecutedAction[] = [];
-
-  const toolCtx: ToolExecutionContext = {
-    shop: params.shop,
-    userId: params.userId,
-    conversationId: conv.id,
-    messageId: userMsg.id,
-    userMessage: params.message,
-    onMemorySaved: () => {
-      savedCount += 1;
-    },
-    onMemoryCorrected: () => {
-      correctedCount += 1;
-    },
-  };
 
   const products = await listProducts(params.shop.id);
   const catalogueHint = products
@@ -680,7 +707,7 @@ export async function runBusinessAssistantTurn(params: {
 
   const pendingAction = actions.find((a) => a.status === "needs_confirmation");
 
-  return {
+  const finalResponse: ChatTurnResponse = {
     conversationId: conv.id,
     reply: replyText,
     actions,
@@ -704,4 +731,22 @@ export async function runBusinessAssistantTurn(params: {
         }
       : undefined,
   };
+
+  await completeChatRequest({
+    shopId: params.shop.id,
+    messageId: params.messageId,
+    response: finalResponse,
+    hasFinancialMutation: actions.some((a) => a.status === "success"),
+  });
+
+  return finalResponse;
+  } catch (err) {
+    await failChatRequest({
+      shopId: params.shop.id,
+      messageId: params.messageId,
+      errorMessage: err instanceof Error ? err.message : "Assistant turn failed",
+      hasFinancialMutation: actions.some((a) => a.status === "success"),
+    });
+    throw err;
+  }
 }

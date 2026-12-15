@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { getIntegrationStatus } from "@/lib/env";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import {
@@ -8,10 +8,12 @@ import {
   type GeniffyMemoryRef,
   type LocalChatMessage,
   type LocalConversation,
+  type ShopDataset,
 } from "@/lib/db/local-store";
 import type {
   ActivityLog,
   BusinessSettings,
+  ChatTurnResponse,
   Customer,
   CustomerWithBalance,
   Expense,
@@ -72,6 +74,48 @@ export interface CreateOrderResult {
     lineTotal: number;
   }>;
   customerOutstanding: number;
+  idempotentReplay?: boolean;
+}
+
+export function computePayloadHash(payload: unknown): string {
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+}
+
+export function checkLocalIdempotency<T>(
+  ds: ShopDataset,
+  key: string,
+  operation: string,
+  payloadHash: string
+): (T & { idempotentReplay: true }) | null {
+  if (!ds.idempotencyKeys.has(key)) return null;
+  const meta = ds.idempotencyMeta.get(key);
+  if (meta) {
+    if (meta.operation !== operation) {
+      throw new DhandlyError(
+        `Idempotency key ${key} already used for operation ${meta.operation}`,
+        "CONFLICT"
+      );
+    }
+    if (meta.payloadHash !== payloadHash) {
+      throw new DhandlyError(
+        `Idempotency conflict: key ${key} was already used with a different ${operation} payload`,
+        "CONFLICT"
+      );
+    }
+  }
+  const cached = ds.idempotencyKeys.get(key) as unknown as T;
+  return { ...cached, idempotentReplay: true };
+}
+
+export function saveLocalIdempotency(
+  ds: ShopDataset,
+  key: string,
+  operation: string,
+  payloadHash: string,
+  response: unknown
+): void {
+  ds.idempotencyMeta.set(key, { operation, payloadHash });
+  ds.idempotencyKeys.set(key, response as Record<string, unknown>);
 }
 
 function shouldUseLocalStore(): boolean {
@@ -424,9 +468,20 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
 
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(input.shopId);
-    if (input.idempotencyKey && ds.idempotencyKeys.has(input.idempotencyKey)) {
-      return ds.idempotencyKeys.get(input.idempotencyKey) as unknown as CreateOrderResult;
-    }
+    const payloadHash = computePayloadHash({
+      shopId: input.shopId,
+      customerId: input.customerId,
+      items: input.items,
+      paymentAmount: Number((input.paymentAmount ?? 0).toFixed(2)),
+      paymentMethod: input.paymentMethod ?? "cash",
+    });
+    const replayed = checkLocalIdempotency<CreateOrderResult>(
+      ds,
+      input.idempotencyKey,
+      "order.create",
+      payloadHash
+    );
+    if (replayed) return replayed;
 
     const customer = ds.customers.find((c) => c.id === input.customerId);
     if (!customer) throw new DhandlyError("Customer not found in shop", "NOT_FOUND");
@@ -642,7 +697,14 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
     };
 
     if (input.idempotencyKey) {
-      ds.idempotencyKeys.set(input.idempotencyKey, result as unknown as Record<string, unknown>);
+      const payloadHash = computePayloadHash({
+        shopId: input.shopId,
+        customerId: input.customerId,
+        items: input.items,
+        paymentAmount: Number((input.paymentAmount ?? 0).toFixed(2)),
+        paymentMethod: input.paymentMethod ?? "cash",
+      });
+      saveLocalIdempotency(ds, input.idempotencyKey, "order.create", payloadHash, result);
     }
 
     return result;
@@ -664,6 +726,9 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
   if (error) {
     if (error.message.includes("Insufficient stock")) {
       throw new DhandlyError(error.message, "INSUFFICIENT_STOCK");
+    }
+    if (error.message.includes("Idempotency conflict") || error.message.includes("already used for operation")) {
+      throw new DhandlyError(error.message, "CONFLICT");
     }
     throw new Error(error.message);
   }
@@ -698,6 +763,7 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
       lineTotal: Number(r.line_total),
     })),
     customerOutstanding: Number(balRow?.outstanding_balance ?? 0),
+    idempotentReplay: Boolean(data.idempotent_replay),
   };
 }
 
@@ -709,7 +775,7 @@ export async function recordPayment(input: {
   invoiceId?: string;
   notes?: string;
   idempotencyKey?: string;
-}): Promise<{ payment: Payment; customerOutstanding: number }> {
+}): Promise<{ payment: Payment; customerOutstanding: number; idempotentReplay?: boolean }> {
   if (input.amount <= 0) {
     throw new DhandlyError("Payment amount must be greater than zero", "VALIDATION");
   }
@@ -719,12 +785,20 @@ export async function recordPayment(input: {
 
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(input.shopId);
-    if (input.idempotencyKey && ds.idempotencyKeys.has(input.idempotencyKey)) {
-      return ds.idempotencyKeys.get(input.idempotencyKey) as unknown as {
-        payment: Payment;
-        customerOutstanding: number;
-      };
-    }
+    const payloadHash = computePayloadHash({
+      shopId: input.shopId,
+      customerId: input.customerId,
+      amount: Number(input.amount.toFixed(2)),
+      method: input.method ?? "cash",
+      invoiceId: input.invoiceId ?? null,
+    });
+    const replayed = checkLocalIdempotency<{ payment: Payment; customerOutstanding: number }>(
+      ds,
+      input.idempotencyKey,
+      "payment.record",
+      payloadHash
+    );
+    if (replayed) return replayed;
 
     const customer = ds.customers.find((c) => c.id === input.customerId);
     if (!customer) throw new DhandlyError("Customer not found in shop", "NOT_FOUND");
@@ -790,7 +864,7 @@ export async function recordPayment(input: {
     };
 
     if (input.idempotencyKey) {
-      ds.idempotencyKeys.set(input.idempotencyKey, res as unknown as Record<string, unknown>);
+      saveLocalIdempotency(ds, input.idempotencyKey, "payment.record", payloadHash, res);
     }
     return res;
   }
@@ -807,10 +881,11 @@ export async function recordPayment(input: {
   });
 
   if (!rpcError && rpcData) {
-    const parsed = rpcData as { payment: Payment; customerOutstanding: number };
+    const parsed = rpcData as { payment: Payment; customerOutstanding: number; idempotentReplay?: boolean };
     return {
       payment: { ...parsed.payment, amount: Number(parsed.payment.amount) },
       customerOutstanding: Number(parsed.customerOutstanding ?? 0),
+      idempotentReplay: Boolean(parsed.idempotentReplay),
     };
   }
 
@@ -827,6 +902,9 @@ export async function recordPayment(input: {
   if (rpcError) {
     if (rpcError.message.includes("not found")) {
       throw new DhandlyError(rpcError.message, "NOT_FOUND");
+    }
+    if (rpcError.message.includes("Idempotency conflict") || rpcError.message.includes("already used for operation")) {
+      throw new DhandlyError(rpcError.message, "CONFLICT");
     }
     throw new DhandlyError(rpcError.message, "VALIDATION");
   }
@@ -847,6 +925,7 @@ export interface OrderCorrectionResult {
   newTotal: number;
   stockDelta: number;
   customerOutstanding: number;
+  idempotentReplay?: boolean;
 }
 
 export async function correctOrderItemQuantity(input: {
@@ -866,9 +945,19 @@ export async function correctOrderItemQuantity(input: {
 
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(input.shopId);
-    if (ds.idempotencyKeys.has(input.idempotencyKey)) {
-      return ds.idempotencyKeys.get(input.idempotencyKey) as unknown as OrderCorrectionResult;
-    }
+    const payloadHash = computePayloadHash({
+      shopId: input.shopId,
+      orderId: input.orderId,
+      productId: input.productId,
+      newQuantity: Number(input.newQuantity.toFixed(3)),
+    });
+    const replayed = checkLocalIdempotency<OrderCorrectionResult>(
+      ds,
+      input.idempotencyKey,
+      "order.correct",
+      payloadHash
+    );
+    if (replayed) return replayed;
     const order = ds.orders.find((o) => o.id === input.orderId);
     if (!order) throw new DhandlyError("Order not found in shop", "NOT_FOUND");
     if (order.status === "cancelled") {
@@ -1033,7 +1122,7 @@ export async function correctOrderItemQuantity(input: {
       stockDelta: -qtyDelta,
       customerOutstanding: custBal?.outstanding_balance ?? 0,
     };
-    ds.idempotencyKeys.set(input.idempotencyKey, result as unknown as Record<string, unknown>);
+    saveLocalIdempotency(ds, input.idempotencyKey, "order.correct", payloadHash, result);
     return result;
   }
 
@@ -1049,6 +1138,9 @@ export async function correctOrderItemQuantity(input: {
   if (error) {
     if (error.message.includes("not found")) {
       throw new DhandlyError(error.message, "NOT_FOUND");
+    }
+    if (error.message.includes("Idempotency conflict") || error.message.includes("already used for operation")) {
+      throw new DhandlyError(error.message, "CONFLICT");
     }
     throw new DhandlyError(error.message, "VALIDATION");
   }
@@ -1591,4 +1683,168 @@ export async function updateBusinessSettings(
     .single();
   if (error) throw new Error(error.message);
   return data;
+}
+
+const CHAT_LOCK_STALE_MS = 90_000;
+
+export type ChatRequestClaimResult =
+  | { state: "claimed" }
+  | { state: "completed"; response: ChatTurnResponse };
+
+export async function claimChatRequest(params: {
+  shopId: string;
+  messageId: string;
+  conversationId: string;
+  userId: string;
+}): Promise<ChatRequestClaimResult> {
+  const now = new Date().toISOString();
+  const staleBefore = new Date(Date.now() - CHAT_LOCK_STALE_MS).toISOString();
+
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(params.shopId);
+    const existing = ds.chatRequestLocks.get(params.messageId);
+    if (!existing) {
+      ds.chatRequestLocks.set(params.messageId, {
+        shop_id: params.shopId,
+        message_id: params.messageId,
+        conversation_id: params.conversationId,
+        user_id: params.userId,
+        status: "processing",
+        has_financial_mutation: false,
+        created_at: now,
+        updated_at: now,
+      });
+      return { state: "claimed" };
+    }
+    if (existing.status === "completed" && existing.response) {
+      return { state: "completed", response: existing.response };
+    }
+    if (existing.has_financial_mutation) {
+      throw new DhandlyError(
+        "A previous attempt for this message already recorded a financial mutation. Please refresh your ledger before retrying.",
+        "CONFLICT"
+      );
+    }
+    if (existing.status === "processing" && existing.updated_at > staleBefore) {
+      throw new DhandlyError("This message is already being processed. Please wait.", "CONFLICT");
+    }
+    existing.status = "processing";
+    existing.updated_at = now;
+    existing.error_message = undefined;
+    return { state: "claimed" };
+  }
+
+  const db = getAdmin();
+  const { error: insErr } = await db.from("chat_request_locks").insert({
+    shop_id: params.shopId,
+    message_id: params.messageId,
+    conversation_id: params.conversationId,
+    user_id: params.userId,
+    status: "processing",
+    has_financial_mutation: false,
+    updated_at: now,
+  });
+
+  if (!insErr) return { state: "claimed" };
+  if (insErr.code !== "23505") {
+    throw new Error(insErr.message);
+  }
+
+  const { data: existing, error: selErr } = await db
+    .from("chat_request_locks")
+    .select("*")
+    .eq("shop_id", params.shopId)
+    .eq("message_id", params.messageId)
+    .single();
+  if (selErr) throw new Error(selErr.message);
+
+  if (existing.status === "completed" && existing.response) {
+    return { state: "completed", response: existing.response as ChatTurnResponse };
+  }
+  if (existing.has_financial_mutation) {
+    throw new DhandlyError(
+      "A previous attempt for this message already recorded a financial mutation. Please refresh your ledger before retrying.",
+      "CONFLICT"
+    );
+  }
+  if (existing.status === "processing" && existing.updated_at > staleBefore) {
+    throw new DhandlyError("This message is already being processed. Please wait.", "CONFLICT");
+  }
+
+  const { data: reclaimed, error: updErr } = await db
+    .from("chat_request_locks")
+    .update({ status: "processing", updated_at: now, error_message: null })
+    .eq("shop_id", params.shopId)
+    .eq("message_id", params.messageId)
+    .eq("has_financial_mutation", false)
+    .select("message_id")
+    .maybeSingle();
+
+  if (updErr) throw new Error(updErr.message);
+  if (!reclaimed) {
+    throw new DhandlyError("This message is already being processed or completed.", "CONFLICT");
+  }
+  return { state: "claimed" };
+}
+
+export async function completeChatRequest(params: {
+  shopId: string;
+  messageId: string;
+  response: ChatTurnResponse;
+  hasFinancialMutation: boolean;
+}): Promise<void> {
+  const now = new Date().toISOString();
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(params.shopId);
+    const existing = ds.chatRequestLocks.get(params.messageId);
+    if (existing) {
+      existing.status = "completed";
+      existing.response = params.response;
+      existing.has_financial_mutation = params.hasFinancialMutation;
+      existing.updated_at = now;
+    }
+    return;
+  }
+  const db = getAdmin();
+  await db
+    .from("chat_request_locks")
+    .update({
+      status: "completed",
+      response: params.response,
+      has_financial_mutation: params.hasFinancialMutation,
+      updated_at: now,
+    })
+    .eq("shop_id", params.shopId)
+    .eq("message_id", params.messageId);
+}
+
+export async function failChatRequest(params: {
+  shopId: string;
+  messageId: string;
+  errorMessage: string;
+  hasFinancialMutation: boolean;
+}): Promise<void> {
+  const now = new Date().toISOString();
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(params.shopId);
+    const existing = ds.chatRequestLocks.get(params.messageId);
+    if (existing) {
+      existing.status = "failed";
+      existing.error_message = params.errorMessage;
+      existing.has_financial_mutation = params.hasFinancialMutation;
+      existing.updated_at = now;
+    }
+    return;
+  }
+  const db = getAdmin();
+  await db
+    .from("chat_request_locks")
+    .update({
+      status: "failed",
+      error_message: params.errorMessage,
+      has_financial_mutation: params.hasFinancialMutation,
+      updated_at: now,
+    })
+    .eq("shop_id", params.shopId)
+    .eq("message_id", params.messageId);
 }

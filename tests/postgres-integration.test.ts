@@ -50,6 +50,7 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
     await execMigrationFile("0002_admin_and_roles.sql");
     await execMigrationFile("0003_wholesale_erp_upgrade.sql");
     await execMigrationFile("0004_p0_financial_safety_rpcs.sql");
+    await execMigrationFile("0005_strict_replay_protection.sql");
 
     // Seed two isolated shops & owners
     await pg.exec(`

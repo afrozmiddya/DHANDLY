@@ -44,8 +44,34 @@ export interface ToolExecutionContext {
   conversationId?: string;
   messageId?: string;
   userMessage?: string;
+  operationCounters?: Record<string, number>;
   onMemorySaved?: () => void;
   onMemoryCorrected?: () => void;
+}
+
+function deriveMessageScopedKey(
+  ctx: ToolExecutionContext,
+  operation: "order.create" | "payment.record" | "order.correct" | "return.create",
+  explicitKey?: string
+): string | null {
+  if (explicitKey && explicitKey.trim()) return explicitKey.trim();
+  if (!ctx.messageId) return null;
+  if (!ctx.operationCounters) ctx.operationCounters = {};
+  const seq = (ctx.operationCounters[operation] ?? 0) + 1;
+  ctx.operationCounters[operation] = seq;
+  const prefix =
+    operation === "order.create"
+      ? "ord"
+      : operation === "payment.record"
+        ? "pay"
+        : operation === "order.correct"
+          ? "cor"
+          : "ret";
+  const digest = createHash("sha256")
+    .update(`${ctx.shop.id}|${ctx.messageId}|${operation}|${seq}`)
+    .digest("hex")
+    .slice(0, 32);
+  return `${prefix}-${digest}`;
 }
 
 export const CustomerSearchSchema = z.object({
@@ -399,27 +425,14 @@ export async function execOrderCreate(
   }
 
   try {
-    if (!args.idempotencyKey && !ctx.messageId) {
+    const orderIdemKey = deriveMessageScopedKey(ctx, "order.create", args.idempotencyKey);
+    if (!orderIdemKey) {
       return {
         tool: "order.create",
         status: "error",
         summary: "A persistent messageId or explicit idempotencyKey is required for atomic order creation.",
       };
     }
-    const orderIdemKey =
-      args.idempotencyKey ||
-      `ord-${createHash("sha256")
-        .update(
-          [
-            ctx.shop.id,
-            ctx.messageId,
-            customer.id,
-            ...resolvedItems.map((i) => `${i.productId}:${i.quantity}`),
-            args.paymentAmount,
-          ].join("|")
-        )
-        .digest("hex")
-        .slice(0, 32)}`;
     const txResult = await createOrderTransaction({
       shopId: ctx.shop.id,
       customerId: customer.id,
@@ -432,35 +445,39 @@ export async function execOrderCreate(
       idempotencyKey: orderIdemKey,
     });
 
-    await logActivity(ctx.shop.id, {
-      actorUserId: ctx.userId,
-      actionType: "order.create",
-      entityType: "order",
-      entityId: txResult.orderId,
-      summary: `Order ${txResult.orderNumber} for ${customer.name}: ₹${txResult.totalAmount} (paid ₹${txResult.paidAmount}, due ₹${txResult.customerOutstanding})`,
-      metadata: txResult as unknown as Record<string, unknown>,
-    });
+    let memSaved = false;
+    if (!txResult.idempotentReplay) {
+      await logActivity(ctx.shop.id, {
+        actorUserId: ctx.userId,
+        actionType: "order.create",
+        entityType: "order",
+        entityId: txResult.orderId,
+        summary: `Order ${txResult.orderNumber} for ${customer.name}: ₹${txResult.totalAmount} (paid ₹${txResult.paidAmount}, due ₹${txResult.customerOutstanding})`,
+        metadata: txResult as unknown as Record<string, unknown>,
+      });
 
-    const itemListText = txResult.items
-      .map((i) => `${i.quantity} ${i.unit} ${i.productName} (₹${i.lineTotal})`)
-      .join(", ");
+      const itemListText = txResult.items
+        .map((i) => `${i.quantity} ${i.unit} ${i.productName} (₹${i.lineTotal})`)
+        .join(", ");
 
-    const memSave = await saveCustomerMemory({
-      shopId: ctx.shop.id,
-      spaceId: ctx.shop.geniffy_space_id,
-      customerId: customer.id,
-      customerName: customer.name,
-      entityType: "order",
-      entityId: txResult.orderId,
-      summary: `Order ${txResult.orderNumber} on ${new Date().toISOString().slice(0, 10)}: ${itemListText}. Total ₹${txResult.totalAmount}, Paid ₹${txResult.paidAmount}, Outstanding ₹${txResult.customerOutstanding}.`,
-    });
-    if (memSave.saved) ctx.onMemorySaved?.();
+      const memSave = await saveCustomerMemory({
+        shopId: ctx.shop.id,
+        spaceId: ctx.shop.geniffy_space_id,
+        customerId: customer.id,
+        customerName: customer.name,
+        entityType: "order",
+        entityId: txResult.orderId,
+        summary: `Order ${txResult.orderNumber} on ${new Date().toISOString().slice(0, 10)}: ${itemListText}. Total ₹${txResult.totalAmount}, Paid ₹${txResult.paidAmount}, Outstanding ₹${txResult.customerOutstanding}.`,
+      });
+      memSaved = memSave.saved;
+      if (memSaved) ctx.onMemorySaved?.();
+    }
 
     return {
       tool: "order.create",
       status: "success",
       summary: `Order ${txResult.orderNumber} & Invoice ${txResult.invoiceNumber} created for ${customer.name}. Total ₹${txResult.totalAmount}, Paid ₹${txResult.paidAmount}. Customer outstanding: ₹${txResult.customerOutstanding}.`,
-      data: { ...txResult, customerName: customer.name, geniffySaved: memSave.saved },
+      data: { ...txResult, customerName: customer.name, geniffySaved: memSaved },
     };
   } catch (err) {
     if (err instanceof DhandlyError) {
@@ -587,24 +604,26 @@ export async function execOrderRepeat(
     idempotencyKey: args.idempotencyKey,
   });
 
-  await logActivity(ctx.shop.id, {
-    actorUserId: ctx.userId,
-    actionType: "order.repeat",
-    entityType: "order",
-    entityId: txResult.orderId,
-    summary: `Repeated order for ${customer.name} (${txResult.orderNumber}): ₹${txResult.totalAmount}`,
-  });
+  if (!txResult.idempotentReplay) {
+    await logActivity(ctx.shop.id, {
+      actorUserId: ctx.userId,
+      actionType: "order.repeat",
+      entityType: "order",
+      entityId: txResult.orderId,
+      summary: `Repeated order for ${customer.name} (${txResult.orderNumber}): ₹${txResult.totalAmount}`,
+    });
 
-  const memSave = await saveCustomerMemory({
-    shopId: ctx.shop.id,
-    spaceId: ctx.shop.geniffy_space_id,
-    customerId: customer.id,
-    customerName: customer.name,
-    entityType: "order",
-    entityId: txResult.orderId,
-    summary: `Repeat order ${txResult.orderNumber}: ${draftItems.map((i) => `${i.quantity} ${i.unit} ${i.productName}`).join(", ")}. Total ₹${txResult.totalAmount}, Paid ₹${txResult.paidAmount}, Outstanding ₹${txResult.customerOutstanding}.`,
-  });
-  if (memSave.saved) ctx.onMemorySaved?.();
+    const memSave = await saveCustomerMemory({
+      shopId: ctx.shop.id,
+      spaceId: ctx.shop.geniffy_space_id,
+      customerId: customer.id,
+      customerName: customer.name,
+      entityType: "order",
+      entityId: txResult.orderId,
+      summary: `Repeat order ${txResult.orderNumber}: ${draftItems.map((i) => `${i.quantity} ${i.unit} ${i.productName}`).join(", ")}. Total ₹${txResult.totalAmount}, Paid ₹${txResult.paidAmount}, Outstanding ₹${txResult.customerOutstanding}.`,
+    });
+    if (memSave.saved) ctx.onMemorySaved?.();
+  }
 
   return {
     tool: "order.repeat",
@@ -650,19 +669,14 @@ export async function execPaymentRecord(
     };
   }
 
-  if (!args.idempotencyKey && !ctx.messageId) {
+  const paymentIdemKey = deriveMessageScopedKey(ctx, "payment.record", args.idempotencyKey);
+  if (!paymentIdemKey) {
     return {
       tool: "payment.record",
       status: "error",
       summary: "A persistent messageId or explicit idempotencyKey is required for atomic payment recording.",
     };
   }
-  const paymentIdemKey =
-    args.idempotencyKey ||
-    `pay-${createHash("sha256")
-      .update([ctx.shop.id, ctx.messageId, customer.id, args.amount, args.method].join("|"))
-      .digest("hex")
-      .slice(0, 32)}`;
 
   const res = await recordPayment({
     shopId: ctx.shop.id,
@@ -673,23 +687,27 @@ export async function execPaymentRecord(
     idempotencyKey: paymentIdemKey,
   });
 
-  await logActivity(ctx.shop.id, {
-    actorUserId: ctx.userId,
-    actionType: "payment.record",
-    entityType: "payment",
-    entityId: res.payment.id,
-    summary: `Recorded ₹${res.payment.amount} (${res.payment.method}) from ${customer.name}. Remaining due: ₹${res.customerOutstanding}`,
-  });
+  let correctedCount = 0;
+  if (!res.idempotentReplay) {
+    await logActivity(ctx.shop.id, {
+      actorUserId: ctx.userId,
+      actionType: "payment.record",
+      entityType: "payment",
+      entityId: res.payment.id,
+      summary: `Recorded ₹${res.payment.amount} (${res.payment.method}) from ${customer.name}. Remaining due: ₹${res.customerOutstanding}`,
+    });
 
-  const corr = await correctCustomerPaymentMemory({
-    shopId: ctx.shop.id,
-    spaceId: ctx.shop.geniffy_space_id,
-    customerId: customer.id,
-    customerName: customer.name,
-    updatedStatement: `Payment of ₹${res.payment.amount} (${res.payment.method}) recorded on ${new Date().toISOString().slice(0, 10)}. Remaining outstanding balance is now ₹${res.customerOutstanding}.`,
-  });
-  if (corr.correctedCount > 0) ctx.onMemoryCorrected?.();
-  if (corr.savedNew) ctx.onMemorySaved?.();
+    const corr = await correctCustomerPaymentMemory({
+      shopId: ctx.shop.id,
+      spaceId: ctx.shop.geniffy_space_id,
+      customerId: customer.id,
+      customerName: customer.name,
+      updatedStatement: `Payment of ₹${res.payment.amount} (${res.payment.method}) recorded on ${new Date().toISOString().slice(0, 10)}. Remaining outstanding balance is now ₹${res.customerOutstanding}.`,
+    });
+    correctedCount = corr.correctedCount;
+    if (corr.correctedCount > 0) ctx.onMemoryCorrected?.();
+    if (corr.savedNew) ctx.onMemorySaved?.();
+  }
 
   return {
     tool: "payment.record",
@@ -699,7 +717,7 @@ export async function execPaymentRecord(
       payment: res.payment,
       customerName: customer.name,
       customerOutstanding: res.customerOutstanding,
-      geniffyCorrected: corr.correctedCount,
+      geniffyCorrected: correctedCount,
     },
   };
 }
@@ -982,19 +1000,14 @@ export async function execOrderCorrect(
   }
 
   try {
-    if (!args.idempotencyKey && !ctx.messageId) {
+    const corrIdemKey = deriveMessageScopedKey(ctx, "order.correct", args.idempotencyKey);
+    if (!corrIdemKey) {
       return {
         tool: "order.correct",
         status: "error",
         summary: "A persistent messageId or explicit idempotencyKey is required for atomic order correction.",
       };
     }
-    const corrIdemKey =
-      args.idempotencyKey ||
-      `cor-${createHash("sha256")
-        .update([ctx.shop.id, ctx.messageId, targetOrder.id, prodRes.match.id, args.newQuantity].join("|"))
-        .digest("hex")
-        .slice(0, 32)}`;
     const result = await correctOrderItemQuantity({
       shopId: ctx.shop.id,
       orderId: targetOrder.id,
@@ -1004,13 +1017,15 @@ export async function execOrderCorrect(
       idempotencyKey: corrIdemKey,
     });
 
-    await logActivity(ctx.shop.id, {
-      actorUserId: ctx.userId,
-      actionType: "order.correct",
-      entityType: "order",
-      entityId: result.orderId,
-      summary: `Corrected ${result.orderNumber} (${result.productName}: ${result.oldQuantity} -> ${result.newQuantity}). New total ₹${result.newTotal}, customer outstanding ₹${result.customerOutstanding}.`,
-    });
+    if (!result.idempotentReplay) {
+      await logActivity(ctx.shop.id, {
+        actorUserId: ctx.userId,
+        actionType: "order.correct",
+        entityType: "order",
+        entityId: result.orderId,
+        summary: `Corrected ${result.orderNumber} (${result.productName}: ${result.oldQuantity} -> ${result.newQuantity}). New total ₹${result.newTotal}, customer outstanding ₹${result.customerOutstanding}.`,
+      });
+    }
 
     return {
       tool: "order.correct",
@@ -1129,28 +1144,14 @@ export async function execReturnCreate(
 
     const settlementType =
       args.refundMode === "cash_refund" ? "cash" : "advance";
-    if (!args.idempotencyKey && !ctx.messageId) {
+    const stableIdempotencyKey = deriveMessageScopedKey(ctx, "return.create", args.idempotencyKey);
+    if (!stableIdempotencyKey) {
       return {
         tool: "return.create",
         status: "error",
         summary: "A persistent messageId or explicit idempotencyKey is required for atomic product returns.",
       };
     }
-    const stableIdempotencyKey =
-      args.idempotencyKey ||
-      `ret-${createHash("sha256")
-        .update(
-          [
-            ctx.shop.id,
-            ctx.messageId,
-            targetInv.id,
-            prodRes.match.id,
-            args.quantity,
-            settlementType,
-          ].join("|")
-        )
-        .digest("hex")
-        .slice(0, 32)}`;
     const retRes = await createProductReturn({
       shopId: ctx.shop.id,
       invoiceId: targetInv.id,
