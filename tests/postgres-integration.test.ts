@@ -458,11 +458,13 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
     expect(Number(prodRow.rows[0].stock_qty)).toBe(50);
   });
 
-  it("10. 0012_harden_schema_readiness_signatures: exact RPC signature & privilege checks", async () => {
+  it("10. 0012 & 0013: exact RPC catalog OID signature, SECURITY DEFINER & privilege checks", async () => {
     const m11 = fs.readFileSync(path.join(process.cwd(), "supabase/migrations/0011_schema_readiness_check.sql"), "utf8");
     const m12 = fs.readFileSync(path.join(process.cwd(), "supabase/migrations/0012_harden_schema_readiness_signatures.sql"), "utf8");
+    const m13 = fs.readFileSync(path.join(process.cwd(), "supabase/migrations/0013_harden_schema_readiness_catalog_oids.sql"), "utf8");
     await pg.exec(m11);
     await pg.exec(m12);
+    await pg.exec(m13);
 
     const res = await pg.query<{
       r: { ready: boolean; missingTables: string[]; missingViews: string[]; missingColumns: string[]; missingRpcs: string[] };
