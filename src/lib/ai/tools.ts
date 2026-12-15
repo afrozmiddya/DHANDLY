@@ -141,6 +141,7 @@ export const OrderCorrectSchema = z.object({
   productNameOrId: z.string().min(1),
   newQuantity: z.number().positive(),
   reason: z.string().optional(),
+  idempotencyKey: z.string().optional(),
 });
 
 export const ReturnCreateSchema = z.object({
@@ -398,22 +399,27 @@ export async function execOrderCreate(
   }
 
   try {
+    if (!args.idempotencyKey && !ctx.messageId) {
+      return {
+        tool: "order.create",
+        status: "error",
+        summary: "A persistent messageId or explicit idempotencyKey is required for atomic order creation.",
+      };
+    }
     const orderIdemKey =
       args.idempotencyKey ||
-      (ctx.messageId
-        ? `ord-${createHash("sha256")
-            .update(
-              [
-                ctx.shop.id,
-                ctx.messageId,
-                customer.id,
-                ...resolvedItems.map((i) => `${i.productId}:${i.quantity}`),
-                args.paymentAmount,
-              ].join("|")
-            )
-            .digest("hex")
-            .slice(0, 32)}`
-        : undefined);
+      `ord-${createHash("sha256")
+        .update(
+          [
+            ctx.shop.id,
+            ctx.messageId,
+            customer.id,
+            ...resolvedItems.map((i) => `${i.productId}:${i.quantity}`),
+            args.paymentAmount,
+          ].join("|")
+        )
+        .digest("hex")
+        .slice(0, 32)}`;
     const txResult = await createOrderTransaction({
       shopId: ctx.shop.id,
       customerId: customer.id,
@@ -644,14 +650,19 @@ export async function execPaymentRecord(
     };
   }
 
+  if (!args.idempotencyKey && !ctx.messageId) {
+    return {
+      tool: "payment.record",
+      status: "error",
+      summary: "A persistent messageId or explicit idempotencyKey is required for atomic payment recording.",
+    };
+  }
   const paymentIdemKey =
     args.idempotencyKey ||
-    (ctx.messageId
-      ? `pay-${createHash("sha256")
-          .update([ctx.shop.id, ctx.messageId, customer.id, args.amount, args.method].join("|"))
-          .digest("hex")
-          .slice(0, 32)}`
-      : undefined);
+    `pay-${createHash("sha256")
+      .update([ctx.shop.id, ctx.messageId, customer.id, args.amount, args.method].join("|"))
+      .digest("hex")
+      .slice(0, 32)}`;
 
   const res = await recordPayment({
     shopId: ctx.shop.id,
@@ -971,12 +982,26 @@ export async function execOrderCorrect(
   }
 
   try {
+    if (!args.idempotencyKey && !ctx.messageId) {
+      return {
+        tool: "order.correct",
+        status: "error",
+        summary: "A persistent messageId or explicit idempotencyKey is required for atomic order correction.",
+      };
+    }
+    const corrIdemKey =
+      args.idempotencyKey ||
+      `cor-${createHash("sha256")
+        .update([ctx.shop.id, ctx.messageId, targetOrder.id, prodRes.match.id, args.newQuantity].join("|"))
+        .digest("hex")
+        .slice(0, 32)}`;
     const result = await correctOrderItemQuantity({
       shopId: ctx.shop.id,
       orderId: targetOrder.id,
       productId: prodRes.match.id,
       newQuantity: args.newQuantity,
       reason: args.reason,
+      idempotencyKey: corrIdemKey,
     });
 
     await logActivity(ctx.shop.id, {

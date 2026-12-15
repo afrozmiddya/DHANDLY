@@ -418,6 +418,9 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
   if (input.paymentAmount !== undefined && input.paymentAmount < 0) {
     throw new DhandlyError("Payment amount cannot be negative", "VALIDATION");
   }
+  if (!input.idempotencyKey || !input.idempotencyKey.trim()) {
+    throw new DhandlyError("Idempotency key is required for order creation", "VALIDATION");
+  }
 
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(input.shopId);
@@ -710,6 +713,9 @@ export async function recordPayment(input: {
   if (input.amount <= 0) {
     throw new DhandlyError("Payment amount must be greater than zero", "VALIDATION");
   }
+  if (!input.idempotencyKey || !input.idempotencyKey.trim()) {
+    throw new DhandlyError("Idempotency key is required for payment recording", "VALIDATION");
+  }
 
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(input.shopId);
@@ -849,13 +855,20 @@ export async function correctOrderItemQuantity(input: {
   productId: string;
   newQuantity: number;
   reason?: string;
+  idempotencyKey?: string;
 }): Promise<OrderCorrectionResult> {
   if (input.newQuantity <= 0) {
     throw new DhandlyError("Corrected quantity must be greater than zero", "VALIDATION");
   }
+  if (!input.idempotencyKey || !input.idempotencyKey.trim()) {
+    throw new DhandlyError("Idempotency key is required for order correction", "VALIDATION");
+  }
 
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(input.shopId);
+    if (ds.idempotencyKeys.has(input.idempotencyKey)) {
+      return ds.idempotencyKeys.get(input.idempotencyKey) as unknown as OrderCorrectionResult;
+    }
     const order = ds.orders.find((o) => o.id === input.orderId);
     if (!order) throw new DhandlyError("Order not found in shop", "NOT_FOUND");
     if (order.status === "cancelled") {
@@ -1006,7 +1019,7 @@ export async function correctOrderItemQuantity(input: {
     }
 
     const custBal = computeCustomerBalances(ds).find((b) => b.id === order.customer_id);
-    return {
+    const result: OrderCorrectionResult = {
       orderId: order.id,
       orderNumber: order.order_number,
       invoiceId: invoice?.id || null,
@@ -1020,6 +1033,8 @@ export async function correctOrderItemQuantity(input: {
       stockDelta: -qtyDelta,
       customerOutstanding: custBal?.outstanding_balance ?? 0,
     };
+    ds.idempotencyKeys.set(input.idempotencyKey, result as unknown as Record<string, unknown>);
+    return result;
   }
 
   const db = getAdmin();
@@ -1029,6 +1044,7 @@ export async function correctOrderItemQuantity(input: {
     p_product_id: input.productId,
     p_new_quantity: input.newQuantity,
     p_reason: input.reason ?? "Order quantity correction",
+    p_idempotency_key: input.idempotencyKey,
   });
   if (error) {
     if (error.message.includes("not found")) {

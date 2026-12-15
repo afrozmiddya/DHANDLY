@@ -88,7 +88,7 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
       FROM pg_proc p
       CROSS JOIN (VALUES ('anon'), ('authenticated'), ('service_role')) AS r(rolname)
       WHERE p.pronamespace = 'public'::regnamespace
-        AND p.proname IN ('record_payment_tx', 'correct_order_item_tx', 'create_product_return_tx')
+        AND p.proname IN ('create_order_tx', 'record_payment_tx', 'correct_order_item_tx', 'create_product_return_tx')
     `);
 
     for (const row of privs.rows) {
@@ -212,7 +212,7 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
     // 5 * 100 = 500 gross; -10% (50) = 450 taxable; +18% GST (81) = 531 line_total
     // Invoice: subtotal 450 - inv_disc 50 + tax 81 + charges 20 = 501 total; paid 400 + adv 100 = 500 -> partial (1 due)
     const corr = await pg.query<{ res: { oldTotal: number; newTotal: number; stockDelta: number } }>(
-      `SELECT public.correct_order_item_tx($1, $2, $3, $4, 'Fix qty 10->5') AS res`,
+      `SELECT public.correct_order_item_tx($1, $2, $3, $4, 'Fix qty 10->5', 'pg-corr-1') AS res`,
       [SHOP_A, orderId, prodId, 5]
     );
     expect(corr.rows[0].res.oldTotal).toBe(1032);
@@ -245,7 +245,7 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
 
     // Now correct 5 kg -> 4 kg: 400 gross - 40 = 360 taxable + 64.80 GST = 424.80 line_total
     // Invoice: 360 - 50 + 64.80 + 20 = 394.80 total <= 500 settled -> status becomes 'paid'!
-    await pg.query(`SELECT public.correct_order_item_tx($1, $2, $3, $4, 'Fix qty 5->4')`, [SHOP_A, orderId, prodId, 4]);
+    await pg.query(`SELECT public.correct_order_item_tx($1, $2, $3, $4, 'Fix qty 5->4', 'pg-corr-2')`, [SHOP_A, orderId, prodId, 4]);
     const invAfter = await pg.query<{ status: string; total_amount: string }>(
       `SELECT status, total_amount::text FROM public.invoices WHERE id = $1`,
       [invoiceId]
@@ -272,7 +272,7 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
     ).rejects.toThrow(/not found/i);
 
     await expect(
-      pg.query(`SELECT public.correct_order_item_tx($1, $2, $3, 1, 'Cross')`, [SHOP_A, orderBId, prodB])
+      pg.query(`SELECT public.correct_order_item_tx($1, $2, $3, 1, 'Cross', 'pg-corr-x')`, [SHOP_A, orderBId, prodB])
     ).rejects.toThrow(/not found/i);
 
     await expect(
@@ -284,7 +284,7 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
 
     // Insufficient stock on correct_order_item_tx rolls back cleanly (stock remains 8, order remains 400)
     await expect(
-      pg.query(`SELECT public.correct_order_item_tx($1, $2, $3, 25, 'Too much')`, [SHOP_B, orderBId, prodB])
+      pg.query(`SELECT public.correct_order_item_tx($1, $2, $3, 25, 'Too much', 'pg-corr-over')`, [SHOP_B, orderBId, prodB])
     ).rejects.toThrow(/Insufficient stock/i);
 
     const prodRow = await pg.query<{ stock_qty: string }>(`SELECT stock_qty::text FROM public.products WHERE id = $1`, [prodB]);

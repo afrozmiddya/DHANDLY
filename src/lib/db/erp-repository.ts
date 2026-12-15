@@ -942,6 +942,9 @@ export async function createProductReturn(input: {
   userId?: string;
 }): Promise<{ returnRecord: ProductReturn; customerOutstanding: number; customerAdvance: number }> {
   if (input.items.length === 0) throw new DhandlyError("Select at least one returned item.", "VALIDATION");
+  if (!input.idempotencyKey || !input.idempotencyKey.trim()) {
+    throw new DhandlyError("Idempotency key is required for product returns.", "VALIDATION");
+  }
 
   const { invoice, items: invItems, customer } = await getInvoiceDetail(input.shopId, input.invoiceId);
   if (invoice.status === "cancelled" || invoice.status === "void") {

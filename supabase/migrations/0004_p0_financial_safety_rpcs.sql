@@ -47,6 +47,7 @@ SET search_path = public
 AS $$
 DECLARE
   v_existing jsonb;
+  v_existing_op text;
   v_claimed boolean := false;
   v_shop_exists boolean;
   v_customer_exists boolean;
@@ -78,24 +79,29 @@ BEGIN
     RAISE EXCEPTION 'Payment amount must be greater than zero';
   END IF;
 
+  IF p_idempotency_key IS NULL OR length(trim(p_idempotency_key)) = 0 THEN
+    RAISE EXCEPTION 'Idempotency key is required for payment.record';
+  END IF;
+
   -- Serialize idempotency key at database level BEFORE any financial mutation.
-  IF p_idempotency_key IS NOT NULL AND length(trim(p_idempotency_key)) > 0 THEN
-    INSERT INTO public.idempotency_keys (shop_id, key, operation, response)
-    VALUES (p_shop_id, p_idempotency_key, 'payment.record', '{"__pending": true}'::jsonb)
-    ON CONFLICT (shop_id, key) DO NOTHING;
+  INSERT INTO public.idempotency_keys (shop_id, key, operation, response)
+  VALUES (p_shop_id, p_idempotency_key, 'payment.record', '{"__pending": true}'::jsonb)
+  ON CONFLICT (shop_id, key) DO NOTHING;
 
-    IF FOUND THEN
-      v_claimed := true;
-    ELSE
-      SELECT response INTO v_existing
-      FROM public.idempotency_keys
-      WHERE shop_id = p_shop_id AND key = p_idempotency_key;
+  IF FOUND THEN
+    v_claimed := true;
+  ELSE
+    SELECT operation, response INTO v_existing_op, v_existing
+    FROM public.idempotency_keys
+    WHERE shop_id = p_shop_id AND key = p_idempotency_key;
 
-      IF v_existing IS NOT NULL AND COALESCE((v_existing->>'__pending')::boolean, false) = false THEN
-        RETURN v_existing;
-      END IF;
-      RAISE EXCEPTION 'Concurrent duplicate payment request in progress for key %', p_idempotency_key;
+    IF v_existing_op IS DISTINCT FROM 'payment.record' THEN
+      RAISE EXCEPTION 'Idempotency key % already used for operation %', p_idempotency_key, v_existing_op;
     END IF;
+    IF v_existing IS NOT NULL AND COALESCE((v_existing->>'__pending')::boolean, false) = false THEN
+      RETURN v_existing;
+    END IF;
+    RAISE EXCEPTION 'Concurrent duplicate payment request in progress for key %', p_idempotency_key;
   END IF;
 
   SELECT EXISTS(
@@ -209,12 +215,15 @@ $$;
 -- ----------------------------------------------------------------------------
 -- 2. Atomic Order Item Quantity Correction (Full Tax / Discount / Charges Math)
 -- ----------------------------------------------------------------------------
+DROP FUNCTION IF EXISTS public.correct_order_item_tx(uuid, uuid, uuid, numeric, text);
+
 CREATE OR REPLACE FUNCTION public.correct_order_item_tx(
   p_shop_id uuid,
   p_order_id uuid,
   p_product_id uuid,
   p_new_quantity numeric,
-  p_reason text DEFAULT 'Order quantity correction'
+  p_reason text DEFAULT 'Order quantity correction',
+  p_idempotency_key text DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -222,6 +231,9 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
+  v_existing jsonb;
+  v_existing_op text;
+  v_claimed boolean := false;
   v_shop_exists boolean;
   v_order record;
   v_item record;
@@ -263,6 +275,30 @@ BEGIN
 
   IF p_new_quantity IS NULL OR p_new_quantity <= 0 THEN
     RAISE EXCEPTION 'Corrected quantity must be greater than zero';
+  END IF;
+
+  IF p_idempotency_key IS NULL OR length(trim(p_idempotency_key)) = 0 THEN
+    RAISE EXCEPTION 'Idempotency key is required for order.correct';
+  END IF;
+
+  INSERT INTO public.idempotency_keys (shop_id, key, operation, response)
+  VALUES (p_shop_id, p_idempotency_key, 'order.correct', '{"__pending": true}'::jsonb)
+  ON CONFLICT (shop_id, key) DO NOTHING;
+
+  IF FOUND THEN
+    v_claimed := true;
+  ELSE
+    SELECT operation, response INTO v_existing_op, v_existing
+    FROM public.idempotency_keys
+    WHERE shop_id = p_shop_id AND key = p_idempotency_key;
+
+    IF v_existing_op IS DISTINCT FROM 'order.correct' THEN
+      RAISE EXCEPTION 'Idempotency key % already used for operation %', p_idempotency_key, v_existing_op;
+    END IF;
+    IF v_existing IS NOT NULL AND COALESCE((v_existing->>'__pending')::boolean, false) = false THEN
+      RETURN v_existing;
+    END IF;
+    RAISE EXCEPTION 'Concurrent duplicate order correction request in progress for key %', p_idempotency_key;
   END IF;
 
   SELECT * INTO v_order
@@ -467,20 +503,32 @@ BEGIN
   FROM public.customer_balances_v
   WHERE shop_id = p_shop_id AND customer_id = v_order.customer_id;
 
-  RETURN jsonb_build_object(
-    'orderId', p_order_id,
-    'orderNumber', v_order.order_number,
-    'invoiceId', v_invoice.id,
-    'invoiceNumber', v_invoice.invoice_number,
-    'productId', p_product_id,
-    'productName', v_product.name,
-    'oldQuantity', v_item.quantity,
-    'newQuantity', p_new_quantity,
-    'oldTotal', COALESCE(v_old_inv_total, v_old_order_total),
-    'newTotal', COALESCE(v_new_inv_total, v_new_order_total),
-    'stockDelta', -v_qty_delta,
-    'customerOutstanding', COALESCE(v_outstanding, 0)
-  );
+  DECLARE
+    v_result jsonb;
+  BEGIN
+    v_result := jsonb_build_object(
+      'orderId', p_order_id,
+      'orderNumber', v_order.order_number,
+      'invoiceId', v_invoice.id,
+      'invoiceNumber', v_invoice.invoice_number,
+      'productId', p_product_id,
+      'productName', v_product.name,
+      'oldQuantity', v_item.quantity,
+      'newQuantity', p_new_quantity,
+      'oldTotal', COALESCE(v_old_inv_total, v_old_order_total),
+      'newTotal', COALESCE(v_new_inv_total, v_new_order_total),
+      'stockDelta', -v_qty_delta,
+      'customerOutstanding', COALESCE(v_outstanding, 0)
+    );
+
+    IF v_claimed THEN
+      UPDATE public.idempotency_keys
+      SET response = v_result
+      WHERE shop_id = p_shop_id AND key = p_idempotency_key;
+    END IF;
+
+    RETURN v_result;
+  END;
 END;
 $$;
 
@@ -505,6 +553,7 @@ SET search_path = public
 AS $$
 DECLARE
   v_existing jsonb;
+  v_existing_op text;
   v_claimed boolean := false;
   v_invoice record;
   v_req jsonb;
@@ -542,23 +591,28 @@ BEGIN
     RAISE EXCEPTION 'Select at least one returned item';
   END IF;
 
-  IF p_idempotency_key IS NOT NULL AND length(trim(p_idempotency_key)) > 0 THEN
-    INSERT INTO public.idempotency_keys (shop_id, key, operation, response)
-    VALUES (p_shop_id, p_idempotency_key, 'return.create', '{"__pending": true}'::jsonb)
-    ON CONFLICT (shop_id, key) DO NOTHING;
+  IF p_idempotency_key IS NULL OR length(trim(p_idempotency_key)) = 0 THEN
+    RAISE EXCEPTION 'Idempotency key is required for return.create';
+  END IF;
 
-    IF FOUND THEN
-      v_claimed := true;
-    ELSE
-      SELECT response INTO v_existing
-      FROM public.idempotency_keys
-      WHERE shop_id = p_shop_id AND key = p_idempotency_key;
+  INSERT INTO public.idempotency_keys (shop_id, key, operation, response)
+  VALUES (p_shop_id, p_idempotency_key, 'return.create', '{"__pending": true}'::jsonb)
+  ON CONFLICT (shop_id, key) DO NOTHING;
 
-      IF v_existing IS NOT NULL AND COALESCE((v_existing->>'__pending')::boolean, false) = false THEN
-        RETURN v_existing;
-      END IF;
-      RAISE EXCEPTION 'Concurrent duplicate return request in progress for key %', p_idempotency_key;
+  IF FOUND THEN
+    v_claimed := true;
+  ELSE
+    SELECT operation, response INTO v_existing_op, v_existing
+    FROM public.idempotency_keys
+    WHERE shop_id = p_shop_id AND key = p_idempotency_key;
+
+    IF v_existing_op IS DISTINCT FROM 'return.create' THEN
+      RAISE EXCEPTION 'Idempotency key % already used for operation %', p_idempotency_key, v_existing_op;
     END IF;
+    IF v_existing IS NOT NULL AND COALESCE((v_existing->>'__pending')::boolean, false) = false THEN
+      RETURN v_existing;
+    END IF;
+    RAISE EXCEPTION 'Concurrent duplicate return request in progress for key %', p_idempotency_key;
   END IF;
 
   -- Lock invoice row to serialize concurrent return attempts on the same invoice
@@ -711,16 +765,192 @@ END;
 $$;
 
 -- ----------------------------------------------------------------------------
--- 4. Strict Privilege Lock-down (Service Role Only)
+-- 4. Hardened Order Creation (Lock-first Required Idempotency + Operation Scope)
 -- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.create_order_tx(
+  p_shop_id uuid,
+  p_customer_id uuid,
+  p_items jsonb,
+  p_payment_amount numeric DEFAULT 0,
+  p_payment_method text DEFAULT 'cash',
+  p_delivery_date date DEFAULT CURRENT_DATE,
+  p_notes text DEFAULT NULL,
+  p_source text DEFAULT 'chat',
+  p_idempotency_key text DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_existing jsonb;
+  v_existing_op text;
+  v_claimed boolean := false;
+  v_order_id uuid;
+  v_invoice_id uuid;
+  v_payment_id uuid;
+  v_order_number text;
+  v_invoice_number text;
+  v_subtotal numeric(12, 2) := 0.00;
+  v_item jsonb;
+  v_product record;
+  v_qty numeric(12, 3);
+  v_line_total numeric(12, 2);
+  v_new_stock numeric(12, 3);
+  v_invoice_status text;
+  v_result jsonb;
+BEGIN
+  IF p_shop_id IS NULL OR p_customer_id IS NULL THEN
+    RAISE EXCEPTION 'Shop ID and Customer ID are required';
+  END IF;
+
+  IF auth.uid() IS NOT NULL AND NOT public.is_shop_member(p_shop_id) THEN
+    RAISE EXCEPTION 'Unauthorized shop access';
+  END IF;
+
+  IF p_idempotency_key IS NULL OR length(trim(p_idempotency_key)) = 0 THEN
+    RAISE EXCEPTION 'Idempotency key is required for order.create';
+  END IF;
+
+  INSERT INTO public.idempotency_keys (shop_id, key, operation, response)
+  VALUES (p_shop_id, p_idempotency_key, 'order.create', '{"__pending": true}'::jsonb)
+  ON CONFLICT (shop_id, key) DO NOTHING;
+
+  IF FOUND THEN
+    v_claimed := true;
+  ELSE
+    SELECT operation, response INTO v_existing_op, v_existing
+    FROM public.idempotency_keys
+    WHERE shop_id = p_shop_id AND key = p_idempotency_key;
+
+    IF v_existing_op IS DISTINCT FROM 'order.create' THEN
+      RAISE EXCEPTION 'Idempotency key % already used for operation %', p_idempotency_key, v_existing_op;
+    END IF;
+    IF v_existing IS NOT NULL AND COALESCE((v_existing->>'__pending')::boolean, false) = false THEN
+      RETURN v_existing;
+    END IF;
+    RAISE EXCEPTION 'Concurrent duplicate order request in progress for key %', p_idempotency_key;
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM public.customers WHERE id = p_customer_id AND shop_id = p_shop_id) THEN
+    RAISE EXCEPTION 'Customer not found in shop';
+  END IF;
+
+  v_order_number := 'ORD-' || to_char(now(), 'YYYYMMDD') || '-' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 6);
+  v_invoice_number := 'INV-' || to_char(now(), 'YYYYMMDD') || '-' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 6);
+
+  INSERT INTO public.orders (shop_id, customer_id, order_number, status, delivery_status, delivery_date, notes, source)
+  VALUES (p_shop_id, p_customer_id, v_order_number, 'confirmed', 'scheduled', COALESCE(p_delivery_date, CURRENT_DATE), p_notes, p_source)
+  RETURNING id INTO v_order_id;
+
+  INSERT INTO public.invoices (shop_id, customer_id, order_id, invoice_number, status, due_date)
+  VALUES (p_shop_id, p_customer_id, v_order_id, v_invoice_number, 'unpaid', COALESCE(p_delivery_date, CURRENT_DATE))
+  RETURNING id INTO v_invoice_id;
+
+  FOR v_item IN SELECT * FROM jsonb_array_elements(p_items)
+  LOOP
+    v_qty := (v_item->>'quantity')::numeric(12, 3);
+    IF v_qty <= 0 THEN
+      RAISE EXCEPTION 'Item quantity must be positive';
+    END IF;
+
+    SELECT * INTO v_product
+    FROM public.products
+    WHERE id = (v_item->>'product_id')::uuid AND shop_id = p_shop_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Product % not found in shop', COALESCE(v_item->>'product_id', '<NULL>');
+    END IF;
+
+    IF v_product.stock_qty < v_qty THEN
+      RAISE EXCEPTION 'Insufficient stock for % (available: %, requested: %)', v_product.name, v_product.stock_qty, v_qty;
+    END IF;
+
+    v_line_total := round(v_qty * v_product.price, 2);
+    v_subtotal := v_subtotal + v_line_total;
+    v_new_stock := v_product.stock_qty - v_qty;
+
+    INSERT INTO public.order_items (shop_id, order_id, product_id, product_name, unit, quantity, unit_price, line_total)
+    VALUES (p_shop_id, v_order_id, v_product.id, v_product.name, v_product.unit, v_qty, v_product.price, v_line_total);
+
+    INSERT INTO public.invoice_items (shop_id, invoice_id, product_id, description, unit, quantity, unit_price, line_total)
+    VALUES (p_shop_id, v_invoice_id, v_product.id, v_product.name, v_product.unit, v_qty, v_product.price, v_line_total);
+
+    UPDATE public.products SET stock_qty = v_new_stock, updated_at = now() WHERE id = v_product.id;
+
+    INSERT INTO public.stock_movements (shop_id, product_id, movement_type, quantity_delta, balance_after, reference_type, reference_id, notes)
+    VALUES (p_shop_id, v_product.id, 'sale', -v_qty, v_new_stock, 'order', v_order_id, 'Order ' || v_order_number);
+  END LOOP;
+
+  UPDATE public.orders
+  SET subtotal = v_subtotal, total_amount = v_subtotal, updated_at = now()
+  WHERE id = v_order_id;
+
+  IF COALESCE(p_payment_amount, 0) > v_subtotal THEN
+    RAISE EXCEPTION 'Payment amount (%) exceeds order total (%)', p_payment_amount, v_subtotal;
+  END IF;
+
+  IF COALESCE(p_payment_amount, 0) <= 0 THEN
+    v_invoice_status := 'unpaid';
+  ELSIF p_payment_amount >= v_subtotal THEN
+    v_invoice_status := 'paid';
+  ELSE
+    v_invoice_status := 'partial';
+  END IF;
+
+  UPDATE public.invoices
+  SET subtotal = v_subtotal,
+      total_amount = v_subtotal,
+      paid_amount = COALESCE(p_payment_amount, 0),
+      status = v_invoice_status,
+      updated_at = now()
+  WHERE id = v_invoice_id;
+
+  IF COALESCE(p_payment_amount, 0) > 0 THEN
+    INSERT INTO public.payments (shop_id, customer_id, invoice_id, order_id, amount, method, notes)
+    VALUES (p_shop_id, p_customer_id, v_invoice_id, v_order_id, p_payment_amount, COALESCE(p_payment_method, 'cash'), 'Payment with order ' || v_order_number)
+    RETURNING id INTO v_payment_id;
+  END IF;
+
+  v_result := jsonb_build_object(
+    'order_id', v_order_id,
+    'order_number', v_order_number,
+    'invoice_id', v_invoice_id,
+    'invoice_number', v_invoice_number,
+    'payment_id', v_payment_id,
+    'total_amount', v_subtotal,
+    'paid_amount', COALESCE(p_payment_amount, 0),
+    'invoice_status', v_invoice_status
+  );
+
+  IF v_claimed THEN
+    UPDATE public.idempotency_keys
+    SET response = v_result
+    WHERE shop_id = p_shop_id AND key = p_idempotency_key;
+  END IF;
+
+  RETURN v_result;
+END;
+$$;
+
+-- ----------------------------------------------------------------------------
+-- 5. Strict Privilege Lock-down (Service Role Only)
+-- ----------------------------------------------------------------------------
+REVOKE ALL ON FUNCTION public.create_order_tx(uuid, uuid, jsonb, numeric, text, date, text, text, text)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.create_order_tx(uuid, uuid, jsonb, numeric, text, date, text, text, text)
+  TO service_role;
+
 REVOKE ALL ON FUNCTION public.record_payment_tx(uuid, uuid, numeric, text, uuid, text, text)
   FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.record_payment_tx(uuid, uuid, numeric, text, uuid, text, text)
   TO service_role;
 
-REVOKE ALL ON FUNCTION public.correct_order_item_tx(uuid, uuid, uuid, numeric, text)
+REVOKE ALL ON FUNCTION public.correct_order_item_tx(uuid, uuid, uuid, numeric, text, text)
   FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.correct_order_item_tx(uuid, uuid, uuid, numeric, text)
+GRANT EXECUTE ON FUNCTION public.correct_order_item_tx(uuid, uuid, uuid, numeric, text, text)
   TO service_role;
 
 REVOKE ALL ON FUNCTION public.create_product_return_tx(uuid, uuid, jsonb, text, boolean, text, text, text, uuid)

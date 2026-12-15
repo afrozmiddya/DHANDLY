@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireShopContext } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
-import { listCustomers, listPayments, logActivity, recordPayment } from "@/lib/db/repository";
+import { DhandlyError, listCustomers, listPayments, logActivity, recordPayment } from "@/lib/db/repository";
 import { correctCustomerPaymentMemory } from "@/lib/geniffy/memory";
 
 const RecordPaymentSchema = z.object({
@@ -28,9 +28,14 @@ export async function POST(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
     const body = RecordPaymentSchema.parse(await req.json());
+    const idempotencyKey = body.idempotencyKey || req.headers.get("x-idempotency-key") || "";
+    if (!idempotencyKey.trim()) {
+      throw new DhandlyError("idempotencyKey is required for payment recording", "VALIDATION");
+    }
     const result = await recordPayment({
       shopId: ctx.shop.id,
       ...body,
+      idempotencyKey,
     });
 
     const customers = await listCustomers(ctx.shop.id);

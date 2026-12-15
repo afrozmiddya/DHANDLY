@@ -3,7 +3,7 @@ import { z } from "zod";
 import { requireShopContext } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
 import { createProductReturn, listReturns } from "@/lib/db/erp-repository";
-import { logActivity } from "@/lib/db/repository";
+import { DhandlyError, logActivity } from "@/lib/db/repository";
 
 const CreateReturnSchema = z.object({
   invoiceId: z.string().min(1),
@@ -37,9 +37,14 @@ export async function POST(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
     const body = CreateReturnSchema.parse(await req.json());
+    const idempotencyKey = body.idempotencyKey || req.headers.get("x-idempotency-key") || "";
+    if (!idempotencyKey.trim()) {
+      throw new DhandlyError("idempotencyKey is required for product returns", "VALIDATION");
+    }
     const result = await createProductReturn({
       shopId: ctx.shop.id,
       ...body,
+      idempotencyKey,
       userId: ctx.userId,
     });
     await logActivity(ctx.shop.id, {

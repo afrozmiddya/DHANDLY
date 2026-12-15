@@ -3,10 +3,13 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  appendChatMessage,
   correctOrderItemQuantity,
   createCustomer,
   createOrderTransaction,
   createProduct,
+  getOrCreateConversation,
+  listChatMessages,
   listCustomers,
   listInvoices,
   listOrders,
@@ -14,6 +17,8 @@ import {
   listProducts,
   recordPayment,
 } from "@/lib/db/repository";
+import { POST as chatPost } from "@/app/api/chat/route";
+import { NextRequest } from "next/server";
 import { createStandaloneInvoice, listCustomerLedger, listReturns } from "@/lib/db/erp-repository";
 import {
   execOrderCorrect,
@@ -66,6 +71,7 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
       customerId: cust.id,
       items: [{ productId: prod.id, quantity: 5 }],
       paymentAmount: 0,
+      idempotencyKey: "p0-setup-ord-1",
     });
 
     for (const msg of [undefined, "", "   "]) {
@@ -107,6 +113,7 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
       customerId: rahulDas.id,
       items: [{ productId: prod.id, quantity: 2 }],
       paymentAmount: 0,
+      idempotencyKey: "p0-setup-ord-2",
     });
 
     // Even if LLM passes rahulDas.id directly, user only said "Rahul" -> MUST reject
@@ -134,6 +141,7 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
       customerId: cust.id,
       items: [{ productId: prod.id, quantity: 5 }],
       paymentAmount: 0,
+      idempotencyKey: "p0-setup-ord-3",
     });
 
     // Prompt has invoice number ending in 500, date 2026-12-14, and 5 litres, but NO payment amount
@@ -169,6 +177,7 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
       customerId: cust.id,
       items: [{ productId: prod.id, quantity: 11 }],
       paymentAmount: 0,
+      idempotencyKey: "p0-setup-ord-4",
     });
 
     const badPrompts = [
@@ -200,6 +209,7 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
       customerId: cust.id,
       items: [{ productId: prod.id, quantity: 10 }],
       paymentAmount: 0,
+      idempotencyKey: "p0-setup-ord-5",
     });
 
     const res = await execOrderCorrect(
@@ -223,12 +233,14 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
       customerId: cust.id,
       items: [{ productId: prod.id, quantity: 5 }],
       paymentAmount: 0,
+      idempotencyKey: "p0-setup-ord-6",
     });
     await createOrderTransaction({
       shopId: TEST_SHOP.id,
       customerId: cust.id,
       items: [{ productId: prod.id, quantity: 3 }],
       paymentAmount: 0,
+      idempotencyKey: "p0-setup-ord-7",
     });
 
     const noIntent = await execReturnCreate(
@@ -261,6 +273,7 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
       customerId: cust.id,
       items: [{ productId: prod.id, quantity: 2 }],
       paymentAmount: 0,
+      idempotencyKey: "p0-setup-ord-8",
     });
 
     const first = await execReturnCreate(
@@ -286,6 +299,7 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
       customerId: cust.id,
       items: [{ productId: prod.id, quantity: 5 }],
       paymentAmount: 0,
+      idempotencyKey: "p0-setup-ord-9",
     });
 
     const idemKey = "pay-idem-100";
@@ -309,10 +323,11 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
       customerId: cust.id,
       items: [{ productId: prod.id, quantity: 5 }], // 7 left in stock
       paymentAmount: 0,
+      idempotencyKey: "p0-setup-ord-10",
     });
 
     await expect(
-      recordPayment({ shopId: TEST_SHOP.id, customerId: cust.id, amount: -50 })
+      recordPayment({ shopId: TEST_SHOP.id, customerId: cust.id, amount: -50, idempotencyKey: "p0-neg-pay" })
     ).rejects.toThrow();
     expect(await listPayments(TEST_SHOP.id)).toHaveLength(0);
 
@@ -323,6 +338,7 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
         orderId: order.orderId,
         productId: prod.id,
         newQuantity: 20,
+        idempotencyKey: "p0-corr-15",
       })
     ).rejects.toThrow(/Insufficient stock/);
 
@@ -362,10 +378,11 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
       customerId: custB.id,
       items: [{ productId: prodB.id, quantity: 2 }],
       paymentAmount: 0,
+      idempotencyKey: "p0-setup-ord-11",
     });
 
     await expect(
-      recordPayment({ shopId: TEST_SHOP.id, customerId: custB.id, amount: 500 })
+      recordPayment({ shopId: TEST_SHOP.id, customerId: custB.id, amount: 500, idempotencyKey: "p0-cross-pay" })
     ).rejects.toThrow(/not found/i);
 
     await expect(
@@ -374,6 +391,7 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
         orderId: ordB.orderId,
         productId: prodB.id,
         newQuantity: 1,
+        idempotencyKey: "p0-corr-16",
       })
     ).rejects.toThrow(/not found/i);
 
@@ -392,6 +410,7 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
       customerId: cust.id,
       items: [{ productId: prod.id, quantity: 10 }], // subtotal 1000
       paymentAmount: 0,
+      idempotencyKey: "p0-setup-ord-12",
     });
 
     // Simulate 10% tax (100), discount (50), additional_charges (20) => total 1070
@@ -412,6 +431,7 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
       orderId: order.orderId,
       productId: prod.id,
       newQuantity: 5,
+      idempotencyKey: "p0-corr-17",
     });
 
     expect(res.oldTotal).toBe(1070);
@@ -514,51 +534,52 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
       customerId: cust.id,
       items: [{ productId: prod.id, quantity: 10 }],
       paymentAmount: 0,
+      idempotencyKey: "p0-setup-ord-13",
     });
 
     // Owed amount (200) must be rejected; received amount (500) must succeed
     const owedAttempt = await execPaymentRecord(
-      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Rahul Verma paid ₹500 but still owes ₹200." },
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: randomUUID(), userMessage: "Rahul Verma paid ₹500 but still owes ₹200." },
       { customerNameOrId: cust.id, amount: 200, method: "cash" }
     );
     expect(owedAttempt.status).toBe("needs_clarification");
 
     const paid500 = await execPaymentRecord(
-      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Rahul Verma paid ₹500 but still owes ₹200." },
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: randomUUID(), userMessage: "Rahul Verma paid ₹500 but still owes ₹200." },
       { customerNameOrId: cust.id, amount: 500, method: "cash" }
     );
     expect(paid500.status).toBe("success");
 
     // Invoice total (500) must be rejected; received amount (300) must succeed
     const invAttempt = await execPaymentRecord(
-      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Rahul Verma's invoice is ₹500; he paid ₹300." },
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: randomUUID(), userMessage: "Rahul Verma's invoice is ₹500; he paid ₹300." },
       { customerNameOrId: cust.id, amount: 500, method: "cash" }
     );
     expect(invAttempt.status).toBe("needs_clarification");
 
     const paid300 = await execPaymentRecord(
-      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Rahul Verma's invoice is ₹500; he paid ₹300." },
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: randomUUID(), userMessage: "Rahul Verma's invoice is ₹500; he paid ₹300." },
       { customerNameOrId: cust.id, amount: 300, method: "cash" }
     );
     expect(paid300.status).toBe("success");
 
     // Quantity (10 kg) must be rejected
     const qtyAttempt = await execPaymentRecord(
-      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Rahul Verma paid ₹100 for 10 kg rice." },
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: randomUUID(), userMessage: "Rahul Verma paid ₹100 for 10 kg rice." },
       { customerNameOrId: cust.id, amount: 10, method: "cash" }
     );
     expect(qtyAttempt.status).toBe("needs_clarification");
 
     // Future/speculative ("may pay ... tomorrow") must be rejected
     const futureAttempt = await execPaymentRecord(
-      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Rahul Verma may pay ₹500 tomorrow." },
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: randomUUID(), userMessage: "Rahul Verma may pay ₹500 tomorrow." },
       { customerNameOrId: cust.id, amount: 500, method: "cash" }
     );
     expect(futureAttempt.status).toBe("needs_clarification");
 
     // Mixed payment + refund must be rejected
     const refundMixed = await execPaymentRecord(
-      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Rahul Verma paid ₹500, but I refunded ₹200." },
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: randomUUID(), userMessage: "Rahul Verma paid ₹500, but I refunded ₹200." },
       { customerNameOrId: cust.id, amount: 500, method: "cash" }
     );
     expect(refundMixed.status).toBe("needs_clarification");
@@ -572,6 +593,7 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
       customerId: cust.id,
       items: [{ productId: prod.id, quantity: 3 }],
       paymentAmount: 0,
+      idempotencyKey: "p0-setup-ord-14",
     });
 
     // Missing both messageId and explicit idempotencyKey -> fails closed
@@ -616,5 +638,44 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
     expect(rOver.status).toBe("error");
     expect(rOver.summary).toContain("max returnable remaining is 1");
     expect((await listProducts(TEST_SHOP.id))[0].stock_qty).toBe(49); // 50 - 3 + 1 + 1
+  });
+
+  it("Phase 1.4.1: POST /api/chat requires messageId, appendChatMessage deduplicates retries, and missing messageId fails closed", async () => {
+    // 1. Missing messageId in POST /api/chat must be rejected with 400 (not silently generated!)
+    const reqNoId = new NextRequest("http://localhost:3000/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "Rahul ordered 2 kg Basmati Rice" }),
+    });
+    const resNoId = await chatPost(reqNoId);
+    expect(resNoId.status).toBe(400);
+
+    // 2. appendChatMessage with same messageId retried twice creates only 1 chat_messages row
+    const conv = await getOrCreateConversation(TEST_SHOP.id, TEST_SHOP.owner_id);
+    const stableMsgId = randomUUID();
+    const m1 = await appendChatMessage(TEST_SHOP.id, conv.id, "user", "Retry Buyer ordered 2 kg Rice", undefined, stableMsgId);
+    const m2 = await appendChatMessage(TEST_SHOP.id, conv.id, "user", "Retry Buyer ordered 2 kg Rice", undefined, stableMsgId);
+    expect(m1.id).toBe(stableMsgId);
+    expect(m2.id).toBe(stableMsgId);
+    const msgs = await listChatMessages(TEST_SHOP.id, conv.id);
+    expect(msgs.messages.filter((m) => m.id === stableMsgId)).toHaveLength(1);
+
+    // 3. Missing messageId and idempotencyKey fails closed for order, payment, and correction tools
+    const cust = await createCustomer(TEST_SHOP.id, { name: "NoId Buyer", phone: "9876500088" });
+    await createProduct(TEST_SHOP.id, { name: "Basmati Rice", unit: "kg", price: 120, stockQty: 20 });
+
+    const ordFail = await execOrderCreate(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "NoId Buyer ordered 2 kg Basmati Rice" },
+      { customerNameOrId: cust.id, items: [{ productNameOrId: "Basmati Rice", quantity: 2 }], paymentAmount: 0 }
+    );
+    expect(ordFail.status).toBe("error");
+    expect(ordFail.summary).toContain("messageId");
+
+    const payFail = await execPaymentRecord(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "NoId Buyer paid ₹100" },
+      { customerNameOrId: cust.id, amount: 100, method: "cash" }
+    );
+    expect(payFail.status).toBe("error");
+    expect(payFail.summary).toContain("messageId");
   });
 });

@@ -20,6 +20,7 @@ interface UiMessage {
   actions?: ExecutedAction[];
   memoryContext?: ChatTurnResponse["memoryContext"];
   pendingConfirmation?: ChatTurnResponse["pendingConfirmation"];
+  retrySubmission?: { message: string; messageId: string };
 }
 
 const QUICK_PROMPTS = [
@@ -42,6 +43,7 @@ export function ChatAssistant({
   const [loading, setLoading] = useState(false);
   const [confirmingToken, setConfirmingToken] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const confirmKeysRef = useRef<Map<string, string>>(new Map());
 
   useEffect(() => {
     fetch("/api/chat")
@@ -70,24 +72,27 @@ export function ChatAssistant({
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, loading]);
 
-  async function sendMessage(text: string) {
+  async function sendMessage(text: string, existingMessageId?: string) {
     const trimmed = text.trim();
     if (!trimmed || loading) return;
 
-    const userMsg: UiMessage = {
-      id: `user-${Date.now()}`,
-      role: "user",
-      content: trimmed,
-    };
-    setMessages((prev) => [...prev, userMsg]);
-    setInput("");
+    const messageId = existingMessageId || crypto.randomUUID();
+    if (!existingMessageId) {
+      const userMsg: UiMessage = {
+        id: messageId,
+        role: "user",
+        content: trimmed,
+      };
+      setMessages((prev) => [...prev, userMsg]);
+      setInput("");
+    }
     setLoading(true);
 
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: trimmed, conversationId }),
+        body: JSON.stringify({ message: trimmed, conversationId, messageId }),
       });
       const data = (await res.json()) as ChatTurnResponse & { error?: string };
 
@@ -98,14 +103,17 @@ export function ChatAssistant({
       if (data.conversationId) setConversationId(data.conversationId);
 
       const assistantMsg: UiMessage = {
-        id: `asst-${Date.now()}`,
+        id: `asst-${messageId}`,
         role: "assistant",
         content: data.reply,
         actions: data.actions,
         memoryContext: data.memoryContext,
         pendingConfirmation: data.pendingConfirmation,
       };
-      setMessages((prev) => [...prev, assistantMsg]);
+      setMessages((prev) => [
+        ...prev.filter((m) => m.retrySubmission?.messageId !== messageId),
+        assistantMsg,
+      ]);
 
       if (data.actions?.some((a) => a.status === "success")) {
         onDataChanged();
@@ -115,8 +123,13 @@ export function ChatAssistant({
     } catch (err) {
       const errText = err instanceof Error ? err.message : "Request failed";
       setMessages((prev) => [
-        ...prev,
-        { id: `err-${Date.now()}`, role: "assistant", content: errText },
+        ...prev.filter((m) => m.retrySubmission?.messageId !== messageId),
+        {
+          id: `err-${messageId}`,
+          role: "assistant",
+          content: errText,
+          retrySubmission: { message: trimmed, messageId },
+        },
       ]);
       onNotify(errText, "error");
     } finally {
@@ -132,6 +145,11 @@ export function ChatAssistant({
         customerId?: string;
         items?: Array<{ productId: string; quantity: number }>;
       };
+      let idemKey = confirmKeysRef.current.get(pending.token);
+      if (!idemKey) {
+        idemKey = `repeat-${crypto.randomUUID()}`;
+        confirmKeysRef.current.set(pending.token, idemKey);
+      }
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -141,7 +159,7 @@ export function ChatAssistant({
           confirmRepeatOrder: {
             customerNameOrId: payload.customerId || payload.customerName || "",
             additionalItems: [],
-            idempotencyKey: `repeat-${pending.token}-${Date.now()}`,
+            idempotencyKey: idemKey,
           },
         }),
       });
@@ -245,6 +263,19 @@ export function ChatAssistant({
               }`}
             >
               <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
+
+              {msg.retrySubmission && (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() =>
+                    sendMessage(msg.retrySubmission!.message, msg.retrySubmission!.messageId)
+                  }
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                >
+                  Retry with same ID
+                </button>
+              )}
 
               {/* Geniffy Memory Pill */}
               {msg.memoryContext && (

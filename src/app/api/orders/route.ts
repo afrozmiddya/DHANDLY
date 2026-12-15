@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireShopContext } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
-import { createOrderTransaction, listCustomers, listOrders, logActivity } from "@/lib/db/repository";
+import { createOrderTransaction, DhandlyError, listCustomers, listOrders, logActivity } from "@/lib/db/repository";
 import { saveCustomerMemory } from "@/lib/geniffy/memory";
 
 const CreateOrderSchema = z.object({
@@ -30,6 +30,10 @@ export async function POST(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
     const body = CreateOrderSchema.parse(await req.json());
+    const idempotencyKey = body.idempotencyKey || req.headers.get("x-idempotency-key") || "";
+    if (!idempotencyKey.trim()) {
+      throw new DhandlyError("idempotencyKey is required for order creation", "VALIDATION");
+    }
     const result = await createOrderTransaction({
       shopId: ctx.shop.id,
       customerId: body.customerId,
@@ -39,7 +43,7 @@ export async function POST(req: NextRequest) {
       deliveryDate: body.deliveryDate,
       notes: body.notes,
       source: "manual",
-      idempotencyKey: body.idempotencyKey,
+      idempotencyKey,
     });
 
     const customers = await listCustomers(ctx.shop.id);

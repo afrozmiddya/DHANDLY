@@ -28,7 +28,7 @@ import { DhandlyError } from "@/lib/db/repository";
 
 function getDemoCtx() {
   const ds = getOrCreateShopDataset(DEMO_SHOP_ID);
-  return { shop: ds.shop, userId: DEMO_USER_ID };
+  return { shop: ds.shop, userId: DEMO_USER_ID, messageId: crypto.randomUUID() };
 }
 
 describe("DHANDLY Core Business Operations & Safeguards", () => {
@@ -130,6 +130,7 @@ describe("DHANDLY Core Business Operations & Safeguards", () => {
       additionalItems: [{ productNameOrId: "Whole Wheat Atta", quantity: 2 }],
       confirmExecute: true,
       paymentAmount: 140,
+      idempotencyKey: "repeat-test-1",
     });
 
     expect(confirmed.status).toBe("success");

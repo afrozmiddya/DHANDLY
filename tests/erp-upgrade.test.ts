@@ -77,6 +77,7 @@ describe("DHANDLY Wholesale ERP Upgrade — Financial & Isolation Suite", () => 
       customerId: cust.id,
       amount: 1000,
       method: "upi",
+      idempotencyKey: "erp-test-pay-2",
     });
     expect(pay2.customerOutstanding).toBe(2000);
   });
@@ -102,6 +103,7 @@ describe("DHANDLY Wholesale ERP Upgrade — Financial & Isolation Suite", () => 
       restoreStock: true,
       settlementType: "advance",
       reason: "Damaged outer seal",
+      idempotencyKey: "erp-test-ret-1",
     });
 
     expect(ret.returnRecord.total_amount).toBe(1500);
@@ -114,6 +116,7 @@ describe("DHANDLY Wholesale ERP Upgrade — Financial & Isolation Suite", () => 
         shopId: DEMO_SHOP_ID,
         invoiceId: inv.invoice.id,
         items: [{ productId: prod.id, quantity: 8 }],
+        idempotencyKey: "erp-test-ret-over",
       })
     ).rejects.toThrow("max returnable remaining is 7");
   });
@@ -208,6 +211,7 @@ describe("DHANDLY Wholesale ERP Upgrade — Financial & Isolation Suite", () => 
         shopId: shopBId,
         invoiceId: shopAInvId,
         items: [{ productId: dsA.products[0].id, quantity: 1 }],
+        idempotencyKey: "erp-test-ret-cross",
       })
     ).rejects.toThrow("Invoice not found");
     await expect(

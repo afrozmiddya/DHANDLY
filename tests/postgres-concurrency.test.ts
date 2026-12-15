@@ -208,9 +208,9 @@ describePg("Independent-Connection PostgreSQL Concurrency & Financial Reconcilia
     `);
 
     // Correction 1: decrease prodA 10 -> 6
-    await c1.query(`SELECT public.correct_order_item_tx($1, $2, $3, 6, 'Decrease Sugar 10->6')`, [SHOP_A, orderId, prodA]);
+    await c1.query(`SELECT public.correct_order_item_tx($1, $2, $3, 6, 'Decrease Sugar 10->6', 'conc-corr-1')`, [SHOP_A, orderId, prodA]);
     // Correction 2: increase prodB 4 -> 5
-    await c1.query(`SELECT public.correct_order_item_tx($1, $2, $3, 5, 'Increase Almonds 4->5')`, [SHOP_A, orderId, prodB]);
+    await c1.query(`SELECT public.correct_order_item_tx($1, $2, $3, 5, 'Increase Almonds 4->5', 'conc-corr-2')`, [SHOP_A, orderId, prodB]);
 
     const expectedAfter2 = calculateInvoice({
       items: [
@@ -291,9 +291,77 @@ describePg("Independent-Connection PostgreSQL Concurrency & Financial Reconcilia
 
     // Force failure on order correction (insufficient stock: 4 -> 20 when only 6 remain)
     await expect(
-      c3.query(`SELECT public.correct_order_item_tx($1, $2, $3, 20, 'Over stock')`, [SHOP_B, orderId, prodId])
+      c3.query(`SELECT public.correct_order_item_tx($1, $2, $3, 20, 'Over stock', 'conc-corr-rb')`, [SHOP_B, orderId, prodId])
     ).rejects.toThrow(/Insufficient stock/i);
     const ordTotal = await c1.query<{ total_amount: string }>(`SELECT total_amount::text FROM public.orders WHERE id = $1`, [orderId]);
     expect(Number(ordTotal.rows[0].total_amount)).toBe(1200);
+  });
+
+  it("5. Concurrent create_order_tx retries across 3 independent connections create 1 order, 1 invoice, 1 stock deduction", async () => {
+    const custId = "c5555555-5555-4555-8555-555555555555";
+    const prodId = "d5555555-5555-4555-8555-555555555556";
+    await c1.query(`
+      INSERT INTO public.customers (id, shop_id, name, phone) VALUES ('${custId}', '${SHOP_A}', 'Order Retry Buyer', '9000000105');
+      INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty) VALUES ('${prodId}', '${SHOP_A}', 'Dal', 'kg', 150, 20);
+    `);
+
+    const sql = `SELECT public.create_order_tx($1, $2, $3::jsonb, 100, 'cash', CURRENT_DATE, NULL, 'chat', $4) AS res`;
+    const items = JSON.stringify([{ product_id: prodId, quantity: 4 }]);
+    const [o1, o2, o3] = await Promise.all([
+      c1.query<{ res: { order_id: string; invoice_id: string } }>(sql, [SHOP_A, custId, items, "ord-3conn-retry-1"]),
+      c2.query<{ res: { order_id: string; invoice_id: string } }>(sql, [SHOP_A, custId, items, "ord-3conn-retry-1"]),
+      c3.query<{ res: { order_id: string; invoice_id: string } }>(sql, [SHOP_A, custId, items, "ord-3conn-retry-1"]),
+    ]);
+
+    expect(o1.rows[0].res.order_id).toBe(o2.rows[0].res.order_id);
+    expect(o2.rows[0].res.order_id).toBe(o3.rows[0].res.order_id);
+
+    const ordCnt = await c1.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM public.orders WHERE customer_id = $1`, [custId]);
+    const invCnt = await c1.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM public.invoices WHERE customer_id = $1`, [custId]);
+    const stock = await c1.query<{ stock_qty: string }>(`SELECT stock_qty::text FROM public.products WHERE id = $1`, [prodId]);
+    expect(ordCnt.rows[0].cnt).toBe("1");
+    expect(invCnt.rows[0].cnt).toBe("1");
+    expect(Number(stock.rows[0].stock_qty)).toBe(16); // Deducted once (20 - 4)
+  });
+
+  it("6. Missing/empty RPC idempotency keys and cross-operation key reuse are rejected in PostgreSQL", async () => {
+    const custId = "c5555555-5555-4555-8555-555555555555";
+    const prodId = "d5555555-5555-4555-8555-555555555556";
+    const ordRow = await c1.query<{ id: string }>(`SELECT id FROM public.orders WHERE customer_id = $1 LIMIT 1`, [custId]);
+    const invRow = await c1.query<{ id: string }>(`SELECT id FROM public.invoices WHERE customer_id = $1 LIMIT 1`, [custId]);
+    const orderId = ordRow.rows[0].id;
+    const invId = invRow.rows[0].id;
+
+    // Missing / empty idempotency key rejected on all 4 RPCs
+    await expect(
+      c1.query(`SELECT public.create_order_tx($1, $2, $3::jsonb, 0, 'cash', CURRENT_DATE, NULL, 'chat', NULL)`, [
+        SHOP_A,
+        custId,
+        JSON.stringify([{ product_id: prodId, quantity: 1 }]),
+      ])
+    ).rejects.toThrow(/Idempotency key is required/i);
+
+    await expect(
+      c1.query(`SELECT public.record_payment_tx($1, $2, 50, 'cash', NULL, 'No key', '')`, [SHOP_A, custId])
+    ).rejects.toThrow(/Idempotency key is required/i);
+
+    await expect(
+      c1.query(`SELECT public.correct_order_item_tx($1, $2, $3, 3, 'No key', NULL)`, [SHOP_A, orderId, prodId])
+    ).rejects.toThrow(/Idempotency key is required/i);
+
+    await expect(
+      c1.query(
+        `SELECT public.create_product_return_tx($1, $2, $3::jsonb, 'advance', true, 'accepted', 'No key', '', $4)`,
+        [SHOP_A, invId, JSON.stringify([{ productId: prodId, quantity: 1 }]), OWNER_A]
+      )
+    ).rejects.toThrow(/Idempotency key is required/i);
+
+    // Cross-operation key reuse rejected (using order key 'ord-3conn-retry-1' for payment)
+    await expect(
+      c2.query(`SELECT public.record_payment_tx($1, $2, 50, 'cash', NULL, 'Reuse key', 'ord-3conn-retry-1')`, [
+        SHOP_A,
+        custId,
+      ])
+    ).rejects.toThrow(/already used for operation/i);
   });
 });
