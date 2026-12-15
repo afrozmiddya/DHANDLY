@@ -395,3 +395,54 @@ export function validateProductUpdateAuthorization(params: {
 
   return { ok: true };
 }
+
+export function validateCustomerUpdateAuthorization(params: {
+  userMessage?: string;
+  customer: Pick<Customer, "id" | "name" | "phone">;
+  allCustomers?: Array<Pick<Customer, "id" | "name" | "phone">>;
+  patch: Record<string, unknown>;
+}): AuthorizationCheckResult {
+  const msg = params.userMessage?.trim();
+  if (!msg) {
+    return {
+      ok: false,
+      reason: "Customer update requires an explicit instruction in the current message.",
+    };
+  }
+
+  if (
+    /^(?:should i|can you check|is |was |what is|maybe|perhaps|i think|do you think)\b/i.test(msg) ||
+    msg.endsWith("?")
+  ) {
+    return {
+      ok: false,
+      reason: "Message looks like a question or uncertainty. Please confirm the exact customer update.",
+    };
+  }
+
+  const custCheck = verifyCustomerIdentityInMessage(msg, params.customer, params.allCustomers || []);
+  if (!custCheck.ok) return custCheck;
+
+  const updateEntries = Object.entries(params.patch).filter(
+    ([, val]) => val !== undefined && (typeof val !== "string" || val.trim().length > 0)
+  );
+  if (updateEntries.length === 0) {
+    return {
+      ok: false,
+      reason: "No valid customer fields were provided to update.",
+    };
+  }
+
+  const hasUpdateIntent =
+    /\b(update|change|rename|edit|set|correct|fix|save|add|modify|phone|number|mobile|address|email|gstin|business|note|notes|lives?|not\s+\w+)\b/i.test(
+      msg
+    );
+  if (!hasUpdateIntent) {
+    return {
+      ok: false,
+      reason: "Please explicitly state what customer details should be updated.",
+    };
+  }
+
+  return { ok: true };
+}
