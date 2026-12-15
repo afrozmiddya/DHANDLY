@@ -1,9 +1,9 @@
 # DHANDLY — Phase 1 Final Completion & Sign-Off Report
 
 - **Repository:** `https://github.com/afrozmiddya/DHANDLY`
-- **Branch:** `fix/p0-remediation-phase-1` (`16` commits ahead of `main`, `0` behind `main` after final docs commit)
-- **Final Code Commit SHA:** `e1b06e2f9317a91afb403186d3d4b96ee4e07087`
-- **CI PostgreSQL 16 Verification Run:** [Run #49473895335](https://github.com/afrozmiddya/DHANDLY/actions/runs/49473895335) (`status: completed`, `conclusion: success`)
+- **Branch:** `fix/p0-remediation-phase-1` (`18` commits ahead of `main`, `0` behind `main` after final docs commit)
+- **Final Code Commit SHA:** `d8fe5f99d2a8a1cb62894c6fe2c8f32e3fe6a16b`
+- **CI PostgreSQL 16 Verification Run:** [Run #49477182629](https://github.com/afrozmiddya/DHANDLY/actions/runs/49477182629) (`status: completed`, `conclusion: success`)
 - **PostgreSQL Version (CI):** `PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1)` (3 independent `pg.Client` TCP connections)
 
 ---
@@ -22,7 +22,8 @@ All Phase 1 P0 financial safety, authorization, idempotency, lease-fencing, atom
 
 | Area | Fix Implemented | Verification |
 |---|---|---|
-| **3A. Request Ownership & Lease Fencing** | Added `lease_token`, `lease_expires_at`, `fence_version` to `chat_request_locks` (`0006_phase1_final_closure.sql`). Replaced non-atomic updates with `claim_chat_request_tx`, `mark_chat_request_mutated_tx`, `complete_chat_request_tx`, and `fail_chat_request_tx` (`service_role`-only). Displaced workers are fenced out; interrupted turns with committed mutations fail closed. | CI `postgres-concurrency.test.ts` Test 9 (3 connections) + `p0-financial-safety.test.ts` |
+| **3A. Request Ownership & Lease Fencing** | Added `lease_token`, `lease_expires_at`, `fence_version` to `chat_request_locks` (`0006_phase1_final_closure.sql`). Replaced non-atomic updates with `claim_chat_request_tx`, `mark_chat_request_mutated_tx`, `complete_chat_request_tx`, and `fail_chat_request_tx` (`service_role`-only), enforcing `lease_expires_at > now()` in both PostgreSQL and local store. Expired or displaced workers are rejected both before and after reclaim; interrupted turns with committed mutations fail closed. | CI `postgres-concurrency.test.ts` Tests 9 & 13 (3 connections) + `p0-financial-safety.test.ts` |
+| **3E. Multi-Turn History & Authorization** | Passed prior conversation messages (`buildGeminiContents`) into `runGeminiToolLoop` and the OpenAI path for follow-up context while keeping `ctx.userMessage` strictly scoped to the current user message for financial mutation authorization. | `p0-financial-safety.test.ts` (follow-up, ambiguous customer, and old-message authorization rejection) |
 | **3B. Expense Idempotency** | Added `create_expense_tx` (`0006`) with required `p_idempotency_key`, lock-first `idempotency_keys` claim, and SHA-256 `payload_hash` check. Updated `createExpense`, `execExpenseCreate`, `POST /api/expenses`, and `StructuredModules.tsx`. Skips `logActivity` on replay. | CI `postgres-concurrency.test.ts` Test 10 + `p0-financial-safety.test.ts` |
 | **3C. Atomic Customer Creation** | Moved new-customer creation into `create_order_tx` (`p_new_customer_name`). Failed orders (e.g. insufficient stock) roll back customer creation completely. Retries match `(shop_id, lower(name))` without creating duplicates. Partial name collisions in `execOrderCreate` return `needs_clarification`. | CI `postgres-concurrency.test.ts` Test 11 + `dhandly.test.ts` + `p0-financial-safety.test.ts` |
 | **3D. Server-Bound Repeat-Order Confirmation** | `engine.ts` issues a unique `confirmationToken` UUID persisted in `chat_messages.action_results`; `ChatAssistant.tsx` derives `repeat-confirm-<token>` deterministically (surviving page reloads); `/api/chat` and `execOrderRepeat` enforce server-side idempotency & conflict detection via `create_order_tx`. | CI `postgres-concurrency.test.ts` Test 12 + `p0-financial-safety.test.ts` |
@@ -39,20 +40,20 @@ All Phase 1 P0 financial safety, authorization, idempotency, lease-fencing, atom
 | **FAIL-04** | P0 | Return adjusted stock without return record or credit | **FIXED & VERIFIED** (`create_product_return_tx` in `0004`–`0005`, `postgres-concurrency.test.ts`) |
 | **FAIL-05** | P0 | Payment idempotency race condition | **FIXED & VERIFIED** (`record_payment_tx` lock-first + `payload_hash`, `postgres-concurrency.test.ts`) |
 | **FAIL-15** | P2 | `order.repeat` confirmation bypass / client-only ref | **FIXED & VERIFIED** (server-bound `confirmationToken` + `repeat-confirm-<token>`) |
-| **FAIL-06..14, 16..18** | P1–P3 | Multi-turn LLM history, `customer_update`, `order_update`, `order_cancel` AI tools, Geniffy briefing filtering, UUID ledger lookup | **Deferred to Phase 2** (conversational UX / feature scope, outside Phase 1 financial safety closure) |
+| **FAIL-06** | P1 | Missing conversation history in `runGeminiToolLoop` | **FIXED & VERIFIED** (`buildGeminiContents` passes prior turns safely while `ctx.userMessage` remains current-message-only for authorization) |
+| **FAIL-07..14, 16..18** | P1–P3 | `customer_update`, `order_update`, `order_cancel` AI tools, Geniffy briefing filtering, UUID ledger lookup | **Deferred to Phase 2** (conversational UX / feature scope, outside Phase 1 financial safety closure) |
 
 ---
 
-## 4. Verification Matrix (Locally Verified vs CI Verified vs Production)
+## 4. Verification Matrix (Locally Tested vs CI Tested vs Live Integration vs Production Verified)
 
 | Check | Result | Scope / Environment |
 |---|---|---|
-| `npm run typecheck` | **PASS** (0 errors) | Local (`tsc --noEmit`) & CI |
-| `npm run lint` | **PASS** (0 warnings, 0 errors) | Local (`next lint`) & CI |
-| `npm run build` | **PASS** (26/26 routes) | Local (`next build`) & CI |
-| `npm test` (Local) | **48 passed \| 14 skipped** | Local (`postgres-concurrency.test.ts` 12 skipped without `TEST_DATABASE_URL`; `live-ai-geniffy.test.ts` 2 skipped) |
-| `npm test` (CI PostgreSQL 16.16) | **60 passed \| 2 skipped** | GitHub Actions `postgres:16` with 3 independent `pg.Client` connections (`live-ai-geniffy.test.ts` 2 skipped because live API keys are not in CI secrets) |
-| Live Production Supabase / Vercel | **Not Modified** | Per Section 7 safety rules |
+| **Locally Tested (`npm run typecheck`, `lint`, `build`)** | **PASS** (0 errors/warnings, 26/26 routes) | Local `tsc --noEmit`, `next lint`, `next build` |
+| **Locally Tested (`npm test`)** | **49 passed \| 15 skipped (64 total)** | Local Vitest (`postgres-concurrency.test.ts` 13 skipped without `TEST_DATABASE_URL`; `live-ai-geniffy.test.ts` 2 skipped) |
+| **CI Tested (PostgreSQL 16.16)** | **62 passed \| 2 skipped (64 total)** | GitHub Actions `postgres:16` with 3 independent `pg.Client` connections (Run `#49477182629`) |
+| **Live Integration Tested (`live-ai-geniffy.test.ts`)** | **2 skipped** | Not executed in offline/CI runs (`LIVE_VERIFY=true` + live Gemini/Geniffy keys not configured in CI); not claimed as live-verified |
+| **Production Verified** | **Not Modified** | Per safety rules: no merge to `main`, no Vercel deploy, migrations `0003`–`0006` pending production apply |
 
 ---
 
