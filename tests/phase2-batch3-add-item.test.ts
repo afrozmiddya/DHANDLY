@@ -66,7 +66,8 @@ describe("Phase 2 Batch 3: Add Items to Existing Orders", () => {
   it("adds items atomically, recalculates GST/discount/charges/partial-payment/advance, and supports replay + conflict", async () => {
     const ds = getOrCreateShopDataset(SHOP_A.id);
     const rice = await createProduct(SHOP_A.id, { name: "Basmati Rice", unit: "kg", price: 100, stockQty: 20 });
-    const oil = await createProduct(SHOP_A.id, { name: "Mustard Oil", unit: "L", price: 200, stockQty: 15, taxRate: 5 });
+    const oil = await createProduct(SHOP_A.id, { name: "Mustard Oil", unit: "L", price: 200, stockQty: 15 });
+    ds.products.find((p) => p.id === oil.id)!.tax_rate = 5;
     const rahul = await createCustomer(SHOP_A.id, { name: "Rahul Das" });
 
     // Create ERP invoice with 10% item discount on rice (1000 -> 900), ₹50 additional charges, ₹100 advance, ₹200 paid -> total 950
