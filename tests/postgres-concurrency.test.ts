@@ -57,6 +57,7 @@ describePg("Independent-Connection PostgreSQL Concurrency & Financial Reconcilia
       "0004_p0_financial_safety_rpcs.sql",
       "0005_strict_replay_protection.sql",
       "0006_phase1_final_closure.sql",
+      "0007_phase2_invoice_cancel_hardening.sql",
     ]) {
       const sql = fs.readFileSync(path.join(process.cwd(), "supabase/migrations", file), "utf8");
       await c1.query(sql);
@@ -630,5 +631,86 @@ describePg("Independent-Connection PostgreSQL Concurrency & Financial Reconcilia
       expect(reclaimRes.value.rows[0].res.state).toBe("claimed");
       expect(reclaimRes.value.rows[0].res.fenceVersion).toBe(2);
     }
+  });
+
+  it("14. Concurrent invoice cancellation, stock/ledger reversal, replay, conflict, and cross-shop rejection", async () => {
+    const custId = "c8888888-8888-4888-8888-888888888881";
+    const prodId = "d8888888-8888-4888-8888-888888888881";
+
+    await c1.query(`
+      INSERT INTO public.customers (id, shop_id, name, phone)
+      VALUES ('${custId}', '${SHOP_A}', 'Cancel Buyer', '9000000881')
+      ON CONFLICT (id) DO NOTHING;
+      INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty)
+      VALUES ('${prodId}', '${SHOP_A}', 'Cancel Rice', 'kg', 100, 30)
+      ON CONFLICT (id) DO NOTHING;
+    `);
+
+    const ord = await c1.query<{ res: { order_id: string; invoice_id: string } }>(
+      `SELECT public.create_order_tx($1, $2, $3::jsonb, 0, 'cash', CURRENT_DATE, NULL, 'chat', 'ord-cancel-base-1') AS res`,
+      [SHOP_A, custId, JSON.stringify([{ product_id: prodId, quantity: 5 }])]
+    );
+    const { order_id: orderId, invoice_id: invoiceId } = ord.rows[0].res;
+
+    // 3 concurrent cancel_invoice_tx calls with identical key across c1, c2, c3 -> 1 cancellation!
+    const cancelKey = "cancel-3conn-1";
+    const callCancel = (client: Client) =>
+      client.query<{ res: { invoice: { status: string }; idempotentReplay: boolean } }>(
+        `SELECT public.cancel_invoice_tx($1, $2, 'Mistaken order', $3, $4) AS res`,
+        [SHOP_A, invoiceId, OWNER_A, cancelKey]
+      );
+
+    const results = await Promise.allSettled([callCancel(c1), callCancel(c2), callCancel(c3)]);
+    expect(results.filter((r) => r.status === "fulfilled").length).toBeGreaterThanOrEqual(1);
+
+    // Replay with same key returns idempotentReplay: true
+    const replay = await c2.query<{ res: { invoice: { status: string }; idempotentReplay: boolean } }>(
+      `SELECT public.cancel_invoice_tx($1, $2, 'Mistaken order', $3, $4) AS res`,
+      [SHOP_A, invoiceId, OWNER_A, cancelKey]
+    );
+    expect(replay.rows[0].res.invoice.status).toBe("cancelled");
+    expect(replay.rows[0].res.idempotentReplay).toBe(true);
+
+    // Stock restored once (30 - 5 + 5 = 30), linked order cancelled, 1 cancellation ledger credit
+    const prodRow = await c1.query<{ stock_qty: string }>(`SELECT stock_qty FROM public.products WHERE id = $1`, [prodId]);
+    expect(Number(prodRow.rows[0].stock_qty)).toBe(30);
+
+    const ordRow = await c1.query<{ status: string }>(`SELECT status FROM public.orders WHERE id = $1`, [orderId]);
+    expect(ordRow.rows[0].status).toBe("cancelled");
+
+    const ledgerRows = await c1.query<{ entry_type: string; credit: string }>(
+      `SELECT entry_type, credit FROM public.customer_ledger_entries WHERE reference_id = $1 AND entry_type = 'invoice_cancellation'`,
+      [invoiceId]
+    );
+    expect(ledgerRows.rows).toHaveLength(1);
+    expect(Number(ledgerRows.rows[0].credit)).toBe(500);
+
+    // Conflicting payload with same key -> Idempotency conflict!
+    await expect(
+      c3.query(`SELECT public.cancel_invoice_tx($1, $2, 'Different reason', $3, $4)`, [
+        SHOP_A,
+        invoiceId,
+        OWNER_A,
+        cancelKey,
+      ])
+    ).rejects.toThrow(/Idempotency conflict/i);
+
+    // Already-cancelled invoice with a NEW key -> rejected!
+    await expect(
+      c1.query(`SELECT public.cancel_invoice_tx($1, $2, 'Second cancel', $3, 'cancel-3conn-newkey')`, [
+        SHOP_A,
+        invoiceId,
+        OWNER_A,
+      ])
+    ).rejects.toThrow(/already cancelled/i);
+
+    // Cross-shop rejection -> Invoice not found in shop (and rolls back cleanly)
+    await expect(
+      c2.query(`SELECT public.cancel_invoice_tx($1, $2, 'Cross shop', $3, 'cancel-cross-shop')`, [
+        SHOP_B,
+        invoiceId,
+        OWNER_B,
+      ])
+    ).rejects.toThrow(/not found in shop/i);
   });
 });
