@@ -22,3 +22,8 @@
   - Same key + same `payload_hash` -> returns stored JSON with `"idempotentReplay": true`.
   - Same key + different `payload_hash` -> raises `Idempotency conflict` without mutating financial or stock state.
 - **Persistent Request-Level Locks:** Created `public.chat_request_locks` (`shop_id`, `message_id`, `conversation_id`, `user_id`, `status`, `response_json`, `error_message`, `created_at`, `updated_at`, `PRIMARY KEY (shop_id, message_id)`) with RLS enabled and `service_role`-only policies/grants to enforce single-execution per `(shop_id, message_id)` across stateless serverless instances.
+
+## `0006_phase1_final_closure.sql` (Verified on CI PostgreSQL 16.16 & PGlite; Pending Production Migration)
+- **Lease & Fencing Ownership (`chat_request_locks`):** Added `lease_token` (`uuid`), `lease_expires_at` (`timestamptz`), and `fence_version` (`bigint`) to `public.chat_request_locks`, plus atomic `service_role`-only RPCs `claim_chat_request_tx`, `mark_chat_request_mutated_tx`, `complete_chat_request_tx`, and `fail_chat_request_tx` so stale/displaced workers are fenced out and interrupted turns with committed mutations fail closed.
+- **Atomic Expense Idempotency:** Added `create_expense_tx(...)` with required `p_idempotency_key`, lock-first `idempotency_keys` claim, canonical SHA-256 `payload_hash` verification, and `service_role`-only grant.
+- **Atomic Customer Creation Inside Orders:** Replaced 9-arg `create_order_tx` with 10-arg `create_order_tx(..., p_new_customer_name text DEFAULT NULL)` so new customers are created inside the same order transaction (rolling back cleanly on stock/validation failure) and retries matching by `(shop_id, lower(name))` replay without creating duplicate customers.

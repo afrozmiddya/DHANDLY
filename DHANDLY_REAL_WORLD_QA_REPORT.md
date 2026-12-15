@@ -255,6 +255,22 @@ While single-turn happy paths (creating a customer, placing a simple order, reco
   - Phase 2+ P1 conversational defects remain open (multi-turn conversation history in `runGeminiToolLoop`, `customer_update`, `order_cancel`/`invoice_cancel` AI tools, `customer_ledger` UUID lookup, Geniffy customer-level briefing filtering).
 - **Verdict:** **PASS (Phase 1.4.2 Strict Message-Level Replay Protection)** — Zero P0 financial idempotency or replay defects remain in the remediated branch; **NOT READY FOR PRODUCTION** until migrations `0003`–`0005` are applied to production Supabase and Phase 2+ P1 fixes are completed.
 
+---
+
+## Phase 1 Final Closure & Sign-Off Update
+
+- **Branch:** `fix/p0-remediation-phase-1`
+- **Final Code Commit SHA:** `e1b06e2f9317a91afb403186d3d4b96ee4e07087`
+- **CI PostgreSQL Run:** `https://github.com/afrozmiddya/DHANDLY/actions/runs/49473895335` (`status: completed`, `conclusion: success`)
+- **Test Environment:** `PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1)` (3 independent `pg.Client` connections) + local `Vitest` / `PGlite` (`PostgreSQL 19.0`).
+- **Additional Phase 1 Closure Fixes:**
+  1. **Lease & Fencing Ownership (`0006_phase1_final_closure.sql`, `repository.ts`, `engine.ts`, `tools.ts`):** Added `lease_token`, `lease_expires_at`, and `fence_version` on `chat_request_locks` with atomic `claim_chat_request_tx`, `mark_chat_request_mutated_tx`, `complete_chat_request_tx`, and `fail_chat_request_tx` RPCs so displaced workers are fenced out and interrupted turns with committed mutations fail closed.
+  2. **Expense Idempotency (`0006_phase1_final_closure.sql`, `repository.ts`, `/api/expenses`, `StructuredModules.tsx`, `tools.ts`):** Added `create_expense_tx` with canonical SHA-256 `payload_hash` fingerprinting, required `idempotencyKey` on `POST /api/expenses` and `execExpenseCreate`, and `idempotentReplay` activity-log deduplication.
+  3. **Atomic Customer Creation (`0006_phase1_final_closure.sql`, `repository.ts`, `tools.ts`):** Moved new-customer creation inside `create_order_tx` (`p_new_customer_name`) so failed orders leave zero orphan customers, retries never create duplicate customers, and partial name collisions trigger `needs_clarification`.
+  4. **Server-Bound Repeat-Order Confirmation (`/api/chat`, `ChatAssistant.tsx`, `engine.ts`, `tools.ts`):** Replaced random `confirmKeysRef` client keys with persisted `confirmationToken` UUIDs and deterministic `repeat-confirm-<token>` idempotency keys enforced by `create_order_tx` across page reloads and concurrent clicks.
+- **Exact Test Counts (CI Run `49473895335`):** **60 passed | 2 skipped (62 total)** (`postgres-concurrency.test.ts` 12/12, `p0-financial-safety.test.ts` 20/20, `dhandly.test.ts` 12/12, `postgres-integration.test.ts` 6/6, `erp-upgrade.test.ts` 10/10, `live-ai-geniffy.test.ts` 2 skipped).
+- **Phase 1 Sign-Off Decision:** **GO — PHASE 1 COMPLETE** (all Phase 1 P0 financial safety, authorization, idempotency, lease fencing, and concurrency requirements verified; ready for Phase 2 conversational feature work; production deployment awaits merging and applying `0003`–`0006` to production Supabase).
+
 
 
 
