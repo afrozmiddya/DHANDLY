@@ -457,4 +457,41 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
     const prodRow = await pg.query<{ stock_qty: string }>(`SELECT stock_qty::text FROM public.products WHERE id = $1`, [prodId]);
     expect(Number(prodRow.rows[0].stock_qty)).toBe(50);
   });
+
+  it("10. 0012_harden_schema_readiness_signatures: exact RPC signature & privilege checks", async () => {
+    const m11 = fs.readFileSync(path.join(process.cwd(), "supabase/migrations/0011_schema_readiness_check.sql"), "utf8");
+    const m12 = fs.readFileSync(path.join(process.cwd(), "supabase/migrations/0012_harden_schema_readiness_signatures.sql"), "utf8");
+    await pg.exec(m11);
+    await pg.exec(m12);
+
+    const res = await pg.query<{
+      r: { ready: boolean; missingTables: string[]; missingViews: string[]; missingColumns: string[]; missingRpcs: string[] };
+    }>(`SELECT public.check_schema_readiness() AS r`);
+    expect(res.rows[0].r.missingTables).toEqual([]);
+    expect(res.rows[0].r.missingViews).toEqual([]);
+    expect(res.rows[0].r.missingColumns).toEqual([]);
+    expect(res.rows[0].r.missingRpcs).toEqual([]);
+    expect(res.rows[0].r.ready).toBe(true);
+
+    // Unauthorized roles cannot execute check_schema_readiness()
+    const priv = await pg.query<{ anon_exec: boolean; auth_exec: boolean; svc_exec: boolean }>(`
+      SELECT
+        has_function_privilege('anon', 'public.check_schema_readiness()', 'EXECUTE') AS anon_exec,
+        has_function_privilege('authenticated', 'public.check_schema_readiness()', 'EXECUTE') AS auth_exec,
+        has_function_privilege('service_role', 'public.check_schema_readiness()', 'EXECUTE') AS svc_exec
+    `);
+    expect(priv.rows[0].anon_exec).toBe(false);
+    expect(priv.rows[0].auth_exec).toBe(false);
+    expect(priv.rows[0].svc_exec).toBe(true);
+
+    // Incompatible signature / wrong arg type / wrong return type detection
+    await pg.exec(`
+      DROP FUNCTION public.adjust_stock_tx(uuid, uuid, numeric, text, uuid, text);
+      CREATE FUNCTION public.adjust_stock_tx(p_shop_id uuid, p_product_id uuid, p_delta integer, p_reason text, p_user_id uuid, p_idempotency_key text)
+      RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$ BEGIN RETURN 'bad'; END; $$;
+    `);
+    const badRes = await pg.query<{ r: { ready: boolean; missingRpcs: string[] } }>(`SELECT public.check_schema_readiness() AS r`);
+    expect(badRes.rows[0].r.ready).toBe(false);
+    expect(badRes.rows[0].r.missingRpcs).toContain("adjust_stock_tx");
+  });
 });

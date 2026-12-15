@@ -29,7 +29,8 @@ Execute sequentially in Supabase SQL Editor (or `supabase db push` if linked):
 6. `0008_phase2_add_order_item.sql` -> Verify `add_order_item_tx`.
 7. `0009_phase3_financial_hardening.sql` -> Verify `correct_payment_tx` and `uq_customers_shop_lower_name`.
 8. `0010_phase3_mandatory_idempotency.sql` -> Verify `set_opening_balance_tx` and `adjust_stock_tx` reject empty keys.
-9. `0011_schema_readiness_check.sql` -> Verify `SELECT public.check_schema_readiness();` returns `ready: true`.
+9. `0011_schema_readiness_check.sql` -> Verify `SELECT public.check_schema_readiness();` exists.
+10. `0012_harden_schema_readiness_signatures.sql` -> Verify `SELECT public.check_schema_readiness();` returns `ready: true` with exact RPC signatures and `service_role`-only grants.
 
 ## 5. Environment Configuration Sequence (Vercel Production)
 Configure in Vercel Project Settings -> Environment Variables (**Production**):
