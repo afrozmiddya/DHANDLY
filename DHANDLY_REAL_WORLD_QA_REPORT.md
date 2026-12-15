@@ -223,6 +223,38 @@ While single-turn happy paths (creating a customer, placing a simple order, reco
   - Phase 2+ P1 conversational defects remain open (multi-turn conversation history in `runGeminiToolLoop`, `customer_update`, `order_cancel`/`invoice_cancel` AI tools, `customer_ledger` UUID lookup, Geniffy customer-level briefing filtering).
 - **Verdict:** **NOT READY FOR PRODUCTION** (Phase 1.4.1 end-to-end idempotency **PASS** on CI PostgreSQL 16.16, but production database migration `0003`/`0004` and Phase 2+ P1 fixes remain open blockers).
 
+---
+
+## Phase 1.4.2 — Strict Message-Level Replay Protection Update
+
+- **Branch:** `fix/p0-remediation-phase-1`
+- **Code Commit SHA:** `84e316f70a64ece1f8da1b5e23bb1d76a766737a`
+- **CI PostgreSQL Run:** `https://github.com/afrozmiddya/DHANDLY/actions/runs/49470592486` (`status: completed`, `conclusion: success`)
+- **Test Environment & PostgreSQL Version:** `PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu, 64-bit` (GitHub Actions `postgres:16` service container with 3 independent `pg.Client` TCP connections) + local `Vitest` / `PGlite` (`PostgreSQL 19.0`).
+- **Changes Implemented:**
+  1. **Message-Scoped Operation Keys (`src/lib/ai/tools.ts`, `src/lib/ai/engine.ts`):** AI-triggered mutations (`order.create`, `order.repeat`, `payment.record`, `order.correct`, `return.create`) now derive idempotency keys solely from `(shopId, messageId, operationType, seq)` via `deriveMessageScopedKey`. AI-generated arguments (customer, amount, product, quantity, payment method) are excluded from key derivation so retries with altered model interpretations collide on the same key instead of creating new operations.
+  2. **Canonical Payload Fingerprint Protection (`supabase/migrations/0005_strict_replay_protection.sql`, `src/lib/db/repository.ts`, `src/lib/db/erp-repository.ts`, `src/lib/db/local-store.ts`):** Added `payload_hash` and `updated_at` to `idempotency_keys` and updated `create_order_tx`, `record_payment_tx`, `correct_order_item_tx`, and `create_product_return_tx` to enforce SHA-256 `payload_hash` matching atomically in PostgreSQL:
+     - Same key + same payload -> returns stored result with `idempotentReplay: true`.
+     - Same key + different payload -> raises `Idempotency conflict` (mapped to HTTP `409 CONFLICT` via `DhandlyError`).
+     - Cross-operation key reuse or missing key -> fails closed.
+  3. **Persistent Request-Level Replay Protection (`chat_request_locks`, `claimChatRequest`, `completeChatRequest`, `failChatRequest`):** `runBusinessAssistantTurn()` requires `messageId`, claims a persistent `(shop_id, message_id)` lock in PostgreSQL (`chat_request_locks`, RLS enabled, `service_role`-only access) with `processing` / `completed` / `failed` states, returns cached responses on completed duplicates, rejects concurrent active duplicates, and prevents blind re-execution if a turn was interrupted after partial progress.
+  4. **Side-Effect Deduplication (`src/lib/ai/tools.ts`):** `logActivity` and Geniffy memory writes/corrections are skipped whenever `idempotentReplay === true`, preventing duplicate audit logs or memory entries on replay.
+- **Exact Test Counts (CI Run `49470592486`):**
+  - `npm run typecheck`: **PASS** (0 errors)
+  - `npm test` (with `TEST_DATABASE_URL` against `PostgreSQL 16.16`): **55 passed | 2 skipped (57 total)** across 6 files:
+    - `tests/postgres-concurrency.test.ts`: **8/8 passed** (includes Phase 1.4.2 payload fingerprint conflict tests across order/payment/customer + 3-connection `chat_request_locks` race & cross-shop isolation)
+    - `tests/postgres-integration.test.ts`: **6/6 passed** (`0001 -> 0002 -> 0003 -> 0004 -> 0005` on PGlite)
+    - `tests/p0-financial-safety.test.ts`: **19/19 passed**
+    - `tests/dhandly.test.ts`: **12/12 passed**
+    - `tests/erp-upgrade.test.ts`: **10/10 passed**
+    - `tests/live-ai-geniffy.test.ts`: **2 skipped** (`LIVE_VERIFY=true` not set in CI)
+  - `npm run lint`: **PASS** (`No ESLint warnings or errors`)
+  - `npm run build`: **PASS** (26/26 routes compiled cleanly)
+- **Remaining Limitations & Blockers:**
+  - Production Supabase still requires applying migrations `0003`, `0004`, and `0005` in order (after verifying zero duplicate `(shop_id, key)` rows in `idempotency_keys`).
+  - Phase 2+ P1 conversational defects remain open (multi-turn conversation history in `runGeminiToolLoop`, `customer_update`, `order_cancel`/`invoice_cancel` AI tools, `customer_ledger` UUID lookup, Geniffy customer-level briefing filtering).
+- **Verdict:** **PASS (Phase 1.4.2 Strict Message-Level Replay Protection)** — Zero P0 financial idempotency or replay defects remain in the remediated branch; **NOT READY FOR PRODUCTION** until migrations `0003`–`0005` are applied to production Supabase and Phase 2+ P1 fixes are completed.
+
 
 
 

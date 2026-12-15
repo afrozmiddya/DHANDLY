@@ -12,3 +12,13 @@
 - **Ledger History Preservation:** Enforced `ON DELETE RESTRICT` on `customer_ledger_entries.customer_id`, `supplier_ledger_entries.supplier_id`, `returns.customer_id`, `returns.invoice_id`, `purchases.supplier_id`, and `supplier_payments.supplier_id`.
 - **Reconciled Balance View:** Replaced `customer_balances_v` to reconcile `opening_due + total_billed - opening_advance - total_paid - total_returns` while preserving all original `0001` column names.
 - **Transactional RPC:** Added `cancel_invoice_tx(p_shop_id, p_invoice_id, p_reason, p_user_id)` with `FOR UPDATE` locking and atomic stock + ledger reversal.
+
+## `0004_p0_financial_safety_rpcs.sql` (Verified on CI PostgreSQL 16.16 & PGlite; Pending Production Migration)
+- **Idempotency Constraint:** Added unique constraint/index on `idempotency_keys (shop_id, key)` and `operation` column.
+- **Transactional RPCs:** Added `record_payment_tx`, `correct_order_item_tx`, and `create_product_return_tx`, and hardened `create_order_tx` with lock-first `ON CONFLICT DO NOTHING` idempotency claims, required non-empty `p_idempotency_key`, cross-operation key rejection, `FOR UPDATE` row locking, and `service_role`-only execution grants (`REVOKE ALL FROM PUBLIC, anon, authenticated`).
+
+## `0005_strict_replay_protection.sql` (Verified on CI PostgreSQL 16.16 & PGlite; Pending Production Migration)
+- **Payload Fingerprinting:** Added `payload_hash` and `updated_at` columns to `idempotency_keys`. Updated `create_order_tx`, `record_payment_tx`, `correct_order_item_tx`, and `create_product_return_tx` to compute and compare canonical SHA-256 `payload_hash` values atomically in PostgreSQL:
+  - Same key + same `payload_hash` -> returns stored JSON with `"idempotentReplay": true`.
+  - Same key + different `payload_hash` -> raises `Idempotency conflict` without mutating financial or stock state.
+- **Persistent Request-Level Locks:** Created `public.chat_request_locks` (`shop_id`, `message_id`, `conversation_id`, `user_id`, `status`, `response_json`, `error_message`, `created_at`, `updated_at`, `PRIMARY KEY (shop_id, message_id)`) with RLS enabled and `service_role`-only policies/grants to enforce single-execution per `(shop_id, message_id)` across stateless serverless instances.
