@@ -13,6 +13,7 @@ import {
   listOrders,
   listProducts,
   logActivity,
+  markChatRequestMutated,
   recordPayment,
   updateProduct,
 } from "@/lib/db/repository";
@@ -43,15 +44,26 @@ export interface ToolExecutionContext {
   userId: string;
   conversationId?: string;
   messageId?: string;
+  leaseToken?: string;
   userMessage?: string;
   operationCounters?: Record<string, number>;
   onMemorySaved?: () => void;
   onMemoryCorrected?: () => void;
 }
 
+async function ensureActiveLease(ctx: ToolExecutionContext): Promise<void> {
+  if (ctx.leaseToken && ctx.messageId) {
+    await markChatRequestMutated({
+      shopId: ctx.shop.id,
+      messageId: ctx.messageId,
+      leaseToken: ctx.leaseToken,
+    });
+  }
+}
+
 function deriveMessageScopedKey(
   ctx: ToolExecutionContext,
-  operation: "order.create" | "payment.record" | "order.correct" | "return.create",
+  operation: "order.create" | "order.repeat" | "payment.record" | "order.correct" | "return.create" | "expense.create",
   explicitKey?: string
 ): string | null {
   if (explicitKey && explicitKey.trim()) return explicitKey.trim();
@@ -62,11 +74,15 @@ function deriveMessageScopedKey(
   const prefix =
     operation === "order.create"
       ? "ord"
-      : operation === "payment.record"
-        ? "pay"
-        : operation === "order.correct"
-          ? "cor"
-          : "ret";
+      : operation === "order.repeat"
+        ? "rep"
+        : operation === "payment.record"
+          ? "pay"
+          : operation === "order.correct"
+            ? "cor"
+            : operation === "expense.create"
+              ? "exp"
+              : "ret";
   const digest = createHash("sha256")
     .update(`${ctx.shop.id}|${ctx.messageId}|${operation}|${seq}`)
     .digest("hex")
@@ -154,6 +170,7 @@ export const ExpenseCreateSchema = z.object({
   description: z.string().min(1),
   amount: z.number().positive(),
   paymentMethod: z.string().default("cash"),
+  idempotencyKey: z.string().optional(),
 });
 
 export const ReminderDraftSchema = z.object({
@@ -341,7 +358,7 @@ export async function execOrderCreate(
   const args = OrderCreateSchema.parse(rawArgs);
 
   const resolvedCust = await resolveCustomer(ctx.shop.id, args.customerNameOrId);
-  let customer = resolvedCust.match;
+  const customer = resolvedCust.match;
   const ambiguous = resolvedCust.ambiguous;
   if (ambiguous.length > 1) {
     return {
@@ -420,11 +437,22 @@ export async function execOrderCreate(
   }
 
   if (!customer) {
-    const created = await createCustomer(ctx.shop.id, { name: args.customerNameOrId });
-    customer = { ...created, total_billed: 0, total_paid: 0, outstanding_balance: 0 };
+    const q = args.customerNameOrId.trim().toLowerCase();
+    const similar = allCustomers.filter(
+      (c) => c.name.toLowerCase().includes(q) || q.includes(c.name.toLowerCase())
+    );
+    if (similar.length > 0) {
+      return {
+        tool: "order.create",
+        status: "needs_clarification",
+        summary: `Did you mean existing customer ${similar.map((c) => c.name).join(" / ")}, or should I create a new customer "${args.customerNameOrId}"?`,
+        data: { candidates: similar },
+      };
+    }
   }
 
   try {
+    await ensureActiveLease(ctx);
     const orderIdemKey = deriveMessageScopedKey(ctx, "order.create", args.idempotencyKey);
     if (!orderIdemKey) {
       return {
@@ -435,7 +463,8 @@ export async function execOrderCreate(
     }
     const txResult = await createOrderTransaction({
       shopId: ctx.shop.id,
-      customerId: customer.id,
+      customerId: customer?.id,
+      newCustomerName: customer ? undefined : args.customerNameOrId.trim(),
       items: resolvedItems.map((i) => ({ productId: i.productId, quantity: i.quantity })),
       paymentAmount: args.paymentAmount,
       paymentMethod: args.paymentMethod,
@@ -445,6 +474,9 @@ export async function execOrderCreate(
       idempotencyKey: orderIdemKey,
     });
 
+    const effectiveCustomerId = txResult.customerId || customer?.id || "";
+    const effectiveCustomerName = customer?.name || args.customerNameOrId.trim();
+
     let memSaved = false;
     if (!txResult.idempotentReplay) {
       await logActivity(ctx.shop.id, {
@@ -452,7 +484,7 @@ export async function execOrderCreate(
         actionType: "order.create",
         entityType: "order",
         entityId: txResult.orderId,
-        summary: `Order ${txResult.orderNumber} for ${customer.name}: ₹${txResult.totalAmount} (paid ₹${txResult.paidAmount}, due ₹${txResult.customerOutstanding})`,
+        summary: `Order ${txResult.orderNumber} for ${effectiveCustomerName}: ₹${txResult.totalAmount} (paid ₹${txResult.paidAmount}, due ₹${txResult.customerOutstanding})`,
         metadata: txResult as unknown as Record<string, unknown>,
       });
 
@@ -463,8 +495,8 @@ export async function execOrderCreate(
       const memSave = await saveCustomerMemory({
         shopId: ctx.shop.id,
         spaceId: ctx.shop.geniffy_space_id,
-        customerId: customer.id,
-        customerName: customer.name,
+        customerId: effectiveCustomerId,
+        customerName: effectiveCustomerName,
         entityType: "order",
         entityId: txResult.orderId,
         summary: `Order ${txResult.orderNumber} on ${new Date().toISOString().slice(0, 10)}: ${itemListText}. Total ₹${txResult.totalAmount}, Paid ₹${txResult.paidAmount}, Outstanding ₹${txResult.customerOutstanding}.`,
@@ -476,8 +508,8 @@ export async function execOrderCreate(
     return {
       tool: "order.create",
       status: "success",
-      summary: `Order ${txResult.orderNumber} & Invoice ${txResult.invoiceNumber} created for ${customer.name}. Total ₹${txResult.totalAmount}, Paid ₹${txResult.paidAmount}. Customer outstanding: ₹${txResult.customerOutstanding}.`,
-      data: { ...txResult, customerName: customer.name, geniffySaved: memSaved },
+      summary: `Order ${txResult.orderNumber} & Invoice ${txResult.invoiceNumber} created for ${effectiveCustomerName}. Total ₹${txResult.totalAmount}, Paid ₹${txResult.paidAmount}. Customer outstanding: ₹${txResult.customerOutstanding}.`,
+      data: { ...txResult, customerId: effectiveCustomerId, customerName: effectiveCustomerName, geniffySaved: memSaved },
     };
   } catch (err) {
     if (err instanceof DhandlyError) {
@@ -593,6 +625,16 @@ export async function execOrderRepeat(
     };
   }
 
+  await ensureActiveLease(ctx);
+  const repeatIdemKey = deriveMessageScopedKey(ctx, "order.repeat", args.idempotencyKey);
+  if (!repeatIdemKey) {
+    return {
+      tool: "order.repeat",
+      status: "error",
+      summary: "A persistent confirmationToken or idempotencyKey is required for atomic repeat-order confirmation.",
+    };
+  }
+
   const txResult = await createOrderTransaction({
     shopId: ctx.shop.id,
     customerId: customer.id,
@@ -601,7 +643,7 @@ export async function execOrderRepeat(
     paymentMethod: args.paymentMethod,
     source: "repeat",
     notes: `Repeat of ${lastOrder.order_number}`,
-    idempotencyKey: args.idempotencyKey,
+    idempotencyKey: repeatIdemKey,
   });
 
   if (!txResult.idempotentReplay) {
@@ -678,6 +720,8 @@ export async function execPaymentRecord(
     };
   }
 
+  await ensureActiveLease(ctx);
+
   const res = await recordPayment({
     shopId: ctx.shop.id,
     customerId: customer.id,
@@ -727,19 +771,33 @@ export async function execExpenseCreate(
   rawArgs: unknown
 ): Promise<ExecutedAction> {
   const args = ExpenseCreateSchema.parse(rawArgs);
-  const expense = await createExpense(ctx.shop.id, args);
-  await logActivity(ctx.shop.id, {
-    actorUserId: ctx.userId,
-    actionType: "expense.create",
-    entityType: "expense",
-    entityId: expense.id,
-    summary: `Recorded expense ₹${expense.amount} (${expense.category}): ${expense.description}`,
+  await ensureActiveLease(ctx);
+  const expenseIdemKey = deriveMessageScopedKey(ctx, "expense.create", args.idempotencyKey);
+  if (!expenseIdemKey) {
+    return {
+      tool: "expense.create",
+      status: "error",
+      summary: "A persistent messageId or explicit idempotencyKey is required for atomic expense recording.",
+    };
+  }
+  const expense = await createExpense(ctx.shop.id, {
+    ...args,
+    idempotencyKey: expenseIdemKey,
   });
+  if (!expense.idempotentReplay) {
+    await logActivity(ctx.shop.id, {
+      actorUserId: ctx.userId,
+      actionType: "expense.create",
+      entityType: "expense",
+      entityId: expense.id,
+      summary: `Recorded expense ₹${expense.amount} (${expense.category}): ${expense.description}`,
+    });
+  }
   return {
     tool: "expense.create",
     status: "success",
     summary: `Recorded expense of ₹${expense.amount} for ${expense.description}.`,
-    data: { expense },
+    data: { expense, idempotentReplay: Boolean(expense.idempotentReplay) },
   };
 }
 
@@ -1000,6 +1058,7 @@ export async function execOrderCorrect(
   }
 
   try {
+    await ensureActiveLease(ctx);
     const corrIdemKey = deriveMessageScopedKey(ctx, "order.correct", args.idempotencyKey);
     if (!corrIdemKey) {
       return {
@@ -1144,6 +1203,7 @@ export async function execReturnCreate(
 
     const settlementType =
       args.refundMode === "cash_refund" ? "cash" : "advance";
+    await ensureActiveLease(ctx);
     const stableIdempotencyKey = deriveMessageScopedKey(ctx, "return.create", args.idempotencyKey);
     if (!stableIdempotencyKey) {
       return {

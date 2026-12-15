@@ -43,7 +43,6 @@ export function ChatAssistant({
   const [loading, setLoading] = useState(false);
   const [confirmingToken, setConfirmingToken] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
-  const confirmKeysRef = useRef<Map<string, string>>(new Map());
 
   useEffect(() => {
     fetch("/api/chat")
@@ -53,15 +52,38 @@ export function ChatAssistant({
           setConversationId(data.conversations[0].id);
         }
         if (Array.isArray(data?.messages) && data.messages.length > 0) {
+          const rawMsgs = data.messages.filter(
+            (m: { role: string }) => m.role === "user" || m.role === "assistant"
+          ) as Array<{ id: string; role: "user" | "assistant"; content: string; action_results?: ExecutedAction[] }>;
+          const confirmedRepeatIdx = rawMsgs.findLastIndex(
+            (m) =>
+              Array.isArray(m.action_results) &&
+              m.action_results.some((a) => a.tool === "order.repeat" && a.status === "success")
+          );
           setMessages(
-            data.messages
-              .filter((m: { role: string }) => m.role === "user" || m.role === "assistant")
-              .map((m: { id: string; role: "user" | "assistant"; content: string; action_results?: ExecutedAction[] }) => ({
+            rawMsgs.map((m, idx) => {
+              const actions = Array.isArray(m.action_results) ? m.action_results : undefined;
+              const pendingRepeat = actions?.find(
+                (a) => a.tool === "order.repeat" && a.status === "needs_confirmation"
+              );
+              const pendingToken = (pendingRepeat?.data as { confirmationToken?: string } | undefined)
+                ?.confirmationToken;
+              return {
                 id: m.id,
                 role: m.role,
                 content: m.content,
-                actions: Array.isArray(m.action_results) ? m.action_results : undefined,
-              }))
+                actions,
+                pendingConfirmation:
+                  pendingRepeat && pendingToken && idx > confirmedRepeatIdx
+                    ? {
+                        token: pendingToken,
+                        actionName: pendingRepeat.tool,
+                        description: pendingRepeat.summary,
+                        payload: pendingRepeat.data || {},
+                      }
+                    : undefined,
+              };
+            })
           );
         }
       })
@@ -145,11 +167,7 @@ export function ChatAssistant({
         customerId?: string;
         items?: Array<{ productId: string; quantity: number }>;
       };
-      let idemKey = confirmKeysRef.current.get(pending.token);
-      if (!idemKey) {
-        idemKey = `repeat-${crypto.randomUUID()}`;
-        confirmKeysRef.current.set(pending.token, idemKey);
-      }
+      const idemKey = `repeat-confirm-${pending.token}`;
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -159,6 +177,7 @@ export function ChatAssistant({
           confirmRepeatOrder: {
             customerNameOrId: payload.customerId || payload.customerName || "",
             additionalItems: [],
+            confirmationToken: pending.token,
             idempotencyKey: idemKey,
           },
         }),

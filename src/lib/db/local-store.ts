@@ -46,6 +46,9 @@ export interface LocalChatRequestLock {
   response?: ChatTurnResponse;
   error_message?: string;
   has_financial_mutation: boolean;
+  lease_token: string;
+  lease_expires_at: string;
+  fence_version: number;
   created_at: string;
   updated_at: string;
 }

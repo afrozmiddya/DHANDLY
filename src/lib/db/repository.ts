@@ -46,7 +46,8 @@ export class DhandlyError extends Error {
 
 export interface CreateOrderInput {
   shopId: string;
-  customerId: string;
+  customerId?: string;
+  newCustomerName?: string;
   items: Array<{ productId: string; quantity: number }>;
   paymentAmount?: number;
   paymentMethod?: "cash" | "upi" | "bank_transfer" | "card" | "other";
@@ -57,6 +58,7 @@ export interface CreateOrderInput {
 }
 
 export interface CreateOrderResult {
+  customerId?: string;
   orderId: string;
   orderNumber: string;
   invoiceId: string;
@@ -465,26 +467,57 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
   if (!input.idempotencyKey || !input.idempotencyKey.trim()) {
     throw new DhandlyError("Idempotency key is required for order creation", "VALIDATION");
   }
+  if (!input.customerId && (!input.newCustomerName || !input.newCustomerName.trim())) {
+    throw new DhandlyError("Customer ID or new customer name is required", "VALIDATION");
+  }
 
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(input.shopId);
     const payloadHash = computePayloadHash({
       shopId: input.shopId,
-      customerId: input.customerId,
+      customerId: input.customerId ?? null,
+      newCustomerName: input.customerId ? null : input.newCustomerName?.trim().toLowerCase() || null,
       items: input.items,
       paymentAmount: Number((input.paymentAmount ?? 0).toFixed(2)),
       paymentMethod: input.paymentMethod ?? "cash",
     });
-    const replayed = checkLocalIdempotency<CreateOrderResult>(
-      ds,
-      input.idempotencyKey,
-      "order.create",
-      payloadHash
-    );
+    let replayed: CreateOrderResult | null = null;
+    try {
+      replayed = checkLocalIdempotency<CreateOrderResult>(
+        ds,
+        input.idempotencyKey,
+        "order.create",
+        payloadHash
+      );
+    } catch (err) {
+      if (input.customerId && err instanceof DhandlyError && err.code === "CONFLICT") {
+        const meta = ds.idempotencyMeta.get(input.idempotencyKey);
+        const existingCustomer = ds.customers.find((c) => c.id === input.customerId);
+        const prevResult = ds.idempotencyKeys.get(input.idempotencyKey) as CreateOrderResult | undefined;
+        if (meta && existingCustomer && prevResult?.customerId === input.customerId) {
+          const altHash = computePayloadHash({
+            shopId: input.shopId,
+            customerId: null,
+            newCustomerName: existingCustomer.name.trim().toLowerCase(),
+            items: input.items,
+            paymentAmount: Number((input.paymentAmount ?? 0).toFixed(2)),
+            paymentMethod: input.paymentMethod ?? "cash",
+          });
+          if (altHash === meta.payloadHash) {
+            replayed = { ...prevResult, idempotentReplay: true };
+          }
+        }
+      }
+      if (!replayed) throw err;
+    }
     if (replayed) return replayed;
 
-    const customer = ds.customers.find((c) => c.id === input.customerId);
-    if (!customer) throw new DhandlyError("Customer not found in shop", "NOT_FOUND");
+    const resolvedCustomer = input.customerId
+      ? ds.customers.find((c) => c.id === input.customerId)
+      : undefined;
+    if (input.customerId && !resolvedCustomer) {
+      throw new DhandlyError("Customer not found in shop", "NOT_FOUND");
+    }
 
     // Validate all products & stock BEFORE mutating anything (atomic check)
     const resolvedItems: Array<{
@@ -515,6 +548,23 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
     }
 
     const now = new Date().toISOString();
+    const customer: Customer =
+      resolvedCustomer ??
+      (() => {
+        const created: Customer = {
+          id: randomUUID(),
+          shop_id: input.shopId,
+          name: input.newCustomerName!.trim(),
+          phone: null,
+          address: null,
+          notes: null,
+          credit_limit: 0,
+          created_at: now,
+          updated_at: now,
+        };
+        ds.customers.push(created);
+        return created;
+      })();
     const today = input.deliveryDate || now.slice(0, 10);
     const orderId = randomUUID();
     const invoiceId = randomUUID();
@@ -677,6 +727,7 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
     const custBal = computeCustomerBalances(ds).find((b) => b.id === customer.id);
 
     const result: CreateOrderResult = {
+      customerId: customer.id,
       orderId,
       orderNumber,
       invoiceId,
@@ -699,7 +750,8 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
     if (input.idempotencyKey) {
       const payloadHash = computePayloadHash({
         shopId: input.shopId,
-        customerId: input.customerId,
+        customerId: input.customerId ?? null,
+        newCustomerName: input.customerId ? null : input.newCustomerName?.trim().toLowerCase() || null,
         items: input.items,
         paymentAmount: Number((input.paymentAmount ?? 0).toFixed(2)),
         paymentMethod: input.paymentMethod ?? "cash",
@@ -713,7 +765,7 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
   const db = getAdmin();
   const { data, error } = await db.rpc("create_order_tx", {
     p_shop_id: input.shopId,
-    p_customer_id: input.customerId,
+    p_customer_id: input.customerId || null,
     p_items: input.items.map((i) => ({ product_id: i.productId, quantity: i.quantity })),
     p_payment_amount: input.paymentAmount ?? 0,
     p_payment_method: input.paymentMethod ?? "cash",
@@ -721,6 +773,7 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
     p_notes: input.notes ?? null,
     p_source: input.source ?? "chat",
     p_idempotency_key: input.idempotencyKey ?? null,
+    p_new_customer_name: input.customerId ? null : (input.newCustomerName?.trim() || null),
   });
 
   if (error) {
@@ -733,6 +786,8 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
     throw new Error(error.message);
   }
 
+  const effectiveCustomerId = (data.customer_id as string | undefined) || input.customerId!;
+
   const { data: orderItemsRows } = await db
     .from("order_items")
     .select("*")
@@ -742,10 +797,11 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
     .from("customer_balances_v")
     .select("outstanding_balance")
     .eq("shop_id", input.shopId)
-    .eq("customer_id", input.customerId)
+    .eq("customer_id", effectiveCustomerId)
     .maybeSingle();
 
   return {
+    customerId: effectiveCustomerId,
     orderId: data.order_id,
     orderNumber: data.order_number,
     invoiceId: data.invoice_id,
@@ -754,6 +810,7 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
     totalAmount: Number(data.total_amount),
     paidAmount: Number(data.paid_amount),
     invoiceStatus: data.invoice_status,
+    idempotentReplay: Boolean(data.idempotent_replay),
     items: (orderItemsRows || []).map((r) => ({
       productId: r.product_id,
       productName: r.product_name,
@@ -763,7 +820,6 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
       lineTotal: Number(r.line_total),
     })),
     customerOutstanding: Number(balRow?.outstanding_balance ?? 0),
-    idempotentReplay: Boolean(data.idempotent_replay),
   };
 }
 
@@ -1277,44 +1333,107 @@ export async function listExpenses(shopId: string): Promise<Expense[]> {
 
 export async function createExpense(
   shopId: string,
-  input: { category: string; description: string; amount: number; paymentMethod?: string; expenseDate?: string }
-): Promise<Expense> {
+  input: {
+    category: string;
+    description: string;
+    amount: number;
+    paymentMethod?: string;
+    expenseDate?: string;
+    vendor?: string;
+    referenceNumber?: string;
+    notes?: string;
+    idempotencyKey?: string;
+  }
+): Promise<Expense & { idempotentReplay?: boolean }> {
   if (input.amount <= 0) throw new DhandlyError("Expense amount must be positive", "VALIDATION");
+  if (!input.description || !input.description.trim()) {
+    throw new DhandlyError("Expense description is required", "VALIDATION");
+  }
+  if (!input.idempotencyKey || !input.idempotencyKey.trim()) {
+    throw new DhandlyError("Idempotency key is required for expense creation", "VALIDATION");
+  }
+
   const today = input.expenseDate || new Date().toISOString().slice(0, 10);
+  const category = input.category?.trim() || "general";
+  const description = input.description.trim();
+  const paymentMethod = input.paymentMethod?.trim() || "cash";
+  const amount = Number(input.amount.toFixed(2));
+  const vendor = input.vendor?.trim() || null;
+  const referenceNumber = input.referenceNumber?.trim() || null;
+  const notes = input.notes?.trim() || null;
 
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(shopId);
+    const payloadHash = computePayloadHash({
+      shopId,
+      category,
+      description,
+      amount,
+      paymentMethod,
+      expenseDate: today,
+      vendor,
+      referenceNumber,
+      notes,
+    });
+    const replayed = checkLocalIdempotency<Expense & { idempotentReplay?: boolean }>(
+      ds,
+      input.idempotencyKey,
+      "expense.create",
+      payloadHash
+    );
+    if (replayed) return replayed;
+
     const now = new Date().toISOString();
     const exp: Expense = {
       id: randomUUID(),
       shop_id: shopId,
-      category: input.category,
-      description: input.description,
-      amount: Number(input.amount.toFixed(2)),
-      payment_method: input.paymentMethod || "cash",
+      category,
+      description,
+      amount,
+      payment_method: paymentMethod,
       expense_date: today,
+      vendor,
+      reference_number: referenceNumber,
+      notes,
+      status: "active",
       created_at: now,
       updated_at: now,
     };
     ds.expenses.unshift(exp);
-    return exp;
+    saveLocalIdempotency(ds, input.idempotencyKey, "expense.create", payloadHash, exp);
+    return { ...exp, idempotentReplay: false };
   }
 
   const db = getAdmin();
-  const { data, error } = await db
-    .from("expenses")
-    .insert({
-      shop_id: shopId,
-      category: input.category,
-      description: input.description,
-      amount: input.amount,
-      payment_method: input.paymentMethod || "cash",
-      expense_date: today,
-    })
-    .select("*")
-    .single();
-  if (error) throw new Error(error.message);
-  return { ...data, amount: Number(data.amount) };
+  const { data, error } = await db.rpc("create_expense_tx", {
+    p_shop_id: shopId,
+    p_category: category,
+    p_description: description,
+    p_amount: amount,
+    p_payment_method: paymentMethod,
+    p_expense_date: today,
+    p_vendor: vendor,
+    p_reference_number: referenceNumber,
+    p_notes: notes,
+    p_idempotency_key: input.idempotencyKey,
+  });
+
+  if (error) {
+    if (error.message.includes("Idempotency conflict") || error.message.includes("already used for operation")) {
+      throw new DhandlyError(error.message, "CONFLICT");
+    }
+    if (error.message.includes("must be positive") || error.message.includes("required")) {
+      throw new DhandlyError(error.message, "VALIDATION");
+    }
+    throw new Error(error.message);
+  }
+
+  const row = (data as { expense: Expense; idempotentReplay?: boolean }).expense;
+  return {
+    ...row,
+    amount: Number(row.amount),
+    idempotentReplay: Boolean((data as { idempotentReplay?: boolean }).idempotentReplay),
+  };
 }
 
 export async function listReminders(shopId: string): Promise<Reminder[]> {
@@ -1685,10 +1804,8 @@ export async function updateBusinessSettings(
   return data;
 }
 
-const CHAT_LOCK_STALE_MS = 90_000;
-
 export type ChatRequestClaimResult =
-  | { state: "claimed" }
+  | { state: "claimed"; leaseToken: string; fenceVersion: number }
   | { state: "completed"; response: ChatTurnResponse };
 
 export async function claimChatRequest(params: {
@@ -1696,14 +1813,18 @@ export async function claimChatRequest(params: {
   messageId: string;
   conversationId: string;
   userId: string;
+  leaseSeconds?: number;
 }): Promise<ChatRequestClaimResult> {
-  const now = new Date().toISOString();
-  const staleBefore = new Date(Date.now() - CHAT_LOCK_STALE_MS).toISOString();
+  const leaseSeconds = Math.max(params.leaseSeconds ?? 120, 1);
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const leaseExpiresAt = new Date(nowMs + leaseSeconds * 1000).toISOString();
 
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(params.shopId);
     const existing = ds.chatRequestLocks.get(params.messageId);
     if (!existing) {
+      const leaseToken = randomUUID();
       ds.chatRequestLocks.set(params.messageId, {
         shop_id: params.shopId,
         message_id: params.messageId,
@@ -1711,10 +1832,13 @@ export async function claimChatRequest(params: {
         user_id: params.userId,
         status: "processing",
         has_financial_mutation: false,
+        lease_token: leaseToken,
+        lease_expires_at: leaseExpiresAt,
+        fence_version: 1,
         created_at: now,
         updated_at: now,
       });
-      return { state: "claimed" };
+      return { state: "claimed", leaseToken, fenceVersion: 1 };
     }
     if (existing.status === "completed" && existing.response) {
       return { state: "completed", response: existing.response };
@@ -1725,71 +1849,77 @@ export async function claimChatRequest(params: {
         "CONFLICT"
       );
     }
-    if (existing.status === "processing" && existing.updated_at > staleBefore) {
+    if (existing.status === "processing" && existing.lease_expires_at > now) {
       throw new DhandlyError("This message is already being processed. Please wait.", "CONFLICT");
     }
+    const newLease = randomUUID();
     existing.status = "processing";
+    existing.lease_token = newLease;
+    existing.lease_expires_at = leaseExpiresAt;
+    existing.fence_version += 1;
     existing.updated_at = now;
     existing.error_message = undefined;
-    return { state: "claimed" };
+    return { state: "claimed", leaseToken: newLease, fenceVersion: existing.fence_version };
   }
 
   const db = getAdmin();
-  const { error: insErr } = await db.from("chat_request_locks").insert({
-    shop_id: params.shopId,
-    message_id: params.messageId,
-    conversation_id: params.conversationId,
-    user_id: params.userId,
-    status: "processing",
-    has_financial_mutation: false,
-    updated_at: now,
+  const { data, error } = await db.rpc("claim_chat_request_tx", {
+    p_shop_id: params.shopId,
+    p_message_id: params.messageId,
+    p_conversation_id: params.conversationId,
+    p_user_id: params.userId,
+    p_lease_seconds: leaseSeconds,
   });
 
-  if (!insErr) return { state: "claimed" };
-  if (insErr.code !== "23505") {
-    throw new Error(insErr.message);
+  if (error) {
+    if (
+      error.message.includes("already being processed") ||
+      error.message.includes("already recorded a financial mutation")
+    ) {
+      throw new DhandlyError(error.message, "CONFLICT");
+    }
+    throw new Error(error.message);
   }
 
-  const { data: existing, error: selErr } = await db
-    .from("chat_request_locks")
-    .select("*")
-    .eq("shop_id", params.shopId)
-    .eq("message_id", params.messageId)
-    .single();
-  if (selErr) throw new Error(selErr.message);
+  const res = data as ChatRequestClaimResult;
+  return res;
+}
 
-  if (existing.status === "completed" && existing.response) {
-    return { state: "completed", response: existing.response as ChatTurnResponse };
-  }
-  if (existing.has_financial_mutation) {
-    throw new DhandlyError(
-      "A previous attempt for this message already recorded a financial mutation. Please refresh your ledger before retrying.",
-      "CONFLICT"
-    );
-  }
-  if (existing.status === "processing" && existing.updated_at > staleBefore) {
-    throw new DhandlyError("This message is already being processed. Please wait.", "CONFLICT");
+export async function markChatRequestMutated(params: {
+  shopId: string;
+  messageId: string;
+  leaseToken: string;
+}): Promise<void> {
+  const now = new Date().toISOString();
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(params.shopId);
+    const existing = ds.chatRequestLocks.get(params.messageId);
+    if (!existing || existing.lease_token !== params.leaseToken || existing.status !== "processing") {
+      throw new DhandlyError("Chat request ownership lost or expired; aborting mutation", "CONFLICT");
+    }
+    existing.has_financial_mutation = true;
+    existing.updated_at = now;
+    return;
   }
 
-  const { data: reclaimed, error: updErr } = await db
-    .from("chat_request_locks")
-    .update({ status: "processing", updated_at: now, error_message: null })
-    .eq("shop_id", params.shopId)
-    .eq("message_id", params.messageId)
-    .eq("has_financial_mutation", false)
-    .select("message_id")
-    .maybeSingle();
-
-  if (updErr) throw new Error(updErr.message);
-  if (!reclaimed) {
-    throw new DhandlyError("This message is already being processed or completed.", "CONFLICT");
+  const db = getAdmin();
+  const { error } = await db.rpc("mark_chat_request_mutated_tx", {
+    p_shop_id: params.shopId,
+    p_message_id: params.messageId,
+    p_lease_token: params.leaseToken,
+  });
+  if (error) {
+    if (error.message.includes("ownership lost") || error.message.includes("lease lost")) {
+      throw new DhandlyError(error.message, "CONFLICT");
+    }
+    throw new Error(error.message);
   }
-  return { state: "claimed" };
 }
 
 export async function completeChatRequest(params: {
   shopId: string;
   messageId: string;
+  leaseToken: string;
   response: ChatTurnResponse;
   hasFinancialMutation: boolean;
 }): Promise<void> {
@@ -1797,30 +1927,36 @@ export async function completeChatRequest(params: {
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(params.shopId);
     const existing = ds.chatRequestLocks.get(params.messageId);
-    if (existing) {
-      existing.status = "completed";
-      existing.response = params.response;
-      existing.has_financial_mutation = params.hasFinancialMutation;
-      existing.updated_at = now;
+    if (!existing || existing.lease_token !== params.leaseToken || existing.status !== "processing") {
+      throw new DhandlyError("Chat request ownership lost; cannot complete", "CONFLICT");
     }
+    existing.status = "completed";
+    existing.response = params.response;
+    existing.has_financial_mutation = existing.has_financial_mutation || params.hasFinancialMutation;
+    existing.updated_at = now;
     return;
   }
+
   const db = getAdmin();
-  await db
-    .from("chat_request_locks")
-    .update({
-      status: "completed",
-      response: params.response,
-      has_financial_mutation: params.hasFinancialMutation,
-      updated_at: now,
-    })
-    .eq("shop_id", params.shopId)
-    .eq("message_id", params.messageId);
+  const { error } = await db.rpc("complete_chat_request_tx", {
+    p_shop_id: params.shopId,
+    p_message_id: params.messageId,
+    p_lease_token: params.leaseToken,
+    p_response: params.response,
+    p_has_financial_mutation: params.hasFinancialMutation,
+  });
+  if (error) {
+    if (error.message.includes("ownership lost")) {
+      throw new DhandlyError(error.message, "CONFLICT");
+    }
+    throw new Error(error.message);
+  }
 }
 
 export async function failChatRequest(params: {
   shopId: string;
   messageId: string;
+  leaseToken: string;
   errorMessage: string;
   hasFinancialMutation: boolean;
 }): Promise<void> {
@@ -1828,23 +1964,21 @@ export async function failChatRequest(params: {
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(params.shopId);
     const existing = ds.chatRequestLocks.get(params.messageId);
-    if (existing) {
+    if (existing && existing.lease_token === params.leaseToken && existing.status === "processing") {
       existing.status = "failed";
       existing.error_message = params.errorMessage;
-      existing.has_financial_mutation = params.hasFinancialMutation;
+      existing.has_financial_mutation = existing.has_financial_mutation || params.hasFinancialMutation;
       existing.updated_at = now;
     }
     return;
   }
+
   const db = getAdmin();
-  await db
-    .from("chat_request_locks")
-    .update({
-      status: "failed",
-      error_message: params.errorMessage,
-      has_financial_mutation: params.hasFinancialMutation,
-      updated_at: now,
-    })
-    .eq("shop_id", params.shopId)
-    .eq("message_id", params.messageId);
+  await db.rpc("fail_chat_request_tx", {
+    p_shop_id: params.shopId,
+    p_message_id: params.messageId,
+    p_lease_token: params.leaseToken,
+    p_error_message: params.errorMessage,
+    p_has_financial_mutation: params.hasFinancialMutation,
+  });
 }

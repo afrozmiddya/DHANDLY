@@ -778,7 +778,12 @@ export function ExpensesModule({
     const res = await fetch("/api/expenses", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ category, description, amount: Number(amount) }),
+      body: JSON.stringify({
+        category,
+        description,
+        amount: Number(amount),
+        idempotencyKey: `exp-ui-${crypto.randomUUID()}`,
+      }),
     });
     if (res.ok) {
       setDescription("");

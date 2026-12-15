@@ -18,14 +18,17 @@ import {
   listOrders,
   listPayments,
   listProducts,
+  markChatRequestMutated,
   recordPayment,
 } from "@/lib/db/repository";
 import { POST as chatPost } from "@/app/api/chat/route";
 import { NextRequest } from "next/server";
 import { createStandaloneInvoice, listCustomerLedger, listReturns } from "@/lib/db/erp-repository";
 import {
+  execExpenseCreate,
   execOrderCorrect,
   execOrderCreate,
+  execOrderRepeat,
   execPaymentRecord,
   execProductUpdate,
   execReturnCreate,
@@ -759,17 +762,162 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
       actions: [],
       memoryContext: { used: false, provider: "geniffy" as const, spaceId: TEST_SHOP.geniffy_space_id, savedCount: 0, correctedCount: 0 },
     };
-    await completeChatRequest({ shopId: TEST_SHOP.id, messageId: lockMsgId, response: storedResp, hasFinancialMutation: true });
+    await completeChatRequest({
+      shopId: TEST_SHOP.id,
+      messageId: lockMsgId,
+      leaseToken: c1.state === "claimed" ? c1.leaseToken : "",
+      response: storedResp,
+      hasFinancialMutation: true,
+    });
     const replayedTurn = await claimChatRequest({ shopId: TEST_SHOP.id, messageId: lockMsgId, conversationId: convA.id, userId: TEST_SHOP.owner_id });
     expect(replayedTurn.state).toBe("completed");
     if (replayedTurn.state === "completed") expect(replayedTurn.response.reply).toBe("Stored reply");
 
     // Interrupted request with committed financial mutation cannot blindly re-execute
     const failMsgId = randomUUID();
-    await claimChatRequest({ shopId: TEST_SHOP.id, messageId: failMsgId, conversationId: convA.id, userId: TEST_SHOP.owner_id });
-    await failChatRequest({ shopId: TEST_SHOP.id, messageId: failMsgId, errorMessage: "Timeout", hasFinancialMutation: true });
+    const cFail = await claimChatRequest({ shopId: TEST_SHOP.id, messageId: failMsgId, conversationId: convA.id, userId: TEST_SHOP.owner_id });
+    expect(cFail.state).toBe("claimed");
+    if (cFail.state === "claimed") {
+      await markChatRequestMutated({ shopId: TEST_SHOP.id, messageId: failMsgId, leaseToken: cFail.leaseToken });
+      await failChatRequest({ shopId: TEST_SHOP.id, messageId: failMsgId, leaseToken: cFail.leaseToken, errorMessage: "Timeout", hasFinancialMutation: true });
+    }
     await expect(
       claimChatRequest({ shopId: TEST_SHOP.id, messageId: failMsgId, conversationId: convA.id, userId: TEST_SHOP.owner_id })
     ).rejects.toThrow(/already recorded a financial mutation/i);
+  });
+
+  it("Phase 1 Final Closure: lease fencing, expense idempotency, atomic customer creation, and repeat-order confirmation", async () => {
+    await createProduct(TEST_SHOP.id, { name: "Basmati Rice", unit: "kg", price: 100, stockQty: 10 });
+
+    // 1. Lease fencing: expired claim cannot be completed by old worker
+    const conv = await getOrCreateConversation(TEST_SHOP.id, TEST_SHOP.owner_id);
+    const leaseMsgId = randomUUID();
+    const w1 = await claimChatRequest({ shopId: TEST_SHOP.id, messageId: leaseMsgId, conversationId: conv.id, userId: TEST_SHOP.owner_id, leaseSeconds: 1 });
+    expect(w1.state).toBe("claimed");
+    await new Promise((r) => setTimeout(r, 1100));
+    const w2 = await claimChatRequest({ shopId: TEST_SHOP.id, messageId: leaseMsgId, conversationId: conv.id, userId: TEST_SHOP.owner_id, leaseSeconds: 120 });
+    expect(w2.state).toBe("claimed");
+    if (w1.state === "claimed" && w2.state === "claimed") {
+      expect(w2.fenceVersion).toBe(2);
+      await expect(
+        markChatRequestMutated({ shopId: TEST_SHOP.id, messageId: leaseMsgId, leaseToken: w1.leaseToken })
+      ).rejects.toThrow(/ownership lost/i);
+      await expect(
+        completeChatRequest({
+          shopId: TEST_SHOP.id,
+          messageId: leaseMsgId,
+          leaseToken: w1.leaseToken,
+          response: {
+            conversationId: conv.id,
+            reply: "Stale",
+            actions: [],
+            memoryContext: { used: false, provider: "geniffy", spaceId: TEST_SHOP.geniffy_space_id, savedCount: 0, correctedCount: 0 },
+          },
+          hasFinancialMutation: false,
+        })
+      ).rejects.toThrow(/ownership lost/i);
+    }
+
+    // 2. Expense idempotency, conflict, missing key fail-closed, and zero duplicate activity logs
+    const expMissing = await execExpenseCreate(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id },
+      { category: "transport", description: "Auto fare", amount: 120, paymentMethod: "cash" }
+    );
+    expect(expMissing.status).toBe("error");
+
+    const ds = getOrCreateShopDataset(TEST_SHOP.id);
+    const msgExpId = randomUUID();
+    const e1 = await execExpenseCreate(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: msgExpId, userMessage: "Paid ₹120 auto fare" },
+      { category: "transport", description: "Auto fare", amount: 120, paymentMethod: "cash" }
+    );
+    expect(e1.status).toBe("success");
+    const logsAfterE1 = ds.activityLogs.length;
+
+    const e2 = await execExpenseCreate(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: msgExpId, userMessage: "Paid ₹120 auto fare" },
+      { category: "transport", description: "Auto fare", amount: 120, paymentMethod: "cash" }
+    );
+    expect(e2.status).toBe("success");
+    expect(ds.expenses).toHaveLength(1);
+    expect(ds.activityLogs.length).toBe(logsAfterE1);
+
+    await expect(
+      execExpenseCreate(
+        { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: msgExpId, userMessage: "Paid ₹250 auto fare" },
+        { category: "transport", description: "Auto fare", amount: 250, paymentMethod: "cash" }
+      )
+    ).rejects.toThrow(/Idempotency conflict/i);
+
+    // 3. Atomic customer creation during order creation: failed order (insufficient stock) leaves 0 orphan customers
+    const failOrder = await execOrderCreate(
+      {
+        shop: TEST_SHOP,
+        userId: TEST_SHOP.owner_id,
+        messageId: randomUUID(),
+        userMessage: "Order 50 kg Basmati Rice for Ghost Buyer",
+      },
+      {
+        customerNameOrId: "Ghost Buyer",
+        createCustomerIfMissing: true,
+        items: [{ productNameOrId: "Basmati Rice", quantity: 50 }],
+        paymentAmount: 0,
+      }
+    );
+    expect(failOrder.status).toBe("error");
+    expect((await listCustomers(TEST_SHOP.id)).some((c) => c.name === "Ghost Buyer")).toBe(false);
+
+    // Partial name must not silently merge when creating customer
+    await createCustomer(TEST_SHOP.id, { name: "Ramesh" });
+    const partialRes = await execOrderCreate(
+      {
+        shop: TEST_SHOP,
+        userId: TEST_SHOP.owner_id,
+        messageId: randomUUID(),
+        userMessage: "Order 2 kg Basmati Rice for Ram",
+      },
+      {
+        customerNameOrId: "Ram",
+        createCustomerIfMissing: true,
+        items: [{ productNameOrId: "Basmati Rice", quantity: 2 }],
+        paymentAmount: 0,
+      }
+    );
+    expect(partialRes.status).toBe("needs_clarification");
+
+    // 4. Repeat-order confirmation replay & conflict
+    const ramesh = (await listCustomers(TEST_SHOP.id)).find((c) => c.name === "Ramesh")!;
+    const baseOrd = await createOrderTransaction({
+      shopId: TEST_SHOP.id,
+      customerId: ramesh.id,
+      items: [{ productId: ds.products[0].id, quantity: 1 }],
+      idempotencyKey: `base-ord-${randomUUID()}`,
+    });
+    expect(baseOrd.orderId).toBeTruthy();
+
+    const confirmKey = `repeat-confirm-${randomUUID()}`;
+    const rep1 = await execOrderRepeat(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id },
+      { customerNameOrId: ramesh.id, additionalItems: [], confirmExecute: true, idempotencyKey: confirmKey }
+    );
+    const rep2 = await execOrderRepeat(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id },
+      { customerNameOrId: ramesh.id, additionalItems: [], confirmExecute: true, idempotencyKey: confirmKey }
+    );
+    expect(rep1.status).toBe("success");
+    expect(rep2.status).toBe("success");
+    expect(await listOrders(TEST_SHOP.id)).toHaveLength(2); // 1 base + 1 repeated
+
+    await expect(
+      execOrderRepeat(
+        { shop: TEST_SHOP, userId: TEST_SHOP.owner_id },
+        {
+          customerNameOrId: ramesh.id,
+          additionalItems: [{ productNameOrId: "Basmati Rice", quantity: 2 }],
+          confirmExecute: true,
+          idempotencyKey: confirmKey,
+        }
+      )
+    ).rejects.toThrow(/Idempotency conflict/i);
   });
 });

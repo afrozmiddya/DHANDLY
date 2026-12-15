@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { generateText, tool } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 import { z } from "zod";
@@ -521,6 +522,7 @@ export async function runBusinessAssistantTurn(params: {
       await completeChatRequest({
         shopId: params.shop.id,
         messageId: params.messageId,
+        leaseToken: claim.leaseToken,
         response,
         hasFinancialMutation: false,
       });
@@ -535,6 +537,7 @@ export async function runBusinessAssistantTurn(params: {
       userId: params.userId,
       conversationId: conv.id,
       messageId: userMsg.id,
+      leaseToken: claim.leaseToken,
       userMessage: params.message,
       operationCounters: {},
       onMemorySaved: () => {
@@ -703,9 +706,13 @@ export async function runBusinessAssistantTurn(params: {
     replyText = result.text || actions.map((a) => a.summary).join("\n") || "Done.";
   }
 
-  await appendChatMessage(params.shop.id, conv.id, "assistant", replyText, actions);
-
   const pendingAction = actions.find((a) => a.status === "needs_confirmation");
+  const confirmationToken = pendingAction ? randomUUID() : undefined;
+  if (pendingAction && confirmationToken) {
+    pendingAction.data = { ...(pendingAction.data || {}), confirmationToken };
+  }
+
+  await appendChatMessage(params.shop.id, conv.id, "assistant", replyText, actions);
 
   const finalResponse: ChatTurnResponse = {
     conversationId: conv.id,
@@ -722,19 +729,21 @@ export async function runBusinessAssistantTurn(params: {
       correctedCount,
       error: memory.error,
     },
-    pendingConfirmation: pendingAction
-      ? {
-          token: conv.id,
-          actionName: pendingAction.tool,
-          description: pendingAction.summary,
-          payload: pendingAction.data || {},
-        }
-      : undefined,
+    pendingConfirmation:
+      pendingAction && confirmationToken
+        ? {
+            token: confirmationToken,
+            actionName: pendingAction.tool,
+            description: pendingAction.summary,
+            payload: pendingAction.data || {},
+          }
+        : undefined,
   };
 
   await completeChatRequest({
     shopId: params.shop.id,
     messageId: params.messageId,
+    leaseToken: claim.leaseToken,
     response: finalResponse,
     hasFinancialMutation: actions.some((a) => a.status === "success"),
   });
@@ -744,6 +753,7 @@ export async function runBusinessAssistantTurn(params: {
     await failChatRequest({
       shopId: params.shop.id,
       messageId: params.messageId,
+      leaseToken: claim.leaseToken,
       errorMessage: err instanceof Error ? err.message : "Assistant turn failed",
       hasFinancialMutation: actions.some((a) => a.status === "success"),
     });

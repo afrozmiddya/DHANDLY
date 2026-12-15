@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireShopContext } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
-import { listChatMessages } from "@/lib/db/repository";
+import { appendChatMessage, listChatMessages } from "@/lib/db/repository";
 import { runBusinessAssistantTurn } from "@/lib/ai/engine";
 import { execOrderRepeat } from "@/lib/ai/tools";
 
@@ -19,7 +19,11 @@ const ChatPostSchema = z
           .default([]),
         paymentAmount: z.number().nonnegative().default(0),
         paymentMethod: z.enum(["cash", "upi", "bank_transfer", "card", "other"]).default("cash"),
-        idempotencyKey: z.string().min(1),
+        confirmationToken: z.string().min(1).optional(),
+        idempotencyKey: z.string().min(1).optional(),
+      })
+      .refine((v) => Boolean(v.confirmationToken?.trim() || v.idempotencyKey?.trim()), {
+        message: "confirmationToken or idempotencyKey is required for repeat-order confirmation",
       })
       .optional(),
   })
@@ -51,16 +55,23 @@ export async function POST(req: NextRequest) {
 
     if (body.confirmRepeatOrder) {
       let savedCount = 0;
+      const effectiveKey = body.confirmRepeatOrder.confirmationToken?.trim()
+        ? `repeat-confirm-${body.confirmRepeatOrder.confirmationToken.trim()}`
+        : body.confirmRepeatOrder.idempotencyKey!.trim();
       const action = await execOrderRepeat(
         {
           shop: ctx.shop,
           userId: ctx.userId,
+          conversationId: body.conversationId,
           onMemorySaved: () => {
             savedCount += 1;
           },
         },
-        { ...body.confirmRepeatOrder, confirmExecute: true }
+        { ...body.confirmRepeatOrder, idempotencyKey: effectiveKey, confirmExecute: true }
       );
+      if (body.conversationId && action.status === "success" && !action.data?.idempotentReplay) {
+        await appendChatMessage(ctx.shop.id, body.conversationId, "assistant", action.summary, [action]);
+      }
       return NextResponse.json({
         conversationId: body.conversationId || "",
         reply: action.summary,

@@ -56,6 +56,7 @@ describePg("Independent-Connection PostgreSQL Concurrency & Financial Reconcilia
       "0003_wholesale_erp_upgrade.sql",
       "0004_p0_financial_safety_rpcs.sql",
       "0005_strict_replay_protection.sql",
+      "0006_phase1_final_closure.sql",
     ]) {
       const sql = fs.readFileSync(path.join(process.cwd(), "supabase/migrations", file), "utf8");
       await c1.query(sql);
@@ -429,5 +430,165 @@ describePg("Independent-Connection PostgreSQL Concurrency & Financial Reconcilia
     await expect(
       c2.query(claimSql, [SHOP_B, sharedMsgId, convB, OWNER_B])
     ).resolves.toBeDefined();
+  });
+
+  it("9. Lease & fencing ownership: stale recovery, old-worker fence rejection, and fail-closed mutation recovery", async () => {
+    const convA = "e5555555-5555-4555-8555-555555555551";
+    const msgLease = "f6666666-6666-4666-8666-666666666661";
+
+    // Worker 1 claims with 1-second lease
+    const claim1 = await c1.query<{ res: { state: string; leaseToken: string; fenceVersion: number } }>(
+      `SELECT public.claim_chat_request_tx($1, $2, $3, $4, 1) AS res`,
+      [SHOP_A, msgLease, convA, OWNER_A]
+    );
+    expect(claim1.rows[0].res.state).toBe("claimed");
+    expect(claim1.rows[0].res.fenceVersion).toBe(1);
+    const oldLease = claim1.rows[0].res.leaseToken;
+
+    // Worker 2 competing immediately -> rejected
+    await expect(
+      c2.query(`SELECT public.claim_chat_request_tx($1, $2, $3, $4, 120) AS res`, [
+        SHOP_A,
+        msgLease,
+        convA,
+        OWNER_A,
+      ])
+    ).rejects.toThrow(/already being processed/i);
+
+    // Wait for 1-second lease to expire, then Worker 2 recovers stale lock (fenceVersion = 2)
+    await new Promise((r) => setTimeout(r, 1200));
+    const claim2 = await c2.query<{ res: { state: string; leaseToken: string; fenceVersion: number } }>(
+      `SELECT public.claim_chat_request_tx($1, $2, $3, $4, 120) AS res`,
+      [SHOP_A, msgLease, convA, OWNER_A]
+    );
+    expect(claim2.rows[0].res.state).toBe("claimed");
+    expect(claim2.rows[0].res.fenceVersion).toBe(2);
+    const newLease = claim2.rows[0].res.leaseToken;
+
+    // Old Worker 1 attempts to mutate or complete using oldLease -> FENCED / REJECTED!
+    await expect(
+      c1.query(`SELECT public.mark_chat_request_mutated_tx($1, $2, $3)`, [SHOP_A, msgLease, oldLease])
+    ).rejects.toThrow(/ownership lost/i);
+    await expect(
+      c1.query(`SELECT public.complete_chat_request_tx($1, $2, $3, '{}'::jsonb, false)`, [
+        SHOP_A,
+        msgLease,
+        oldLease,
+      ])
+    ).rejects.toThrow(/ownership lost/i);
+
+    // Worker 2 marks financial mutation, then simulates crash (fail_chat_request_tx) -> subsequent reclaim MUST fail closed!
+    await c2.query(`SELECT public.mark_chat_request_mutated_tx($1, $2, $3)`, [SHOP_A, msgLease, newLease]);
+    await c2.query(`SELECT public.fail_chat_request_tx($1, $2, $3, 'Simulated crash', true)`, [
+      SHOP_A,
+      msgLease,
+      newLease,
+    ]);
+    await expect(
+      c3.query(`SELECT public.claim_chat_request_tx($1, $2, $3, $4, 120)`, [SHOP_A, msgLease, convA, OWNER_A])
+    ).rejects.toThrow(/already recorded a financial mutation/i);
+  });
+
+  it("10. Concurrent expense idempotency & payload conflict on independent connections", async () => {
+    const expKey = "exp-3conn-1";
+    const callExp = (client: Client) =>
+      client.query<{ res: { expense: { id: string; amount: number }; idempotentReplay: boolean } }>(
+        `SELECT public.create_expense_tx($1, 'utilities', 'Electricity bill', 450, 'upi', CURRENT_DATE, 'CESC', 'REF-1', NULL, $2) AS res`,
+        [SHOP_A, expKey]
+      );
+
+    const [r1, r2, r3] = await Promise.allSettled([callExp(c1), callExp(c2), callExp(c3)]);
+    const fulfilled = [r1, r2, r3].filter((r) => r.status === "fulfilled");
+    expect(fulfilled.length).toBeGreaterThanOrEqual(1);
+
+    const replay = await c2.query<{ res: { expense: { id: string }; idempotentReplay: boolean } }>(
+      `SELECT public.create_expense_tx($1, 'utilities', 'Electricity bill', 450, 'upi', CURRENT_DATE, 'CESC', 'REF-1', NULL, $2) AS res`,
+      [SHOP_A, expKey]
+    );
+    expect(replay.rows[0].res.idempotentReplay).toBe(true);
+
+    const expCount = await c1.query<{ cnt: string }>(
+      `SELECT count(*) AS cnt FROM public.expenses WHERE shop_id = $1 AND description = 'Electricity bill'`,
+      [SHOP_A]
+    );
+    expect(Number(expCount.rows[0].cnt)).toBe(1);
+
+    // Changed payload with same key -> Idempotency conflict!
+    await expect(
+      c3.query(
+        `SELECT public.create_expense_tx($1, 'utilities', 'Electricity bill', 500, 'upi', CURRENT_DATE, 'CESC', 'REF-1', NULL, $2)`,
+        [SHOP_A, expKey]
+      )
+    ).rejects.toThrow(/Idempotency conflict/i);
+
+    // Missing key -> fail closed
+    await expect(
+      c1.query(`SELECT public.create_expense_tx($1, 'general', 'Misc', 50, 'cash', CURRENT_DATE, NULL, NULL, NULL, NULL)`, [
+        SHOP_A,
+      ])
+    ).rejects.toThrow(/Idempotency key is required/i);
+  });
+
+  it("11. Atomic customer creation inside create_order_tx: failed order leaves 0 orphan customers, retry creates 1", async () => {
+    const prodId = "d5555555-5555-4555-8555-555555555556";
+
+    // Failed order (excessive qty -> insufficient stock) with p_new_customer_name -> rolls back customer creation too!
+    await expect(
+      c1.query(
+        `SELECT public.create_order_tx($1, NULL, $2::jsonb, 0, 'cash', CURRENT_DATE, NULL, 'chat', 'ord-newcust-fail', 'Ghost Customer')`,
+        [SHOP_A, JSON.stringify([{ product_id: prodId, quantity: 99999 }])]
+      )
+    ).rejects.toThrow(/Insufficient stock/i);
+
+    const ghostCheck = await c1.query<{ cnt: string }>(
+      `SELECT count(*) AS cnt FROM public.customers WHERE shop_id = $1 AND name = 'Ghost Customer'`,
+      [SHOP_A]
+    );
+    expect(Number(ghostCheck.rows[0].cnt)).toBe(0);
+
+    // Successful order + retry with same key -> exactly 1 customer & 1 order
+    const ok1 = await c1.query<{ res: { customer_id: string; order_id: string } }>(
+      `SELECT public.create_order_tx($1, NULL, $2::jsonb, 0, 'cash', CURRENT_DATE, NULL, 'chat', 'ord-newcust-ok', 'Atomic Buyer') AS res`,
+      [SHOP_A, JSON.stringify([{ product_id: prodId, quantity: 1 }])]
+    );
+    const ok2 = await c2.query<{ res: { customer_id: string; order_id: string; idempotent_replay?: boolean } }>(
+      `SELECT public.create_order_tx($1, NULL, $2::jsonb, 0, 'cash', CURRENT_DATE, NULL, 'chat', 'ord-newcust-ok', 'Atomic Buyer') AS res`,
+      [SHOP_A, JSON.stringify([{ product_id: prodId, quantity: 1 }])]
+    );
+    expect(ok2.rows[0].res.customer_id).toBe(ok1.rows[0].res.customer_id);
+    expect(ok2.rows[0].res.order_id).toBe(ok1.rows[0].res.order_id);
+    expect(ok2.rows[0].res.idempotent_replay).toBe(true);
+
+    const atomicCustCount = await c1.query<{ cnt: string }>(
+      `SELECT count(*) AS cnt FROM public.customers WHERE shop_id = $1 AND name = 'Atomic Buyer'`,
+      [SHOP_A]
+    );
+    expect(Number(atomicCustCount.rows[0].cnt)).toBe(1);
+  });
+
+  it("12. Repeat-order confirmation replay & conflict under concurrent/post-reload requests", async () => {
+    const custId = "c5555555-5555-4555-8555-555555555555";
+    const prodId = "d5555555-5555-4555-8555-555555555556";
+    const confirmKey = "repeat-confirm-77777777-7777-4777-8777-777777777777";
+
+    const r1 = await c1.query<{ res: { order_id: string } }>(
+      `SELECT public.create_order_tx($1, $2, $3::jsonb, 0, 'cash', CURRENT_DATE, 'Repeat test', 'repeat', $4) AS res`,
+      [SHOP_A, custId, JSON.stringify([{ product_id: prodId, quantity: 1 }]), confirmKey]
+    );
+    // Simulated post-reload duplicate confirmation on c2 with same confirmation token key -> replay
+    const r2 = await c2.query<{ res: { order_id: string; idempotent_replay?: boolean } }>(
+      `SELECT public.create_order_tx($1, $2, $3::jsonb, 0, 'cash', CURRENT_DATE, 'Repeat test', 'repeat', $4) AS res`,
+      [SHOP_A, custId, JSON.stringify([{ product_id: prodId, quantity: 1 }]), confirmKey]
+    );
+    expect(r2.rows[0].res.order_id).toBe(r1.rows[0].res.order_id);
+    expect(r2.rows[0].res.idempotent_replay).toBe(true);
+
+    // Changed payload with same confirmation key -> Idempotency conflict!
+    await expect(
+      c3.query(
+        `SELECT public.create_order_tx($1, $2, $3::jsonb, 0, 'cash', CURRENT_DATE, 'Repeat test', 'repeat', $4)`,
+        [SHOP_A, custId, JSON.stringify([{ product_id: prodId, quantity: 3 }]), confirmKey]
+      )
+    ).rejects.toThrow(/Idempotency conflict/i);
   });
 });
