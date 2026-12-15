@@ -53,6 +53,7 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
     await execMigrationFile("0005_strict_replay_protection.sql");
     await execMigrationFile("0006_phase1_final_closure.sql");
     await execMigrationFile("0007_phase2_invoice_cancel_hardening.sql");
+    await execMigrationFile("0008_phase2_add_order_item.sql");
 
     // Seed two isolated shops & owners
     await pg.exec(`
@@ -94,7 +95,7 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
         AND p.proname IN (
           'create_order_tx', 'record_payment_tx', 'correct_order_item_tx', 'create_product_return_tx',
           'claim_chat_request_tx', 'mark_chat_request_mutated_tx', 'complete_chat_request_tx', 'fail_chat_request_tx',
-          'create_expense_tx', 'cancel_invoice_tx'
+          'create_expense_tx', 'cancel_invoice_tx', 'add_order_item_tx'
         )
     `);
 
