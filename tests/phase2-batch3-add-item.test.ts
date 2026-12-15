@@ -84,9 +84,7 @@ describe("Phase 2 Batch 3: Add Items to Existing Orders", () => {
     const msgId = randomUUID();
     // Add 2 L Mustard Oil (200 * 2 + 5% GST = 420 -> new total = 1370)
     const add1 = await execOrderAddItem(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: msgId,
         userMessage: `Add 2 litres Mustard Oil to invoice ${created.invoice.invoice_number}.`,
       },
@@ -111,9 +109,7 @@ describe("Phase 2 Batch 3: Add Items to Existing Orders", () => {
 
     // Same messageId replay -> no double stock deduction or duplicate activity log
     const addReplay = await execOrderAddItem(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: msgId,
         userMessage: `Add 2 litres Mustard Oil to invoice ${created.invoice.invoice_number}.`,
       },
@@ -129,9 +125,7 @@ describe("Phase 2 Batch 3: Add Items to Existing Orders", () => {
 
     // Same messageId conflicting quantity -> error (Idempotency conflict)
     const addConflict = await execOrderAddItem(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: msgId,
         userMessage: `Add 5 litres Mustard Oil to invoice ${created.invoice.invoice_number}.`,
       },
@@ -166,9 +160,7 @@ describe("Phase 2 Batch 3: Add Items to Existing Orders", () => {
 
     // Missing invoice/customer identification
     const missingRef = await execOrderAddItem(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: "Add 2 packs Biscuits to the order.",
       },
@@ -178,9 +170,7 @@ describe("Phase 2 Batch 3: Add Items to Existing Orders", () => {
 
     // Ambiguous customer invoices (Priya has 2 active orders, never picks first)
     const ambigInv = await execOrderAddItem(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: "Add 2 packs Biscuits to Priya Roy's order.",
       },
@@ -192,9 +182,7 @@ describe("Phase 2 Batch 3: Add Items to Existing Orders", () => {
 
     // Wrong customer
     const wrongCust = await execOrderAddItem(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: `Add 1 pack Biscuits to Rahul Das's invoice ${ord1.invoiceNumber}`,
       },
@@ -204,9 +192,7 @@ describe("Phase 2 Batch 3: Add Items to Existing Orders", () => {
 
     // Cross-shop invoice & product rejection
     const crossInv = await execOrderAddItem(
-      {
-        shop: SHOP_B,
-        userId: SHOP_B.owner_id,
+      { shop: SHOP_B, userId: SHOP_B.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: `Add 1 Shop B Oil to invoice ${ord1.invoiceNumber}`,
       },
@@ -226,9 +212,7 @@ describe("Phase 2 Batch 3: Add Items to Existing Orders", () => {
 
     // Insufficient stock
     const lowStock = await execOrderAddItem(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: `Add 100 packs Biscuits to invoice ${ord1.invoiceNumber}`,
       },
@@ -240,9 +224,7 @@ describe("Phase 2 Batch 3: Add Items to Existing Orders", () => {
     // Cancelled invoice rejection
     await cancelInvoice(SHOP_A.id, ord1.invoiceId, "Cancelled for test", SHOP_A.owner_id, `can-${randomUUID()}`);
     const afterCancel = await execOrderAddItem(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: `Add 1 pack Biscuits to invoice ${ord1.invoiceNumber}`,
       },
@@ -255,9 +237,7 @@ describe("Phase 2 Batch 3: Add Items to Existing Orders", () => {
     const conv = await getOrCreateConversation(SHOP_A.id, SHOP_A.owner_id);
     await appendChatMessage(SHOP_A.id, conv.id, "user", `Created ${ord2.invoiceNumber} for Priya Roy`);
     const historyOnly = await execOrderAddItem(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         conversationId: conv.id,
         messageId: randomUUID(),
         userMessage: "Add 2 packs Biscuits to the order we just created.",

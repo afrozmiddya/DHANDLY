@@ -12,7 +12,7 @@ import {
   getOrCreateConversation,
   recordPayment,
 } from "@/lib/db/repository";
-import { adjustProductStock, createStandaloneInvoice, updateCustomerDetails } from "@/lib/db/erp-repository";
+import { adjustProductStock, createStandaloneInvoice, setCustomerOpeningBalance, updateCustomerDetails } from "@/lib/db/erp-repository";
 import { filterScopedMemories } from "@/lib/geniffy/memory";
 import {
   findSingleCustomerInPriorContext,
@@ -20,15 +20,20 @@ import {
   validatePaymentAuthorization,
 } from "@/lib/ai/authorization";
 import {
+  execCustomerCreate,
   execInvoiceCancel,
+  execOrderAddItem,
+  execOrderCorrect,
+  execOrderCreate,
   execOrderRepeat,
   execPaymentCorrect,
   execProductCreate,
+  execReturnCreate,
   execReportDailyCollections,
 } from "@/lib/ai/tools";
-import { runOpenAiToolLoop } from "@/lib/ai/engine";
+import { runBusinessAssistantTurn, runOpenAiToolLoop } from "@/lib/ai/engine";
 import { requireShopRole } from "@/lib/auth/context";
-import { checkRateLimit, resetRateLimits } from "@/lib/rate-limit";
+import { checkDistributedRateLimit, checkRateLimit, resetRateLimits } from "@/lib/rate-limit";
 import { POST as chatPost, GET as chatGet } from "@/app/api/chat/route";
 import { POST as ordersPost } from "@/app/api/orders/route";
 import { POST as paymentsPost } from "@/app/api/payments/route";
@@ -228,7 +233,7 @@ describe("Phase 3 Security, Integrity & Adversarial Reliability Suite", () => {
       model: mockModel,
       systemPrompt: "test",
       userMessage: "Amit paid ₹500",
-      toolCtx: { shop: ds.shop, userId, userMessage: "Amit paid ₹500" },
+      toolCtx: { shop: ds.shop, userId, role: "owner" as const, userMessage: "Amit paid ₹500" },
       actions,
     });
     expect(actions).toHaveLength(1);
@@ -251,7 +256,7 @@ describe("Phase 3 Security, Integrity & Adversarial Reliability Suite", () => {
 
     const conv = await getOrCreateConversation(shopId, userId);
     const draft = await execOrderRepeat(
-      { shop: ds.shop, userId, conversationId: conv.id },
+      { shop: ds.shop, userId, role: "owner" as const, conversationId: conv.id },
       { customerNameOrId: cust.id, additionalItems: [{ productNameOrId: "Atta", quantity: 2 }], confirmExecute: false }
     );
     expect(draft.status).toBe("needs_confirmation");
@@ -443,5 +448,90 @@ describe("Phase 3 Security, Integrity & Adversarial Reliability Suite", () => {
     await expect(
       updateCustomerDetails(shopId, cust1.id, { name: "Beta Store" })
     ).rejects.toThrow(/already exists/i);
+  });
+
+  it("P3R-002, P3R-003 & P3R-004: mandatory idempotency, distributed Upstash rate limit fail-closed, and fail-closed RBAC", async () => {
+    const ds = getOrCreateShopDataset(shopId);
+    const cust = await createCustomer(shopId, { name: "RBAC Buyer" });
+    const prod = await createProduct(shopId, { name: "Sugar", unit: "kg", price: 50, stockQty: 20 });
+
+    // 1. Mandatory idempotency in application layer
+    await expect(
+      setCustomerOpeningBalance(shopId, cust.id, { type: "due", amount: 100, idempotencyKey: "   " })
+    ).rejects.toThrow(/Idempotency key is required/i);
+    await expect(
+      adjustProductStock(shopId, prod.id, { delta: 5, reason: "Audit", idempotencyKey: "" })
+    ).rejects.toThrow(/Idempotency key is required/i);
+
+    // 2. Fail-closed RBAC when role is missing or invalid
+    const noRoleCtx = { shop: ds.shop, userId, userMessage: "Create customer Test" };
+    const noRoleCust = await execCustomerCreate(noRoleCtx, { name: "Test" });
+    expect(noRoleCust.status).toBe("error");
+    expect(noRoleCust.summary).toContain("valid authenticated shop role is required");
+
+    const invalidRoleCtx = { shop: ds.shop, userId, role: "superadmin" as unknown as "owner", userMessage: "Order" };
+    const invRoleOrd = await execOrderCreate(invalidRoleCtx, {
+      customerNameOrId: cust.id,
+      items: [{ productNameOrId: prod.id, quantity: 1 }],
+    });
+    expect(invRoleOrd.status).toBe("error");
+    expect(invRoleOrd.summary).toContain("valid authenticated shop role is required");
+
+    await expect(
+      runBusinessAssistantTurn({
+        shop: ds.shop,
+        userId,
+        role: undefined as unknown as "owner",
+        message: "Hello",
+        messageId: randomUUID(),
+      })
+    ).rejects.toThrow(/Valid authenticated shop role is required/i);
+
+    // 3. Staff denied on restricted tools; manager permitted
+    const staffCtx = { shop: ds.shop, userId, role: "staff" as const, userMessage: "Correct" };
+    expect((await execOrderCorrect(staffCtx, { customerNameOrId: cust.id, productNameOrId: prod.id, newQuantity: 1 })).summary).toContain("Permission denied");
+    expect((await execOrderAddItem(staffCtx, { customerNameOrId: cust.id, productNameOrId: prod.id, quantity: 1 })).summary).toContain("Permission denied");
+    expect((await execReturnCreate(staffCtx, { customerNameOrId: cust.id, productNameOrId: prod.id, quantity: 1 })).summary).toContain("Permission denied");
+
+    // 4. Distributed Upstash Redis rate limiter + production fail-closed
+    const origEnv = { ...process.env };
+    const origFetch = globalThis.fetch;
+    try {
+      (process.env as Record<string, string | undefined>).NODE_ENV = "production";
+      delete process.env.UPSTASH_REDIS_REST_URL;
+      delete process.env.UPSTASH_REDIS_REST_TOKEN;
+
+      const prodMissing = await checkDistributedRateLimit("rl:chat:s1:u1", { limit: 2, windowMs: 60_000 });
+      expect(prodMissing.allowed).toBe(false);
+      expect(prodMissing.unavailable).toBe(true);
+
+      // Shared Upstash Redis counter across simulated instances
+      process.env.UPSTASH_REDIS_REST_URL = "https://mock-upstash.upstash.io";
+      process.env.UPSTASH_REDIS_REST_TOKEN = "mock-token";
+      let sharedCount = 0;
+      globalThis.fetch = (async () => {
+        sharedCount += 1;
+        return new Response(JSON.stringify({ result: [sharedCount, 60000] }), { status: 200 });
+      }) as typeof fetch;
+
+      const rA = await checkDistributedRateLimit("rl:chat:s1:u1", { limit: 2, windowMs: 60_000 });
+      const rB = await checkDistributedRateLimit("rl:chat:s1:u1", { limit: 2, windowMs: 60_000 });
+      const rC = await checkDistributedRateLimit("rl:chat:s1:u1", { limit: 2, windowMs: 60_000 });
+      expect(rA.allowed).toBe(true);
+      expect(rA.backend).toBe("upstash_redis");
+      expect(rB.allowed).toBe(true);
+      expect(rC.allowed).toBe(false);
+
+      // Redis outage in production fails closed
+      globalThis.fetch = (async () => {
+        throw new Error("ECONNREFUSED");
+      }) as typeof fetch;
+      const outage = await checkDistributedRateLimit("rl:chat:s1:u1", { limit: 2, windowMs: 60_000 });
+      expect(outage.allowed).toBe(false);
+      expect(outage.unavailable).toBe(true);
+    } finally {
+      process.env = origEnv;
+      globalThis.fetch = origFetch;
+    }
   });
 });

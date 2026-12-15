@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireShopContext } from "@/lib/auth/context";
+import { requireShopContext, requireShopRole } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
 import { createCustomer, logActivity } from "@/lib/db/repository";
 import { listCustomersWithAdvances, updateCustomerDetails } from "@/lib/db/erp-repository";
@@ -32,7 +32,8 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
-    const limited = enforceApiRateLimit("mutation", ctx.shop.id, ctx.userId);
+    requireShopRole(ctx, ["owner", "manager", "staff"]);
+    const limited = await enforceApiRateLimit("mutation", ctx.shop.id, ctx.userId);
     if (limited) return limited;
 
     const body = CreateCustomerSchema.parse(await req.json());

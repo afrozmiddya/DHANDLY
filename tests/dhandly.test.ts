@@ -28,7 +28,7 @@ import { DhandlyError } from "@/lib/db/repository";
 
 function getDemoCtx() {
   const ds = getOrCreateShopDataset(DEMO_SHOP_ID);
-  return { shop: ds.shop, userId: DEMO_USER_ID, messageId: crypto.randomUUID() };
+  return { shop: ds.shop, userId: DEMO_USER_ID, role: "owner" as const, messageId: crypto.randomUUID() };
 }
 
 describe("DHANDLY Core Business Operations & Safeguards", () => {
@@ -207,7 +207,7 @@ describe("DHANDLY Core Business Operations & Safeguards", () => {
 
   it("enforces shop-level tenant isolation", async () => {
     const shopB = getOrCreateShopDataset("22222222-2222-4222-8222-222222222222", "Other Shop");
-    const duesB = await execReportDues({ shop: shopB.shop, userId: "other-user" });
+    const duesB = await execReportDues({ shop: shopB.shop, userId: "other-user" , role: "owner"});
     expect((duesB.data?.customersWithDues as unknown[]).length).toBe(0);
   });
 });

@@ -55,6 +55,7 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
     await execMigrationFile("0007_phase2_invoice_cancel_hardening.sql");
     await execMigrationFile("0008_phase2_add_order_item.sql");
     await execMigrationFile("0009_phase3_financial_hardening.sql");
+    await execMigrationFile("0010_phase3_mandatory_idempotency.sql");
 
     // Seed two isolated shops & owners
     await pg.exec(`
@@ -405,5 +406,55 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
     await expect(
       pg.query(`SELECT public.correct_order_item_tx($1, $2, $3, 0, 'Remove dal', 'pg-rem-2')`, [SHOP_A, orderId, prod1])
     ).rejects.toThrow(/Cannot remove the only item/i);
+  });
+
+  it("9. Phase 3 Remediation (0010): set_opening_balance_tx & adjust_stock_tx reject null/empty/whitespace keys and replay safely", async () => {
+    const custId = "c7777777-7777-4777-8777-777777777777";
+    const prodId = "d7777777-7777-4777-8777-777777777777";
+    await pg.exec(`
+      INSERT INTO public.customers (id, shop_id, name, phone) VALUES ('${custId}', '${SHOP_A}', 'PG Idem Cust', '9000000007');
+      INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty) VALUES ('${prodId}', '${SHOP_A}', 'PG Idem Salt', 'kg', 25, 40);
+    `);
+
+    for (const badKey of [null, "", "   "]) {
+      await expect(
+        pg.query(`SELECT public.set_opening_balance_tx($1, $2, 'due', 100, $3, $4)`, [SHOP_A, custId, OWNER_A, badKey])
+      ).rejects.toThrow(/Idempotency key is required/i);
+
+      await expect(
+        pg.query(`SELECT public.adjust_stock_tx($1, $2, 5, 'Audit', $3, $4)`, [SHOP_A, prodId, OWNER_A, badKey])
+      ).rejects.toThrow(/Idempotency key is required/i);
+    }
+
+    // Valid key succeeds and replays without duplicating
+    const ob1 = await pg.query<{ res: { idempotentReplay: boolean } }>(
+      `SELECT public.set_opening_balance_tx($1, $2, 'due', 250, $3, 'pg-ob-0010-1') AS res`,
+      [SHOP_A, custId, OWNER_A]
+    );
+    expect(ob1.rows[0].res.idempotentReplay).toBe(false);
+
+    const obReplay = await pg.query<{ res: { idempotentReplay: boolean } }>(
+      `SELECT public.set_opening_balance_tx($1, $2, 'due', 250, $3, 'pg-ob-0010-1') AS res`,
+      [SHOP_A, custId, OWNER_A]
+    );
+    expect(obReplay.rows[0].res.idempotentReplay).toBe(true);
+
+    // Same key with different payload -> conflict
+    await expect(
+      pg.query(`SELECT public.set_opening_balance_tx($1, $2, 'due', 999, $3, 'pg-ob-0010-1')`, [SHOP_A, custId, OWNER_A])
+    ).rejects.toThrow(/Idempotency conflict/i);
+
+    const stk1 = await pg.query<{ res: { idempotentReplay: boolean } }>(
+      `SELECT public.adjust_stock_tx($1, $2, 10, 'Restock', $3, 'pg-stk-0010-1') AS res`,
+      [SHOP_A, prodId, OWNER_A]
+    );
+    expect(stk1.rows[0].res.idempotentReplay).toBe(false);
+    const stkReplay = await pg.query<{ res: { idempotentReplay: boolean } }>(
+      `SELECT public.adjust_stock_tx($1, $2, 10, 'Restock', $3, 'pg-stk-0010-1') AS res`,
+      [SHOP_A, prodId, OWNER_A]
+    );
+    expect(stkReplay.rows[0].res.idempotentReplay).toBe(true);
+    const prodRow = await pg.query<{ stock_qty: string }>(`SELECT stock_qty::text FROM public.products WHERE id = $1`, [prodId]);
+    expect(Number(prodRow.rows[0].stock_qty)).toBe(50);
   });
 });

@@ -55,7 +55,7 @@ describe("Phase 2 Conversational Reliability Regression Suite", () => {
 
     // 1. Add Rahim Stores
     const c1 = await execCustomerCreate(
-      { shop: ds.shop, userId, messageId: randomUUID(), userMessage: "Add a customer named Rahim Stores." },
+      { shop: ds.shop, userId, role: "owner" as const, messageId: randomUUID(), userMessage: "Add a customer named Rahim Stores." },
       { name: "Rahim Stores" }
     );
     expect(c1.status).toBe("success");
@@ -63,9 +63,7 @@ describe("Phase 2 Conversational Reliability Regression Suite", () => {
 
     // 2. Rename to Rahim Enterprise
     const u1 = await execCustomerUpdate(
-      {
-        shop: ds.shop,
-        userId,
+      { shop: ds.shop, userId, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: "Change his name to Rahim Enterprise.",
         priorMessages: prior,
@@ -79,9 +77,7 @@ describe("Phase 2 Conversational Reliability Regression Suite", () => {
 
     // 3. Add phone number without repeating name
     const u2 = await execCustomerUpdate(
-      {
-        shop: ds.shop,
-        userId,
+      { shop: ds.shop, userId, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: "Add his phone number 9876543210.",
         priorMessages: prior,
@@ -94,9 +90,7 @@ describe("Phase 2 Conversational Reliability Regression Suite", () => {
 
     // 4. Create unpaid order for 10L mustard oil without repeating name
     const o1 = await execOrderCreate(
-      {
-        shop: ds.shop,
-        userId,
+      { shop: ds.shop, userId, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: "He wants 10 litres of mustard oil. Not paid.",
         priorMessages: prior,
@@ -114,9 +108,7 @@ describe("Phase 2 Conversational Reliability Regression Suite", () => {
 
     // 5. Record ₹500 payment ("Record a ₹500 payment.")
     const p1 = await execPaymentRecord(
-      {
-        shop: ds.shop,
-        userId,
+      { shop: ds.shop, userId, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: "Record a ₹500 payment.",
         priorMessages: prior,
@@ -128,9 +120,7 @@ describe("Phase 2 Conversational Reliability Regression Suite", () => {
 
     // 6. Record ₹300 cash payment ("Record another ₹300 cash payment.")
     const p2 = await execPaymentRecord(
-      {
-        shop: ds.shop,
-        userId,
+      { shop: ds.shop, userId, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: "Record another ₹300 cash payment.",
         priorMessages: prior,
@@ -143,9 +133,7 @@ describe("Phase 2 Conversational Reliability Regression Suite", () => {
 
     // 7. Correct 10L -> 1L without repeating customer name or product name ("Actually, he only wanted 1L.")
     const cor1 = await execOrderCorrect(
-      {
-        shop: ds.shop,
-        userId,
+      { shop: ds.shop, userId, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: "Actually, he only wanted 1L.",
         priorMessages: prior,
@@ -158,7 +146,7 @@ describe("Phase 2 Conversational Reliability Regression Suite", () => {
 
     // 8. Check complete ledger & advance (₹800 paid - ₹180 order = ₹620 advance, ₹0 due)
     const led = await execCustomerLedgerGet(
-      { shop: ds.shop, userId, priorMessages: prior },
+      { shop: ds.shop, userId, role: "owner" as const, priorMessages: prior },
       { customerNameOrId: "Rahim Enterprise" }
     );
     expect(led.status).toBe("success");
@@ -167,9 +155,7 @@ describe("Phase 2 Conversational Reliability Regression Suite", () => {
 
     // 9. Referring to old name "Rahim Stores" after rename must ask for clarification, not create duplicate
     const oldNameAttempt = await execOrderCreate(
-      {
-        shop: ds.shop,
-        userId,
+      { shop: ds.shop, userId, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: "Rahim Stores ordered 2 litres of mustard oil.",
         priorMessages: prior,
@@ -224,18 +210,18 @@ describe("Phase 2 Conversational Reliability Regression Suite", () => {
     const cust = await createCustomer(shopId, { name: "Anil Kumar" });
 
     await execOrderCreate(
-      { shop: ds.shop, userId, messageId: randomUUID(), userMessage: "Anil Kumar ordered 5 litres of mustard oil." },
+      { shop: ds.shop, userId, role: "owner" as const, messageId: randomUUID(), userMessage: "Anil Kumar ordered 5 litres of mustard oil." },
       { customerNameOrId: cust.id, items: [{ productNameOrId: "Mustard Oil", quantity: 5 }], paymentAmount: 0 }
     );
 
     await execPaymentRecord(
-      { shop: ds.shop, userId, messageId: randomUUID(), userMessage: "Anil Kumar paid ₹500 cash." },
+      { shop: ds.shop, userId, role: "owner" as const, messageId: randomUUID(), userMessage: "Anil Kumar paid ₹500 cash." },
       { customerNameOrId: cust.id, amount: 500, method: "cash" }
     );
 
     const msgId = randomUUID();
     const corr = await execPaymentCorrect(
-      { shop: ds.shop, userId, messageId: msgId, userMessage: "By mistake I entered ₹500 for Anil Kumar, it was actually ₹300." },
+      { shop: ds.shop, userId, role: "owner" as const, messageId: msgId, userMessage: "By mistake I entered ₹500 for Anil Kumar, it was actually ₹300." },
       { customerNameOrId: "Anil Kumar", newAmount: 300 }
     );
     expect(corr.status).toBe("success");

@@ -209,6 +209,10 @@ export async function setCustomerOpeningBalance(
   if (input.type === "none" && input.amount !== 0) {
     throw new DhandlyError("Select Due or Advance for a non-zero opening balance.", "VALIDATION");
   }
+  const effectiveKey = input.idempotencyKey?.trim();
+  if (!effectiveKey) {
+    throw new DhandlyError("Idempotency key is required for opening balance initialization.", "VALIDATION");
+  }
 
   const now = new Date().toISOString();
 
@@ -276,7 +280,7 @@ export async function setCustomerOpeningBalance(
     p_type: input.type,
     p_amount: Number(input.amount.toFixed(2)),
     p_user_id: input.userId ?? null,
-    p_idempotency_key: input.idempotencyKey?.trim() || null,
+    p_idempotency_key: effectiveKey,
   });
   if (rpcErr || !rpcRes) {
     mapPhase3RpcError(rpcErr, "set_opening_balance_tx");
@@ -1216,6 +1220,10 @@ export async function adjustProductStock(
 ): Promise<Product & { idempotentReplay?: boolean }> {
   if (!input.reason.trim()) throw new DhandlyError("Reason is required for stock adjustment.", "VALIDATION");
   if (input.delta === 0) throw new DhandlyError("Adjustment delta cannot be zero.", "VALIDATION");
+  const effectiveKey = input.idempotencyKey?.trim();
+  if (!effectiveKey) {
+    throw new DhandlyError("Idempotency key is required for stock adjustment.", "VALIDATION");
+  }
   const now = new Date().toISOString();
 
   if (shouldUseLocal()) {
@@ -1279,7 +1287,7 @@ export async function adjustProductStock(
     p_delta: input.delta,
     p_reason: input.reason.trim(),
     p_user_id: input.userId ?? null,
-    p_idempotency_key: input.idempotencyKey?.trim() || null,
+    p_idempotency_key: effectiveKey,
   });
   if (rpcErr || !rpcRes) {
     mapPhase3RpcError(rpcErr, "adjust_stock_tx");

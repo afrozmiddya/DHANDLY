@@ -81,9 +81,7 @@ describe("Phase 2 Batch 2: Safe Order / Invoice Cancellation", () => {
 
     // Valid explicit cancellation by invoice number
     const res1 = await execInvoiceCancel(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: msgId,
         userMessage: `Cancel invoice ${ord.invoiceNumber}.`,
       },
@@ -103,9 +101,7 @@ describe("Phase 2 Batch 2: Safe Order / Invoice Cancellation", () => {
 
     // Replay with same messageId -> idempotentReplay, no double stock or duplicate activity log
     const resReplay = await execInvoiceCancel(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: msgId,
         userMessage: `Cancel invoice ${ord.invoiceNumber}.`,
       },
@@ -117,9 +113,7 @@ describe("Phase 2 Batch 2: Safe Order / Invoice Cancellation", () => {
 
     // Conflicting payload with same messageId -> error (CONFLICT)
     const resConflict = await execInvoiceCancel(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: msgId,
         userMessage: `Cancel invoice ${ord.invoiceNumber}.`,
       },
@@ -130,9 +124,7 @@ describe("Phase 2 Batch 2: Safe Order / Invoice Cancellation", () => {
 
     // Already-cancelled invoice with a NEW messageId -> rejected
     const resAlready = await execInvoiceCancel(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: `Cancel invoice ${ord.invoiceNumber}.`,
       },
@@ -163,9 +155,7 @@ describe("Phase 2 Batch 2: Safe Order / Invoice Cancellation", () => {
 
     // Missing identification ("I created this invoice by mistake. Cancel it.")
     const missingRef = await execInvoiceCancel(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: "I created this invoice by mistake. Cancel it.",
       },
@@ -175,9 +165,7 @@ describe("Phase 2 Batch 2: Safe Order / Invoice Cancellation", () => {
 
     // Ambiguous customer ("Rahul")
     const ambigCust = await execInvoiceCancel(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: "Cancel Rahul's latest invoice.",
       },
@@ -188,9 +176,7 @@ describe("Phase 2 Batch 2: Safe Order / Invoice Cancellation", () => {
 
     // Ambiguous invoice (Priya has 2 active invoices, never picks first!)
     const ambigInv = await execInvoiceCancel(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: "Cancel Priya Roy's latest invoice.",
       },
@@ -202,9 +188,7 @@ describe("Phase 2 Batch 2: Safe Order / Invoice Cancellation", () => {
 
     // Wrong customer (Priya's invoice requested under Rahul Das)
     const wrongCust = await execInvoiceCancel(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: `Cancel Rahul Das's invoice ${inv1.invoiceNumber}`,
       },
@@ -214,9 +198,7 @@ describe("Phase 2 Batch 2: Safe Order / Invoice Cancellation", () => {
 
     // Cross-shop rejection (Shop B trying to cancel Shop A's invoice)
     const crossShop = await execInvoiceCancel(
-      {
-        shop: SHOP_B,
-        userId: SHOP_B.owner_id,
+      { shop: SHOP_B, userId: SHOP_B.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: `Cancel invoice ${inv1.invoiceNumber}`,
       },
@@ -226,9 +208,7 @@ describe("Phase 2 Batch 2: Safe Order / Invoice Cancellation", () => {
 
     // Question / hypothetical must not cancel
     const questionRes = await execInvoiceCancel(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: `Should I cancel invoice ${inv1.invoiceNumber}?`,
       },
@@ -237,9 +217,7 @@ describe("Phase 2 Batch 2: Safe Order / Invoice Cancellation", () => {
     expect(questionRes.status).toBe("needs_clarification");
 
     const hypotheticalRes = await execInvoiceCancel(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: `What if we cancel invoice ${inv1.invoiceNumber}`,
       },
@@ -252,9 +230,7 @@ describe("Phase 2 Batch 2: Safe Order / Invoice Cancellation", () => {
     await appendChatMessage(SHOP_A.id, conv.id, "user", `Show ${inv1.invoiceNumber} for Priya Roy`);
     await appendChatMessage(SHOP_A.id, conv.id, "assistant", `Invoice ${inv1.invoiceNumber} is ₹100.`);
     const historyOnly = await execInvoiceCancel(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         conversationId: conv.id,
         messageId: randomUUID(),
         userMessage: "Cancel it.",

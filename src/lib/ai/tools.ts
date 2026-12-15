@@ -68,7 +68,14 @@ function checkToolRole(
   toolName: string,
   allowedRoles: Array<"owner" | "manager" | "staff">
 ): ExecutedAction | null {
-  const role = ctx.role || "owner";
+  const role = ctx.role;
+  if (!role || !["owner", "manager", "staff"].includes(role)) {
+    return {
+      tool: toolName,
+      status: "error",
+      summary: `Permission denied: valid authenticated shop role is required for ${toolName}.`,
+    };
+  }
   if (!allowedRoles.includes(role)) {
     return {
       tool: toolName,
@@ -311,6 +318,8 @@ export async function execCustomerCreate(
   ctx: ToolExecutionContext,
   rawArgs: unknown
 ): Promise<ExecutedAction> {
+  const roleDeny = checkToolRole(ctx, "customer.create", ["owner", "manager", "staff"]);
+  if (roleDeny) return roleDeny;
   const args = CustomerCreateSchema.parse(rawArgs);
   const customer = await createCustomer(ctx.shop.id, args);
   await logActivity(ctx.shop.id, {
@@ -332,6 +341,8 @@ export async function execCustomerUpdate(
   ctx: ToolExecutionContext,
   rawArgs: unknown
 ): Promise<ExecutedAction> {
+  const roleDeny = checkToolRole(ctx, "customer.update", ["owner", "manager", "staff"]);
+  if (roleDeny) return roleDeny;
   const args = CustomerUpdateSchema.parse(rawArgs);
   const patch: Parameters<typeof updateCustomerDetails>[2] = {};
   if (args.name !== undefined) patch.name = args.name;
@@ -517,6 +528,8 @@ export async function execOrderCreate(
   ctx: ToolExecutionContext,
   rawArgs: unknown
 ): Promise<ExecutedAction> {
+  const roleDeny = checkToolRole(ctx, "order.create", ["owner", "manager", "staff"]);
+  if (roleDeny) return roleDeny;
   const args = OrderCreateSchema.parse(rawArgs);
 
   const resolvedCust = await resolveCustomer(ctx.shop.id, args.customerNameOrId);
@@ -707,6 +720,8 @@ export async function execOrderRepeat(
   ctx: ToolExecutionContext,
   rawArgs: unknown
 ): Promise<ExecutedAction> {
+  const roleDeny = checkToolRole(ctx, "order.repeat", ["owner", "manager", "staff"]);
+  if (roleDeny) return roleDeny;
   const args = OrderRepeatSchema.parse(rawArgs);
   const { match: customer, ambiguous } = await resolveCustomer(ctx.shop.id, args.customerNameOrId);
   if (ambiguous.length > 1) {
@@ -866,6 +881,8 @@ export async function execPaymentRecord(
   ctx: ToolExecutionContext,
   rawArgs: unknown
 ): Promise<ExecutedAction> {
+  const roleDeny = checkToolRole(ctx, "payment.record", ["owner", "manager", "staff"]);
+  if (roleDeny) return roleDeny;
   const args = PaymentRecordSchema.parse(rawArgs);
   const { match: customer, ambiguous } = await resolveCustomer(ctx.shop.id, args.customerNameOrId);
   if (ambiguous.length > 1) {
@@ -1117,6 +1134,8 @@ export async function execExpenseCreate(
   ctx: ToolExecutionContext,
   rawArgs: unknown
 ): Promise<ExecutedAction> {
+  const roleDeny = checkToolRole(ctx, "expense.create", ["owner", "manager", "staff"]);
+  if (roleDeny) return roleDeny;
   const args = ExpenseCreateSchema.parse(rawArgs);
   await ensureActiveLease(ctx);
   const expenseIdemKey = deriveMessageScopedKey(ctx, "expense.create", args.idempotencyKey);
@@ -1373,6 +1392,8 @@ export async function execOrderCorrect(
   ctx: ToolExecutionContext,
   rawArgs: unknown
 ): Promise<ExecutedAction> {
+  const roleDeny = checkToolRole(ctx, "order.correct", ["owner", "manager"]);
+  if (roleDeny) return roleDeny;
   const args = OrderCorrectSchema.parse(rawArgs);
   const { match: customer, ambiguous } = await resolveCustomer(ctx.shop.id, args.customerNameOrId);
   if (ambiguous.length > 1) {
@@ -1515,6 +1536,8 @@ export async function execReturnCreate(
   ctx: ToolExecutionContext,
   rawArgs: unknown
 ): Promise<ExecutedAction> {
+  const roleDeny = checkToolRole(ctx, "return.create", ["owner", "manager"]);
+  if (roleDeny) return roleDeny;
   const args = ReturnCreateSchema.parse(rawArgs);
   const { match: customer, ambiguous } = await resolveCustomer(ctx.shop.id, args.customerNameOrId);
   if (ambiguous.length > 1) {
@@ -1851,6 +1874,8 @@ export async function execOrderAddItem(
   ctx: ToolExecutionContext,
   rawArgs: unknown
 ): Promise<ExecutedAction> {
+  const roleDeny = checkToolRole(ctx, "order.add_item", ["owner", "manager"]);
+  if (roleDeny) return roleDeny;
   const args = OrderAddItemSchema.parse(rawArgs);
   const prodRes = await resolveProduct(ctx.shop.id, args.productNameOrId);
   if (prodRes.ambiguous.length > 1) {

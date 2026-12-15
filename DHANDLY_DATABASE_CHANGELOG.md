@@ -37,3 +37,6 @@
 - **Atomic ERP RPCs:** Added `create_standalone_invoice_tx`, `create_purchase_tx`, `record_supplier_payment_tx`, `set_opening_balance_tx`, and `adjust_stock_tx`, all `SECURITY DEFINER`, `service_role`-only, with `FOR UPDATE` row locks.
 - **Order Item Removal (`correct_order_item_tx`):** Supports `p_new_quantity = 0` on multi-item orders (rejects removing the sole remaining item).
 - **Conditional Unique Customer Name Index:** Safely adds `uq_customers_shop_lower_name` when no duplicate customer names exist.
+
+## `0010_phase3_mandatory_idempotency.sql` (Verified on PGlite; Pending Production Migration)
+- **Mandatory DB-Level Idempotency:** Replaces `set_opening_balance_tx` and `adjust_stock_tx` to reject `NULL`, empty, or whitespace-only `p_idempotency_key` values at the PostgreSQL boundary, enforcing `idempotency_keys` claim + SHA-256 `payload_hash` conflict protection and `service_role`-only grants.

@@ -19,9 +19,7 @@ describe.skipIf(!shouldRun)("Live Gemini + Geniffy End-to-End Verification", () 
     ds.shop.geniffy_space_id = `dhandly_e2e_${Date.now()}`;
 
     // Turn 1: Live Gemini + tool execution + live Geniffy save
-    const turn1 = await runBusinessAssistantTurn({
-      shop: ds.shop,
-      userId: DEMO_USER_ID,
+    const turn1 = await runBusinessAssistantTurn({ shop: ds.shop, userId: DEMO_USER_ID, role: "owner" as const,
       message: "Rahul ordered 5 kg rice and 2 kg sugar. He paid ₹500.",
     });
 
@@ -32,9 +30,7 @@ describe.skipIf(!shouldRun)("Live Gemini + Geniffy End-to-End Verification", () 
     await new Promise((r) => setTimeout(r, 2500));
 
     // Turn 2: Completely separate conversation session
-    const turn2 = await runBusinessAssistantTurn({
-      shop: ds.shop,
-      userId: DEMO_USER_ID,
+    const turn2 = await runBusinessAssistantTurn({ shop: ds.shop, userId: DEMO_USER_ID, role: "owner" as const,
       message: "Rahul wants the same order as last time, plus 2 kg atta.",
     });
 

@@ -29,13 +29,14 @@ describe("DHANDLY Wholesale ERP Upgrade — Financial & Isolation Suite", () => 
       type: "advance",
       amount: 1000,
       userId: DEMO_USER_ID,
+      idempotencyKey: "erp-ob-1",
     });
     expect(ob.customer.advance_balance).toBe(1000);
     expect(ob.customer.outstanding_balance).toBe(0);
 
     // Prevent duplicate opening balance
     await expect(
-      setCustomerOpeningBalance(DEMO_SHOP_ID, cust.id, { type: "due", amount: 500 })
+      setCustomerOpeningBalance(DEMO_SHOP_ID, cust.id, { type: "due", amount: 500, idempotencyKey: "erp-ob-2" })
     ).rejects.toThrow("already been initialized");
 
     const prod = await createProduct(DEMO_SHOP_ID, { name: "Bulk Sugar", price: 100, stockQty: 50 });
@@ -179,7 +180,11 @@ describe("DHANDLY Wholesale ERP Upgrade — Financial & Isolation Suite", () => 
     await cancelInvoice(DEMO_SHOP_ID, inv.invoice.id, "Customer cancelled order", undefined, "erp-test-cancel-1");
     expect(ds.products.find((p) => p.id === prod.id)?.stock_qty).toBe(20);
 
-    await adjustProductStock(DEMO_SHOP_ID, prod.id, { delta: 5, reason: "Physical audit count" });
+    await adjustProductStock(DEMO_SHOP_ID, prod.id, {
+      delta: 5,
+      reason: "Physical audit count",
+      idempotencyKey: "erp-stk-1",
+    });
     expect(ds.products.find((p) => p.id === prod.id)?.stock_qty).toBe(25);
 
     const sup = await createSupplier(DEMO_SHOP_ID, { name: "Bengal Mills" });

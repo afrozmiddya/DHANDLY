@@ -52,7 +52,7 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
-    const limited = enforceApiRateLimit("chat", ctx.shop.id, ctx.userId);
+    const limited = await enforceApiRateLimit("chat", ctx.shop.id, ctx.userId);
     if (limited) return limited;
 
     const body = ChatPostSchema.parse(await req.json());

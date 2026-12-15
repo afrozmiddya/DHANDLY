@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Client } from "pg";
 import { calculateInvoice } from "@/lib/finance/calculator";
@@ -60,6 +61,7 @@ describePg("Independent-Connection PostgreSQL Concurrency & Financial Reconcilia
       "0007_phase2_invoice_cancel_hardening.sql",
       "0008_phase2_add_order_item.sql",
       "0009_phase3_financial_hardening.sql",
+      "0010_phase3_mandatory_idempotency.sql",
     ]) {
       const sql = fs.readFileSync(path.join(process.cwd(), "supabase/migrations", file), "utf8");
       await c1.query(sql);
@@ -832,50 +834,69 @@ describePg("Independent-Connection PostgreSQL Concurrency & Financial Reconcilia
   });
 
   it("16. Phase 3 (0009): 3-connection concurrent correct_payment_tx idempotency & opening balance single-init lock", async () => {
-    const custId = "c9999999-9999-4999-8999-999999999991";
-    const prodId = "d9999999-9999-4999-8999-999999999991";
-    await c1.query(`
-      INSERT INTO public.customers (id, shop_id, name, phone) VALUES ('${custId}', '${SHOP_A}', 'Conc Phase3 Cust', '9000000991');
-      INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty) VALUES ('${prodId}', '${SHOP_A}', 'Phase3 Rice', 'kg', 100, 50);
-    `);
-
-    // 3 concurrent opening balance calls with distinct keys -> only 1 succeeds
-    const obResults = await Promise.allSettled([
-      c1.query(`SELECT public.set_opening_balance_tx($1, $2, 'due', 500, $3, 'ob-conc-1')`, [SHOP_A, custId, OWNER_A]),
-      c2.query(`SELECT public.set_opening_balance_tx($1, $2, 'due', 500, $3, 'ob-conc-2')`, [SHOP_A, custId, OWNER_A]),
-      c3.query(`SELECT public.set_opening_balance_tx($1, $2, 'due', 500, $3, 'ob-conc-3')`, [SHOP_A, custId, OWNER_A]),
-    ]);
-    expect(obResults.filter((r) => r.status === "fulfilled")).toHaveLength(1);
-    expect(obResults.filter((r) => r.status === "rejected")).toHaveLength(2);
-
-    const payRes = await c1.query<{ res: { payment: { id: string } } }>(
-      `SELECT public.record_payment_tx($1, $2, 400, 'cash', NULL, 'Base 400', 'conc-p3-pay-1') AS res`,
-      [SHOP_A, custId]
+    const custId = randomUUID();
+    const prodId = randomUUID();
+    await c1.query(
+      `INSERT INTO public.customers (id, shop_id, name, phone) VALUES ($1, $2, $3, $4)`,
+      [custId, SHOP_A, `Conc Phase3 Cust ${custId.slice(0, 8)}`, `9000${custId.slice(0, 6)}`]
     );
-    const payId = payRes.rows[0].res.payment.id;
+    await c1.query(
+      `INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty) VALUES ($1, $2, $3, 'kg', 100, 50)`,
+      [prodId, SHOP_A, `Phase3 Rice ${prodId.slice(0, 8)}`]
+    );
 
-    // 3 concurrent correct_payment_tx with same key -> exactly 1 adjustment row
-    const corrSql = `SELECT public.correct_payment_tx($1, $2, $3, 250, 'Conc fix', 'conc-p3-pcor-1') AS res`;
-    const [r1, r2, r3] = await Promise.all([
-      c1.query<{ res: { adjustmentPayment: { id: string } } }>(corrSql, [SHOP_A, custId, payId]),
-      c2.query<{ res: { adjustmentPayment: { id: string } } }>(corrSql, [SHOP_A, custId, payId]),
-      c3.query<{ res: { adjustmentPayment: { id: string } } }>(corrSql, [SHOP_A, custId, payId]),
-    ]);
-    expect(r1.rows[0].res.adjustmentPayment.id).toBe(r2.rows[0].res.adjustmentPayment.id);
-    expect(r2.rows[0].res.adjustmentPayment.id).toBe(r3.rows[0].res.adjustmentPayment.id);
+    try {
+      // 3 concurrent opening balance calls with distinct keys -> only 1 succeeds
+      const obResults = await Promise.allSettled([
+        c1.query(`SELECT public.set_opening_balance_tx($1, $2, 'due', 500, $3, $4)`, [SHOP_A, custId, OWNER_A, `ob-conc-1-${custId}`]),
+        c2.query(`SELECT public.set_opening_balance_tx($1, $2, 'due', 500, $3, $4)`, [SHOP_A, custId, OWNER_A, `ob-conc-2-${custId}`]),
+        c3.query(`SELECT public.set_opening_balance_tx($1, $2, 'due', 500, $3, $4)`, [SHOP_A, custId, OWNER_A, `ob-conc-3-${custId}`]),
+      ]);
+      expect(obResults.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      expect(obResults.filter((r) => r.status === "rejected")).toHaveLength(2);
+
+      const payRes = await c1.query<{ res: { payment: { id: string } } }>(
+        `SELECT public.record_payment_tx($1, $2, 400, 'cash', NULL, 'Base 400', $3) AS res`,
+        [SHOP_A, custId, `conc-p3-pay-${custId}`]
+      );
+      const payId = payRes.rows[0].res.payment.id;
+
+      // 3 concurrent correct_payment_tx with same key -> exactly 1 adjustment row
+      const corrKey = `conc-p3-pcor-${custId}`;
+      const corrSql = `SELECT public.correct_payment_tx($1, $2, $3, 250, 'Conc fix', $4) AS res`;
+      const [r1, r2, r3] = await Promise.all([
+        c1.query<{ res: { adjustmentPayment: { id: string } } }>(corrSql, [SHOP_A, custId, payId, corrKey]),
+        c2.query<{ res: { adjustmentPayment: { id: string } } }>(corrSql, [SHOP_A, custId, payId, corrKey]),
+        c3.query<{ res: { adjustmentPayment: { id: string } } }>(corrSql, [SHOP_A, custId, payId, corrKey]),
+      ]);
+      expect(r1.rows[0].res.adjustmentPayment.id).toBe(r2.rows[0].res.adjustmentPayment.id);
+      expect(r2.rows[0].res.adjustmentPayment.id).toBe(r3.rows[0].res.adjustmentPayment.id);
+    } finally {
+      await c1.query(`DELETE FROM public.customer_ledger_entries WHERE customer_id = $1`, [custId]);
+      await c1.query(`DELETE FROM public.payments WHERE customer_id = $1 AND reversed_payment_id IS NOT NULL`, [custId]);
+      await c1.query(`DELETE FROM public.payments WHERE customer_id = $1`, [custId]);
+      await c1.query(`DELETE FROM public.customers WHERE id = $1`, [custId]);
+      await c1.query(`DELETE FROM public.products WHERE id = $1`, [prodId]);
+    }
   });
 
   it("17. Phase 3 (0009): 3-connection concurrent adjust_stock_tx serializes without lost updates", async () => {
-    const prodId = "d9999999-9999-4999-8999-999999999992";
-    await c1.query(`
-      INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty) VALUES ('${prodId}', '${SHOP_A}', 'Conc Stock Item', 'kg', 50, 100);
-    `);
-    await Promise.all([
-      c1.query(`SELECT public.adjust_stock_tx($1, $2, 10, 'Restock 1', $3, 'stk-conc-1')`, [SHOP_A, prodId, OWNER_A]),
-      c2.query(`SELECT public.adjust_stock_tx($1, $2, -5, 'Shrinkage', $3, 'stk-conc-2')`, [SHOP_A, prodId, OWNER_A]),
-      c3.query(`SELECT public.adjust_stock_tx($1, $2, 20, 'Restock 2', $3, 'stk-conc-3')`, [SHOP_A, prodId, OWNER_A]),
-    ]);
-    const prodRow = await c1.query<{ stock_qty: string }>(`SELECT stock_qty::text FROM public.products WHERE id = $1`, [prodId]);
-    expect(Number(prodRow.rows[0].stock_qty)).toBe(125);
+    const prodId = randomUUID();
+    await c1.query(
+      `INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty) VALUES ($1, $2, $3, 'kg', 50, 100)`,
+      [prodId, SHOP_A, `Conc Stock Item ${prodId.slice(0, 8)}`]
+    );
+    try {
+      await Promise.all([
+        c1.query(`SELECT public.adjust_stock_tx($1, $2, 10, 'Restock 1', $3, $4)`, [SHOP_A, prodId, OWNER_A, `stk-conc-1-${prodId}`]),
+        c2.query(`SELECT public.adjust_stock_tx($1, $2, -5, 'Shrinkage', $3, $4)`, [SHOP_A, prodId, OWNER_A, `stk-conc-2-${prodId}`]),
+        c3.query(`SELECT public.adjust_stock_tx($1, $2, 20, 'Restock 2', $3, $4)`, [SHOP_A, prodId, OWNER_A, `stk-conc-3-${prodId}`]),
+      ]);
+      const prodRow = await c1.query<{ stock_qty: string }>(`SELECT stock_qty::text FROM public.products WHERE id = $1`, [prodId]);
+      expect(Number(prodRow.rows[0].stock_qty)).toBe(125);
+    } finally {
+      await c1.query(`DELETE FROM public.stock_movements WHERE product_id = $1`, [prodId]);
+      await c1.query(`DELETE FROM public.products WHERE id = $1`, [prodId]);
+    }
   });
 });

@@ -77,7 +77,11 @@ describe("Phase 2 Batch 1: Customer Ledger, Advance & Update", () => {
     const shopBCust = await createCustomer(SHOP_B.id, { name: "Secret Buyer B", phone: "9111111111" });
 
     // Seed opening advance on Rahul Das, then an order & partial payment
-    await setCustomerOpeningBalance(SHOP_A.id, rahulDas.id, { type: "advance", amount: 150 });
+    await setCustomerOpeningBalance(SHOP_A.id, rahulDas.id, {
+      type: "advance",
+      amount: 150,
+      idempotencyKey: `p2-ob-${randomUUID()}`,
+    });
     await createOrderTransaction({
       shopId: SHOP_A.id,
       customerId: rahulDas.id,
@@ -93,7 +97,7 @@ describe("Phase 2 Batch 1: Customer Ledger, Advance & Update", () => {
       idempotencyKey: `p2-pay-${randomUUID()}`,
     });
 
-    const ctx = { shop: SHOP_A, userId: SHOP_A.owner_id, messageId: randomUUID() };
+    const ctx = { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const, messageId: randomUUID() };
 
     // 1. Lookup by UUID (ledger & advance)
     const ledgerById = await execCustomerLedgerGet(ctx, { customerNameOrId: rahulDas.id });
@@ -146,9 +150,7 @@ describe("Phase 2 Batch 1: Customer Ledger, Advance & Update", () => {
 
     // 8. Successful customer update (name, phone, address)
     const okUpdate = await execCustomerUpdate(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: "Actually Rahul Das's name is Rahul Dey, phone 9876500000 and he lives in Makardah.",
       },
@@ -169,9 +171,7 @@ describe("Phase 2 Batch 1: Customer Ledger, Advance & Update", () => {
 
     // 9. Missing or invalid update fields
     const emptyPatch = await execCustomerUpdate(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: "Update Rahul Dey",
       },
@@ -181,9 +181,7 @@ describe("Phase 2 Batch 1: Customer Ledger, Advance & Update", () => {
 
     await expect(
       execCustomerUpdate(
-        {
-          shop: SHOP_A,
-          userId: SHOP_A.owner_id,
+        { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
           messageId: randomUUID(),
           userMessage: "Set Priya Roy email to bad-email",
         },
@@ -193,9 +191,7 @@ describe("Phase 2 Batch 1: Customer Ledger, Advance & Update", () => {
 
     // 10. Unauthorized / speculative / duplicate-name / cross-shop update
     const questionAttempt = await execCustomerUpdate(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: "Should I change Priya Roy's phone to 9999999999?",
       },
@@ -204,9 +200,7 @@ describe("Phase 2 Batch 1: Customer Ledger, Advance & Update", () => {
     expect(questionAttempt.status).toBe("needs_clarification");
 
     const dupNameAttempt = await execCustomerUpdate(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: "Rename Rahul Dey to Priya Roy",
       },
@@ -215,9 +209,7 @@ describe("Phase 2 Batch 1: Customer Ledger, Advance & Update", () => {
     expect(dupNameAttempt.status).toBe("needs_clarification");
 
     const crossShopUpdate = await execCustomerUpdate(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         messageId: randomUUID(),
         userMessage: "Update Shop B Customer phone to 9888888888",
       },
@@ -230,9 +222,7 @@ describe("Phase 2 Batch 1: Customer Ledger, Advance & Update", () => {
     await appendChatMessage(SHOP_A.id, conv.id, "user", "Show Priya Roy's details");
     await appendChatMessage(SHOP_A.id, conv.id, "assistant", "Priya Roy phone is 9000011111.");
     const historyOnlyAttempt = await execCustomerUpdate(
-      {
-        shop: SHOP_A,
-        userId: SHOP_A.owner_id,
+      { shop: SHOP_A, userId: SHOP_A.owner_id, role: "owner" as const,
         conversationId: conv.id,
         messageId: randomUUID(),
         userMessage: "Change her phone to 9123456789",

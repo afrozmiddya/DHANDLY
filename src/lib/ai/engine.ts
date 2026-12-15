@@ -861,11 +861,14 @@ async function detectCustomerFromMessage(
 export async function runBusinessAssistantTurn(params: {
   shop: Shop;
   userId: string;
-  role?: "owner" | "manager" | "staff";
+  role: "owner" | "manager" | "staff";
   message: string;
   conversationId?: string;
   messageId?: string;
 }): Promise<ChatTurnResponse> {
+  if (!params.role || !["owner", "manager", "staff"].includes(params.role)) {
+    throw new DhandlyError("Valid authenticated shop role is required.", "FORBIDDEN");
+  }
   if (!params.messageId || !params.messageId.trim()) {
     throw new DhandlyError("messageId is required for chat assistant execution.", "VALIDATION");
   }
@@ -948,7 +951,7 @@ export async function runBusinessAssistantTurn(params: {
     const toolCtx: ToolExecutionContext = {
       shop: params.shop,
       userId: params.userId,
-      role: params.role || "owner",
+      role: params.role,
       conversationId: conv.id,
       messageId: userMsg.id,
       leaseToken: claim.leaseToken,
