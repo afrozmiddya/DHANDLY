@@ -155,20 +155,35 @@ BEGIN
     FOR UPDATE
   LOOP
     EXIT WHEN v_remaining <= 0;
-    v_due := GREATEST(COALESCE(v_inv.total_amount, 0) - COALESCE(v_inv.paid_amount, 0), 0);
-    IF v_due > 0 THEN
-      v_applied := LEAST(v_due, v_remaining);
-      v_new_paid := round(COALESCE(v_inv.paid_amount, 0) + v_applied, 2);
-      v_new_status := CASE WHEN v_new_paid >= COALESCE(v_inv.total_amount, 0) THEN 'paid' ELSE 'partial' END;
+    DECLARE
+      v_adv_used numeric := 0;
+    BEGIN
+      IF EXISTS(
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'invoices' AND column_name = 'advance_used'
+      ) THEN
+        EXECUTE 'SELECT COALESCE(advance_used, 0) FROM public.invoices WHERE id = $1'
+          INTO v_adv_used USING v_inv.id;
+      END IF;
 
-      UPDATE public.invoices
-      SET paid_amount = v_new_paid,
-          status = v_new_status,
-          updated_at = now()
-      WHERE id = v_inv.id;
+      v_due := GREATEST(COALESCE(v_inv.total_amount, 0) - (COALESCE(v_inv.paid_amount, 0) + v_adv_used), 0);
+      IF v_due > 0 THEN
+        v_applied := LEAST(v_due, v_remaining);
+        v_new_paid := round(COALESCE(v_inv.paid_amount, 0) + v_applied, 2);
+        v_new_status := CASE
+          WHEN (v_new_paid + v_adv_used) >= COALESCE(v_inv.total_amount, 0) THEN 'paid'
+          ELSE 'partial'
+        END;
 
-      v_remaining := round(v_remaining - v_applied, 2);
-    END IF;
+        UPDATE public.invoices
+        SET paid_amount = v_new_paid,
+            status = v_new_status,
+            updated_at = now()
+        WHERE id = v_inv.id;
+
+        v_remaining := round(v_remaining - v_applied, 2);
+      END IF;
+    END;
   END LOOP;
 
   SELECT COALESCE(outstanding_balance, 0)
