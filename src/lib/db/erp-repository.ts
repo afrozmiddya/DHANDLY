@@ -808,11 +808,34 @@ export async function cancelInvoice(
   shopId: string,
   invoiceId: string,
   reason: string,
-  userId?: string
-): Promise<Invoice> {
+  userId?: string,
+  idempotencyKey?: string
+): Promise<Invoice & { idempotentReplay?: boolean }> {
+  const cleanReason = reason?.trim();
+  if (!cleanReason) {
+    throw new DhandlyError("Cancellation reason is required", "VALIDATION");
+  }
+  const effectiveKey = idempotencyKey?.trim();
+  if (!effectiveKey) {
+    throw new DhandlyError("Idempotency key is required for invoice cancellation", "VALIDATION");
+  }
+
   const now = new Date().toISOString();
   if (shouldUseLocal()) {
     const ds = getOrCreateShopDataset(shopId);
+    const payloadHash = computePayloadHash({
+      shopId,
+      invoiceId,
+      reason: cleanReason,
+    });
+    const replayed = checkLocalIdempotency<Invoice & { idempotentReplay?: boolean }>(
+      ds,
+      effectiveKey,
+      "invoice.cancel",
+      payloadHash
+    );
+    if (replayed) return replayed;
+
     const inv = ds.invoices.find((i) => i.id === invoiceId);
     if (!inv) throw new DhandlyError("Invoice not found", "NOT_FOUND");
     if (inv.status === "cancelled" || inv.status === "void") {
@@ -821,8 +844,16 @@ export async function cancelInvoice(
     const wasDraft = inv.status === "draft";
     inv.status = "cancelled";
     inv.cancelled_at = now;
-    inv.cancel_reason = reason;
+    inv.cancel_reason = cleanReason;
     inv.updated_at = now;
+
+    if (inv.order_id) {
+      const ord = ds.orders.find((o) => o.id === inv.order_id);
+      if (ord) {
+        ord.status = "cancelled";
+        ord.updated_at = now;
+      }
+    }
 
     if (!wasDraft) {
       const items = ds.invoiceItems.filter((it) => it.invoice_id === invoiceId);
@@ -842,7 +873,7 @@ export async function cancelInvoice(
             balance_after: prod.stock_qty,
             reference_type: "invoice_cancellation",
             reference_id: invoiceId,
-            notes: `Cancelled ${inv.invoice_number}: ${reason}`,
+            notes: `Cancelled ${inv.invoice_number}: ${cleanReason}`,
             created_at: now,
           });
         }
@@ -858,36 +889,50 @@ export async function cancelInvoice(
         reference_number: inv.invoice_number,
         debit: 0,
         credit: inv.total_amount,
-        description: `Cancelled ${inv.invoice_number}: ${reason}`,
+        description: `Cancelled ${inv.invoice_number}: ${cleanReason}`,
         created_by: userId ?? null,
         created_at: now,
       });
     }
-    return inv;
+    saveLocalIdempotency(ds, effectiveKey, "invoice.cancel", payloadHash, inv);
+    return { ...inv, idempotentReplay: false };
   }
 
   const db = getAdmin();
-  const { data: rpcInv, error: rpcErr } = await db.rpc("cancel_invoice_tx", {
+  const { data: rpcRes, error: rpcErr } = await db.rpc("cancel_invoice_tx", {
     p_shop_id: shopId,
     p_invoice_id: invoiceId,
-    p_reason: reason,
+    p_reason: cleanReason,
     p_user_id: userId ?? null,
+    p_idempotency_key: effectiveKey,
   });
-  if (!rpcErr && rpcInv) {
-    return rpcInv;
+  if (!rpcErr && rpcRes) {
+    const wrapped = rpcRes as { invoice?: Invoice; idempotentReplay?: boolean } & Partial<Invoice>;
+    if (wrapped.invoice) {
+      return { ...wrapped.invoice, idempotentReplay: Boolean(wrapped.idempotentReplay) };
+    }
+    return { ...(rpcRes as Invoice), idempotentReplay: false };
   }
   const missingCancelRpc =
     rpcErr?.code === "PGRST202" ||
     rpcErr?.message?.includes("cancel_invoice_tx");
   if (missingCancelRpc) {
     throw new DhandlyError(
-      "Database migration 0003 (cancel_invoice_tx) is required for atomic invoice cancellation.",
+      "Database migration 0007 (cancel_invoice_tx) is required for atomic invoice cancellation.",
       "CONFIG_ERROR"
     );
   }
   if (rpcErr) {
-    if (rpcErr.message.includes("already cancelled")) throw new DhandlyError(rpcErr.message, "CONFLICT");
+    if (
+      rpcErr.message.includes("already cancelled") ||
+      rpcErr.message.includes("Idempotency conflict") ||
+      rpcErr.message.includes("already used for operation") ||
+      rpcErr.message.includes("Concurrent duplicate")
+    ) {
+      throw new DhandlyError(rpcErr.message, "CONFLICT");
+    }
     if (rpcErr.message.includes("not found")) throw new DhandlyError(rpcErr.message, "NOT_FOUND");
+    if (rpcErr.message.includes("required")) throw new DhandlyError(rpcErr.message, "VALIDATION");
     throw new Error(rpcErr.message);
   }
   throw new DhandlyError("Invoice cancellation RPC returned no data.", "CONFIG_ERROR");
