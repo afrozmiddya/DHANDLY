@@ -32,7 +32,8 @@ Execute sequentially in Supabase SQL Editor (or `supabase db push` if linked):
 9. `0011_schema_readiness_check.sql` -> Verify `SELECT public.check_schema_readiness();` exists.
 10. `0012_harden_schema_readiness_signatures.sql` -> Verify `check_schema_readiness()` exists.
 11. `0013_harden_schema_readiness_catalog_oids.sql` -> Verify `check_schema_readiness()` exists.
-12. `0014_harden_public_acl_check.sql` -> Verify `SELECT public.check_schema_readiness();` returns `ready: true` with explicit `aclexplode` PUBLIC ACL checks.
+12. `0014_harden_public_acl_check.sql` -> Verify `check_schema_readiness()` exists.
+13. `0015_enforce_no_rpc_overloads.sql` -> Verify `SELECT public.check_schema_readiness();` returns `ready: true` with explicit no-overload enforcement.
 
 ## 5. Environment Configuration Sequence (Vercel Production)
 Configure in Vercel Project Settings -> Environment Variables (**Production**):

@@ -463,10 +463,12 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
     const m12 = fs.readFileSync(path.join(process.cwd(), "supabase/migrations/0012_harden_schema_readiness_signatures.sql"), "utf8");
     const m13 = fs.readFileSync(path.join(process.cwd(), "supabase/migrations/0013_harden_schema_readiness_catalog_oids.sql"), "utf8");
     const m14 = fs.readFileSync(path.join(process.cwd(), "supabase/migrations/0014_harden_public_acl_check.sql"), "utf8");
+    const m15 = fs.readFileSync(path.join(process.cwd(), "supabase/migrations/0015_enforce_no_rpc_overloads.sql"), "utf8");
     await pg.exec(m11);
     await pg.exec(m12);
     await pg.exec(m13);
     await pg.exec(m14);
+    await pg.exec(m15);
 
     // 1. Valid expected signature passes
     const res = await pg.query<{
@@ -582,5 +584,29 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
     await pg.exec(`REVOKE EXECUTE ON FUNCTION public.adjust_stock_tx(uuid, uuid, numeric, text, uuid, text) FROM service_role;`);
     await assertAdjustStockFails();
     await restoreAdjustStock();
+
+    // 13. Genuine overload tests (0015):
+    // 13a. Correct RPC + 1 additional overload -> readiness fails
+    await pg.exec(`
+      CREATE FUNCTION public.adjust_stock_tx(p_shop_id uuid, p_product_id uuid, p_delta numeric, p_reason text)
+      RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$ BEGIN RETURN '{}'::jsonb; END; $$;
+    `);
+    await assertAdjustStockFails();
+
+    // 13b. Two unexpected overloads alongside correct RPC -> readiness fails
+    await pg.exec(`
+      CREATE FUNCTION public.adjust_stock_tx(p_shop_id uuid, p_product_id uuid)
+      RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$ BEGIN RETURN '{}'::jsonb; END; $$;
+    `);
+    await assertAdjustStockFails();
+
+    // 13c. Removing extra overloads restores readiness
+    await pg.exec(`
+      DROP FUNCTION public.adjust_stock_tx(uuid, uuid, numeric, text);
+      DROP FUNCTION public.adjust_stock_tx(uuid, uuid);
+    `);
+    const restored = await pg.query<{ r: { ready: boolean; missingRpcs: string[] } }>(`SELECT public.check_schema_readiness() AS r`);
+    expect(restored.rows[0].r.ready).toBe(true);
+    expect(restored.rows[0].r.missingRpcs).toEqual([]);
   });
 });
