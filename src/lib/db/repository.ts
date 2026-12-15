@@ -228,6 +228,15 @@ export async function createCustomer(
   }
 
   const db = getAdmin();
+  const { data: existingList } = await db
+    .from("customers")
+    .select("*")
+    .eq("shop_id", shopId);
+  const existing = (existingList || []).find(
+    (c: Customer) => c.name.trim().toLowerCase() === cleanName.toLowerCase()
+  );
+  if (existing) return existing;
+
   const { data, error } = await db
     .from("customers")
     .insert({
@@ -967,6 +976,234 @@ export async function recordPayment(input: {
   }
 
   throw new DhandlyError("Payment RPC returned no data.", "CONFIG_ERROR");
+}
+
+export interface PaymentCorrectionResult {
+  adjustmentPayment: Payment;
+  oldAmount: number;
+  newAmount: number;
+  deltaAmount: number;
+  customerOutstanding: number;
+  advanceBalance: number;
+  idempotentReplay?: boolean;
+}
+
+export async function correctPaymentAmount(input: {
+  shopId: string;
+  customerId: string;
+  paymentId: string;
+  newAmount: number;
+  reason?: string;
+  idempotencyKey?: string;
+}): Promise<PaymentCorrectionResult> {
+  if (input.newAmount < 0) {
+    throw new DhandlyError("Corrected payment amount cannot be negative", "VALIDATION");
+  }
+  if (!input.idempotencyKey || !input.idempotencyKey.trim()) {
+    throw new DhandlyError("Idempotency key is required for payment correction", "VALIDATION");
+  }
+
+  const roundedNew = Number(input.newAmount.toFixed(2));
+
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(input.shopId);
+    const payloadHash = computePayloadHash({
+      shopId: input.shopId,
+      customerId: input.customerId,
+      paymentId: input.paymentId,
+      newAmount: roundedNew,
+    });
+    const replayed = checkLocalIdempotency<PaymentCorrectionResult>(
+      ds,
+      input.idempotencyKey,
+      "payment.correct",
+      payloadHash
+    );
+    if (replayed) return replayed;
+
+    const customer = ds.customers.find((c) => c.id === input.customerId);
+    if (!customer) throw new DhandlyError("Customer not found in shop", "NOT_FOUND");
+
+    const orig = ds.payments.find(
+      (p) => p.id === input.paymentId && p.customer_id === customer.id && !p.is_reversal
+    );
+    if (!orig) throw new DhandlyError("Original payment not found for customer", "NOT_FOUND");
+
+    const delta = Number((roundedNew - orig.amount).toFixed(2));
+    if (Math.abs(delta) < 0.01) {
+      throw new DhandlyError("Corrected payment amount matches the existing payment amount", "VALIDATION");
+    }
+
+    const now = new Date().toISOString();
+    const isReversal = delta < 0;
+    const absDelta = Number(Math.abs(delta).toFixed(2));
+
+    const adjustmentPayment: Payment = {
+      id: randomUUID(),
+      shop_id: input.shopId,
+      customer_id: customer.id,
+      customer_name: customer.name,
+      invoice_id: orig.invoice_id || null,
+      order_id: orig.order_id || null,
+      amount: absDelta,
+      method: orig.method,
+      reference: orig.id,
+      notes: input.reason || `Payment correction (${orig.amount} -> ${roundedNew})`,
+      paid_at: now,
+      created_at: now,
+      is_reversal: isReversal,
+    };
+    ds.payments.unshift(adjustmentPayment);
+
+    ds.customerLedger.push({
+      id: randomUUID(),
+      shop_id: input.shopId,
+      customer_id: customer.id,
+      entry_date: now,
+      entry_type: isReversal ? "payment_reversal" : "payment_credit",
+      reference_type: "payment",
+      reference_id: adjustmentPayment.id,
+      reference_number: orig.reference || "PAYMENT-CORRECTION",
+      debit: isReversal ? absDelta : 0,
+      credit: isReversal ? 0 : absDelta,
+      description:
+        input.reason ||
+        `Payment correction from ₹${orig.amount} to ₹${roundedNew}`,
+      created_by: null,
+      created_at: now,
+    });
+
+    if (isReversal) {
+      let remainingToUnapply = absDelta;
+      const paidInvoices = ds.invoices
+        .filter(
+          (inv) =>
+            inv.customer_id === customer.id &&
+            inv.paid_amount > 0 &&
+            inv.status !== "void" &&
+            inv.status !== "cancelled"
+        )
+        .sort((a, b) => b.created_at.localeCompare(a.created_at));
+      for (const inv of paidInvoices) {
+        if (remainingToUnapply <= 0) break;
+        const reduce = Math.min(inv.paid_amount, remainingToUnapply);
+        inv.paid_amount = Number((inv.paid_amount - reduce).toFixed(2));
+        inv.status =
+          inv.paid_amount <= 0
+            ? "unpaid"
+            : inv.paid_amount >= inv.total_amount
+              ? "paid"
+              : "partial";
+        inv.updated_at = now;
+        remainingToUnapply = Number((remainingToUnapply - reduce).toFixed(2));
+      }
+    } else {
+      let remainingToApply = absDelta;
+      const openInvoices = ds.invoices
+        .filter(
+          (inv) =>
+            inv.customer_id === customer.id &&
+            inv.status !== "paid" &&
+            inv.status !== "void" &&
+            inv.status !== "cancelled"
+        )
+        .sort((a, b) => a.created_at.localeCompare(b.created_at));
+      for (const inv of openInvoices) {
+        if (remainingToApply <= 0) break;
+        const due = Math.max(inv.total_amount - inv.paid_amount, 0);
+        const applied = Math.min(due, remainingToApply);
+        inv.paid_amount = Number((inv.paid_amount + applied).toFixed(2));
+        inv.status = inv.paid_amount >= inv.total_amount ? "paid" : "partial";
+        inv.updated_at = now;
+        remainingToApply = Number((remainingToApply - applied).toFixed(2));
+      }
+    }
+
+    const custBal = computeCustomerBalances(ds).find((b) => b.id === customer.id);
+    const res: PaymentCorrectionResult = {
+      adjustmentPayment,
+      oldAmount: orig.amount,
+      newAmount: roundedNew,
+      deltaAmount: delta,
+      customerOutstanding: custBal?.outstanding_balance ?? 0,
+      advanceBalance: custBal?.advance_balance ?? 0,
+    };
+
+    if (input.idempotencyKey) {
+      saveLocalIdempotency(ds, input.idempotencyKey, "payment.correct", payloadHash, res);
+    }
+    return res;
+  }
+
+  const db = getAdmin();
+  const { data: orig, error: origErr } = await db
+    .from("payments")
+    .select("*")
+    .eq("shop_id", input.shopId)
+    .eq("customer_id", input.customerId)
+    .eq("id", input.paymentId)
+    .maybeSingle();
+  if (origErr) throw new Error(origErr.message);
+  if (!orig || orig.is_reversal) {
+    throw new DhandlyError("Original payment not found for customer", "NOT_FOUND");
+  }
+
+  const origAmount = Number(orig.amount);
+  const delta = Number((roundedNew - origAmount).toFixed(2));
+  if (Math.abs(delta) < 0.01) {
+    throw new DhandlyError("Corrected payment amount matches the existing payment amount", "VALIDATION");
+  }
+
+  const isReversal = delta < 0;
+  const absDelta = Number(Math.abs(delta).toFixed(2));
+  const now = new Date().toISOString();
+
+  const { data: adjPay, error: adjErr } = await db
+    .from("payments")
+    .insert({
+      shop_id: input.shopId,
+      customer_id: input.customerId,
+      invoice_id: orig.invoice_id || null,
+      order_id: orig.order_id || null,
+      amount: absDelta,
+      method: orig.method || "cash",
+      reference: orig.id,
+      notes: input.reason || `Payment correction (${origAmount} -> ${roundedNew})`,
+      is_reversal: isReversal,
+      paid_at: now,
+    })
+    .select("*")
+    .single();
+  if (adjErr) throw new Error(adjErr.message);
+
+  await db.from("customer_ledger_entries").insert({
+    shop_id: input.shopId,
+    customer_id: input.customerId,
+    entry_date: now,
+    entry_type: isReversal ? "payment_reversal" : "payment_credit",
+    reference_type: "payment",
+    reference_id: adjPay.id,
+    reference_number: orig.reference || "PAYMENT-CORRECTION",
+    debit: isReversal ? absDelta : 0,
+    credit: isReversal ? 0 : absDelta,
+    description: input.reason || `Payment correction from ₹${origAmount} to ₹${roundedNew}`,
+  });
+
+  const { data: balRow } = await db
+    .from("customer_balances")
+    .select("outstanding_balance")
+    .eq("shop_id", input.shopId)
+    .eq("customer_id", input.customerId)
+    .maybeSingle();
+
+  return {
+    adjustmentPayment: { ...adjPay, amount: Number(adjPay.amount) },
+    oldAmount: origAmount,
+    newAmount: roundedNew,
+    deltaAmount: delta,
+    customerOutstanding: Number(balRow?.outstanding_balance ?? 0),
+    advanceBalance: 0,
+  };
 }
 
 export interface OrderCorrectionResult {
@@ -1928,6 +2165,7 @@ export async function appendChatMessage(
       );
       if (existing) return existing;
     }
+    const now = new Date().toISOString();
     const msg: LocalChatMessage = {
       id: messageId || randomUUID(),
       shop_id: shopId,
@@ -1935,9 +2173,14 @@ export async function appendChatMessage(
       role,
       content,
       action_results: actionResults,
-      created_at: new Date().toISOString(),
+      created_at: now,
     };
     ds.chatMessages.push(msg);
+    const conv = ds.conversations.find((c) => c.id === conversationId);
+    if (conv) {
+      conv.updated_at = now;
+      ds.conversations.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    }
     return msg;
   }
 
@@ -1965,6 +2208,11 @@ export async function appendChatMessage(
     .select("*")
     .single();
   if (error) throw new Error(error.message);
+  await db
+    .from("conversations")
+    .update({ updated_at: new Date().toISOString() })
+    .eq("id", conversationId)
+    .eq("shop_id", shopId);
   return data;
 }
 

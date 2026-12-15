@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   addOrderItem,
   correctOrderItemQuantity,
+  correctPaymentAmount,
   createCustomer,
   createExpense,
   createOrderTransaction,
@@ -12,6 +13,7 @@ import {
   listCustomers,
   listInvoices,
   listOrders,
+  listPayments,
   listProducts,
   logActivity,
   markChatRequestMutated,
@@ -28,12 +30,14 @@ import {
   updateCustomerDetails,
 } from "@/lib/db/erp-repository";
 import {
+  type PriorContextMessage,
   validateCancelAuthorization,
   validateCustomerUpdateAuthorization,
   validateOrderAddItemAuthorization,
   validateOrderAuthorization,
   validateOrderCorrectionAuthorization,
   validatePaymentAuthorization,
+  validatePaymentCorrectionAuthorization,
   validateProductUpdateAuthorization,
   validateReturnAuthorization,
 } from "@/lib/ai/authorization";
@@ -52,6 +56,7 @@ export interface ToolExecutionContext {
   messageId?: string;
   leaseToken?: string;
   userMessage?: string;
+  priorMessages?: PriorContextMessage[];
   operationCounters?: Record<string, number>;
   onMemorySaved?: () => void;
   onMemoryCorrected?: () => void;
@@ -73,6 +78,7 @@ function deriveMessageScopedKey(
     | "order.create"
     | "order.repeat"
     | "payment.record"
+    | "payment.correct"
     | "order.correct"
     | "order.add_item"
     | "return.create"
@@ -92,15 +98,17 @@ function deriveMessageScopedKey(
         ? "rep"
         : operation === "payment.record"
           ? "pay"
-          : operation === "order.correct"
-            ? "cor"
-            : operation === "order.add_item"
-              ? "add"
-              : operation === "expense.create"
-                ? "exp"
-                : operation === "invoice.cancel"
-                  ? "can"
-                  : "ret";
+          : operation === "payment.correct"
+            ? "pcor"
+            : operation === "order.correct"
+              ? "cor"
+              : operation === "order.add_item"
+                ? "add"
+                : operation === "expense.create"
+                  ? "exp"
+                  : operation === "invoice.cancel"
+                    ? "can"
+                    : "ret";
   const digest = createHash("sha256")
     .update(`${ctx.shop.id}|${ctx.messageId}|${operation}|${seq}`)
     .digest("hex")
@@ -193,6 +201,14 @@ export const PaymentRecordSchema = z.object({
   amount: z.number().positive(),
   method: z.enum(["cash", "upi", "bank_transfer", "card", "other"]).default("cash"),
   notes: z.string().optional(),
+  idempotencyKey: z.string().optional(),
+});
+
+export const PaymentCorrectSchema = z.object({
+  customerNameOrId: z.string().min(1),
+  paymentId: z.string().optional(),
+  newAmount: z.number().nonnegative(),
+  reason: z.string().optional(),
   idempotencyKey: z.string().optional(),
 });
 
@@ -342,6 +358,7 @@ export async function execCustomerUpdate(
     customer: resolved.match,
     allCustomers,
     patch: patch as Record<string, unknown>,
+    priorMessages: ctx.priorMessages,
   });
   if (!authCheck.ok) {
     return {
@@ -366,13 +383,17 @@ export async function execCustomerUpdate(
     }
   }
 
+  const previousName = resolved.match.name;
   const updated = await updateCustomerDetails(ctx.shop.id, resolved.match.id, patch);
   await logActivity(ctx.shop.id, {
     actorUserId: ctx.userId,
     actionType: "customer.update",
     entityType: "customer",
     entityId: updated.id,
-    summary: `Updated customer ${updated.name}`,
+    summary: patch.name && previousName !== updated.name
+      ? `Renamed customer ${previousName} to ${updated.name}`
+      : `Updated customer ${updated.name}`,
+    metadata: patch.name ? { oldName: previousName, newName: updated.name } : undefined,
   });
 
   const changedFields = Object.keys(patch).join(", ");
@@ -380,7 +401,7 @@ export async function execCustomerUpdate(
     tool: "customer.update",
     status: "success",
     summary: `Updated ${updated.name} (${changedFields}).`,
-    data: { customer: updated },
+    data: { customer: updated, ...(patch.name ? { oldName: previousName } : {}) },
   };
 }
 
@@ -532,6 +553,7 @@ export async function execOrderCreate(
     customer: authTarget,
     allCustomers,
     items: resolvedItems.map((i) => ({ productName: i.name, quantity: i.quantity })),
+    priorMessages: ctx.priorMessages,
   });
   if (!orderAuth.ok) {
     return {
@@ -546,6 +568,7 @@ export async function execOrderCreate(
       customer: authTarget,
       allCustomers,
       amount: args.paymentAmount,
+      priorMessages: ctx.priorMessages,
     });
     if (!payAuth.ok) {
       return {
@@ -558,6 +581,26 @@ export async function execOrderCreate(
 
   if (!customer) {
     const q = args.customerNameOrId.trim().toLowerCase();
+    // Check if the name refers to a customer that was recently renamed in this conversation
+    const renamedMatch = (ctx.priorMessages || [])
+      .flatMap((m) => (Array.isArray(m.action_results) ? m.action_results : []))
+      .find((act) => {
+        const d = (act as { tool?: string; data?: { oldName?: string; customer?: { name?: string } } })?.data;
+        return (
+          (act as { tool?: string })?.tool === "customer.update" &&
+          typeof d?.oldName === "string" &&
+          d.oldName.trim().toLowerCase() === q
+        );
+      }) as { data?: { oldName?: string; customer?: { name?: string } } } | undefined;
+
+    if (renamedMatch?.data?.customer?.name) {
+      return {
+        tool: "order.create",
+        status: "needs_clarification",
+        summary: `"${args.customerNameOrId}" was renamed to "${renamedMatch.data.customer.name}". Did you mean ${renamedMatch.data.customer.name}, or should I create a new customer profile?`,
+      };
+    }
+
     const similar = allCustomers.filter(
       (c) => c.name.toLowerCase().includes(q) || q.includes(c.name.toLowerCase())
     );
@@ -822,6 +865,7 @@ export async function execPaymentRecord(
     customer,
     allCustomers,
     amount: args.amount,
+    priorMessages: ctx.priorMessages,
   });
   if (!payAuth.ok) {
     return {
@@ -884,6 +928,132 @@ export async function execPaymentRecord(
       geniffyCorrected: correctedCount,
     },
   };
+}
+
+export async function execPaymentCorrect(
+  ctx: ToolExecutionContext,
+  rawArgs: unknown
+): Promise<ExecutedAction> {
+  const args = PaymentCorrectSchema.parse(rawArgs);
+  const { match: customer, ambiguous } = await resolveCustomer(ctx.shop.id, args.customerNameOrId);
+  if (ambiguous.length > 1) {
+    return {
+      tool: "payment.correct",
+      status: "needs_clarification",
+      summary: `Multiple customers match "${args.customerNameOrId}": ${ambiguous.map((c) => c.name).join(", ")}. Which customer's payment should be corrected?`,
+      data: { candidates: ambiguous },
+    };
+  }
+  if (!customer) {
+    return {
+      tool: "payment.correct",
+      status: "error",
+      summary: `Customer "${args.customerNameOrId}" not found.`,
+    };
+  }
+
+  const allCustomers = await listCustomers(ctx.shop.id);
+  const authCheck = validatePaymentCorrectionAuthorization({
+    userMessage: ctx.userMessage,
+    customer,
+    allCustomers,
+    newAmount: args.newAmount,
+    priorMessages: ctx.priorMessages,
+  });
+  if (!authCheck.ok) {
+    return {
+      tool: "payment.correct",
+      status: "needs_clarification",
+      summary: authCheck.reason || "Payment correction requires explicit customer and corrected amount.",
+    };
+  }
+
+  const payments = (await listPayments(ctx.shop.id)).filter(
+    (p) => p.customer_id === customer.id && !p.is_reversal
+  );
+  let targetPayment = args.paymentId
+    ? payments.find((p) => p.id === args.paymentId)
+    : undefined;
+
+  if (!targetPayment) {
+    if (payments.length === 0) {
+      return {
+        tool: "payment.correct",
+        status: "error",
+        summary: `No recorded payments found for ${customer.name} to correct.`,
+      };
+    }
+    if (payments.length > 1) {
+      // If the user mentioned the old amount in their message, try to disambiguate uniquely
+      const msg = ctx.userMessage || "";
+      const matchingByOld = payments.filter((p) =>
+        new RegExp(`\\b${Math.round(p.amount)}\\b`).test(msg.replace(/,/g, ""))
+      );
+      if (matchingByOld.length === 1) {
+        targetPayment = matchingByOld[0];
+      } else {
+        return {
+          tool: "payment.correct",
+          status: "needs_clarification",
+          summary: `${customer.name} has ${payments.length} payments (${payments.slice(0, 5).map((p) => `₹${p.amount} (${p.method})`).join(", ")}). Which payment should be corrected to ₹${args.newAmount}?`,
+          data: { candidates: payments.slice(0, 5) },
+        };
+      }
+    } else {
+      targetPayment = payments[0];
+    }
+  }
+
+  if (!targetPayment) {
+    return {
+      tool: "payment.correct",
+      status: "error",
+      summary: `Target payment not found for ${customer.name}.`,
+    };
+  }
+
+  try {
+    await ensureActiveLease(ctx);
+    const idemKey = deriveMessageScopedKey(ctx, "payment.correct", args.idempotencyKey);
+    if (!idemKey) {
+      return {
+        tool: "payment.correct",
+        status: "error",
+        summary: "A persistent messageId or explicit idempotencyKey is required for payment correction.",
+      };
+    }
+
+    const res = await correctPaymentAmount({
+      shopId: ctx.shop.id,
+      customerId: customer.id,
+      paymentId: targetPayment.id,
+      newAmount: args.newAmount,
+      reason: args.reason,
+      idempotencyKey: idemKey,
+    });
+
+    if (!res.idempotentReplay) {
+      await logActivity(ctx.shop.id, {
+        actorUserId: ctx.userId,
+        actionType: "payment.correct",
+        entityType: "payment",
+        entityId: res.adjustmentPayment.id,
+        summary: `Corrected payment for ${customer.name}: ₹${res.oldAmount} -> ₹${res.newAmount} (adjustment ${res.deltaAmount >= 0 ? `+₹${res.deltaAmount}` : `-₹${Math.abs(res.deltaAmount)}`}). Remaining due: ₹${res.customerOutstanding}.`,
+      });
+    }
+
+    return {
+      tool: "payment.correct",
+      status: "success",
+      summary: `Corrected payment for ${customer.name} from ₹${res.oldAmount} to ₹${res.newAmount}. Customer outstanding: ₹${res.customerOutstanding}, Advance: ₹${res.advanceBalance}.`,
+      data: { ...res, customerId: customer.id, customerName: customer.name },
+    };
+  } catch (err) {
+    if (err instanceof DhandlyError) {
+      return { tool: "payment.correct", status: "error", summary: err.message };
+    }
+    throw err;
+  }
 }
 
 export async function execExpenseCreate(
@@ -1070,11 +1240,30 @@ export async function execCustomerLedgerGet(
     fromDate: args.fromDate,
     toDate: args.toDate,
   });
+  const orders = await listOrders(ctx.shop.id, c.id);
   return {
     tool: "customer.ledger",
     status: "success",
-    summary: `${c.name}'s ledger has ${entries.length} entries. Current due: ₹${c.outstanding_balance}, Advance: ₹${c.advance_balance ?? 0}.`,
-    data: { customer: c, entries: entries.slice(-15) },
+    summary: `${c.name}'s ledger has ${entries.length} entries and ${orders.length} order(s). Current due: ₹${c.outstanding_balance}, Advance: ₹${c.advance_balance ?? 0}.`,
+    data: {
+      customer: c,
+      customerId: c.id,
+      customerName: c.name,
+      entries,
+      orders: orders.map((o) => ({
+        id: o.id,
+        order_number: o.order_number,
+        status: o.status,
+        total_amount: o.total_amount,
+        created_at: o.created_at,
+        items: (o.items || []).map((it) => ({
+          product_name: it.product_name,
+          quantity: it.quantity,
+          unit_price: it.unit_price,
+          line_total: it.line_total,
+        })),
+      })),
+    },
   };
 }
 
@@ -1155,21 +1344,6 @@ export async function execOrderCorrect(
   }
 
   const allCustomers = await listCustomers(ctx.shop.id);
-  const corrAuth = validateOrderCorrectionAuthorization({
-    userMessage: ctx.userMessage,
-    customer,
-    allCustomers,
-    productName: prodRes.match.name,
-    newQuantity: args.newQuantity,
-  });
-  if (!corrAuth.ok) {
-    return {
-      tool: "order.correct",
-      status: "needs_clarification",
-      summary: corrAuth.reason || "Order correction requires explicit customer, product, quantity, and correction intent.",
-    };
-  }
-
   const orders = await listOrders(ctx.shop.id, customer.id);
   const activeOrders = orders.filter((o) => o.status !== "cancelled");
   let targetOrder = args.orderNumberOrId
@@ -1191,6 +1365,23 @@ export async function execOrderCorrect(
       };
     }
     targetOrder = matchingOrders[0];
+  }
+
+  const corrAuth = validateOrderCorrectionAuthorization({
+    userMessage: ctx.userMessage,
+    customer,
+    allCustomers,
+    productName: prodRes.match.name,
+    newQuantity: args.newQuantity,
+    priorMessages: ctx.priorMessages,
+    allowProductFromSingleItemOrder: Boolean(targetOrder && (targetOrder.items || []).length === 1),
+  });
+  if (!corrAuth.ok) {
+    return {
+      tool: "order.correct",
+      status: "needs_clarification",
+      summary: corrAuth.reason || "Order correction requires explicit customer, product, quantity, and correction intent.",
+    };
   }
 
   if (!targetOrder) {
@@ -1289,6 +1480,7 @@ export async function execReturnCreate(
     allCustomers,
     productName: prodRes.match.name,
     quantity: args.quantity,
+    priorMessages: ctx.priorMessages,
   });
   if (!retAuth.ok) {
     return {
@@ -1514,6 +1706,7 @@ export async function execInvoiceCancel(
     allCustomers,
     invoiceNumber: targetInv.invoice_number,
     orderNumber: matchedOrderNumber,
+    priorMessages: ctx.priorMessages,
   });
   if (!authCheck.ok) {
     return {
@@ -1720,6 +1913,7 @@ export async function execOrderAddItem(
     orderNumber: targetOrder?.order_number,
     productName: prodRes.match.name,
     quantity: args.quantity,
+    priorMessages: ctx.priorMessages,
   });
   if (!authCheck.ok) {
     return {

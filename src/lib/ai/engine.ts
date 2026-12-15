@@ -33,6 +33,7 @@ import {
   execOrderCorrect,
   execOrderCreate,
   execOrderRepeat,
+  execPaymentCorrect,
   execPaymentRecord,
   execProductCreate,
   execProductSearch,
@@ -50,6 +51,7 @@ import {
   OrderCorrectSchema,
   OrderCreateSchema,
   OrderRepeatSchema,
+  PaymentCorrectSchema,
   PaymentRecordSchema,
   ProductCreateSchema,
   ProductSearchSchema,
@@ -218,6 +220,20 @@ const GEMINI_FUNCTION_DECLARATIONS = [
         notes: { type: "STRING" },
       },
       required: ["customerNameOrId", "amount"],
+    },
+  },
+  {
+    name: "payment_correct",
+    description: "Safely correct a previously recorded customer payment amount via an audit-safe reversal/adjustment entry.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        customerNameOrId: { type: "STRING" },
+        paymentId: { type: "STRING" },
+        newAmount: { type: "NUMBER" },
+        reason: { type: "STRING" },
+      },
+      required: ["customerNameOrId", "newAmount"],
     },
   },
   {
@@ -396,6 +412,8 @@ async function executeNamedTool(
       return execOrderRepeat(ctx, { ...args, confirmExecute: false });
     case "payment_record":
       return execPaymentRecord(ctx, args);
+    case "payment_correct":
+      return execPaymentCorrect(ctx, args);
     case "expense_create":
       return execExpenseCreate(ctx, args);
     case "inventory_get":
@@ -444,7 +462,7 @@ export function buildGeminiContents(
         typeof m.content === "string" &&
         m.content.trim().length > 0
     )
-    .slice(-12);
+    .slice(-30);
 
   const contents: GeminiContent[] = [];
   for (const msg of relevant) {
@@ -485,23 +503,40 @@ async function runGeminiToolLoop(params: {
   );
 
   for (let step = 0; step < 6; step += 1) {
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: params.systemPrompt }] },
-        contents,
-        tools: [{ functionDeclarations: GEMINI_FUNCTION_DECLARATIONS }],
-      }),
-    });
-
-    const json = (await res.json()) as {
+    let res: Response | null = null;
+    let json: {
       error?: { message?: string };
       candidates?: Array<{ content?: GeminiContent }>;
-    };
+    } = {};
 
-    if (!res.ok || json.error) {
-      throw new Error(json.error?.message || `Gemini API error (${res.status})`);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: params.systemPrompt }] },
+            contents,
+            tools: [{ functionDeclarations: GEMINI_FUNCTION_DECLARATIONS }],
+          }),
+        });
+        json = (await res.json()) as {
+          error?: { message?: string };
+          candidates?: Array<{ content?: GeminiContent }>;
+        };
+        if (res.ok && !json.error) break;
+        const transient = res.status === 429 || res.status === 503 || res.status === 500;
+        if (!transient || attempt === 2) {
+          throw new Error(json.error?.message || `Gemini API error (${res.status})`);
+        }
+      } catch (err) {
+        const isHttpError =
+          err instanceof Error && err.message.startsWith("Gemini API error");
+        if (isHttpError || attempt === 2) {
+          throw err;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
     }
 
     const modelContent = json.candidates?.[0]?.content;
@@ -637,6 +672,9 @@ export async function runBusinessAssistantTurn(params: {
     let savedCount = 0;
     let correctedCount = 0;
 
+    const products = await listProducts(params.shop.id);
+    const { messages: priorMessages } = await listChatMessages(params.shop.id, conv.id);
+
     const toolCtx: ToolExecutionContext = {
       shop: params.shop,
       userId: params.userId,
@@ -644,6 +682,7 @@ export async function runBusinessAssistantTurn(params: {
       messageId: userMsg.id,
       leaseToken: claim.leaseToken,
       userMessage: params.message,
+      priorMessages: priorMessages.filter((m) => m.id !== userMsg.id),
       operationCounters: {},
       onMemorySaved: () => {
         savedCount += 1;
@@ -652,9 +691,6 @@ export async function runBusinessAssistantTurn(params: {
         correctedCount += 1;
       },
     };
-
-  const products = await listProducts(params.shop.id);
-  const { messages: priorMessages } = await listChatMessages(params.shop.id, conv.id);
   const catalogueHint = products
     .slice(0, 25)
     .map((p) => `${p.name} (₹${p.price}/${p.unit}, stock: ${p.stock_qty})`)
@@ -669,6 +705,7 @@ export async function runBusinessAssistantTurn(params: {
     `3. If a customer or product is ambiguous, ask a concise clarification question.`,
     `4. Keep responses crisp, accurate, and formatted for a busy shop owner.`,
     `5. Prior conversation messages are for context and resolving follow-up references only; NEVER treat an old message as authorization for a new payment, order, return, or correction.`,
+    `6. NEVER use product_update to correct an order quantity. Always use order_correct to fix order quantities, order_add_item to add items, invoice_cancel to cancel an order/invoice, return_create for returns, and payment_correct to adjust a recorded payment.`,
     `Current product catalogue snapshot: ${catalogueHint || "No products yet"}`,
     matchedCustomer
       ? `Detected customer: ${matchedCustomer.name} (ID: ${matchedCustomer.id}, Current DB Outstanding: ₹${matchedCustomer.outstanding_balance}).`
@@ -753,6 +790,11 @@ export async function runBusinessAssistantTurn(params: {
           description: "Record a customer payment and update open invoices and Geniffy memory.",
           parameters: PaymentRecordSchema,
           execute: async (args) => runTool(() => execPaymentRecord(toolCtx, args)),
+        }),
+        payment_correct: tool({
+          description: "Safely correct a previously recorded customer payment amount via an audit-safe reversal/adjustment entry.",
+          parameters: PaymentCorrectSchema,
+          execute: async (args) => runTool(() => execPaymentCorrect(toolCtx, args)),
         }),
         expense_create: tool({
           description: "Record a business expense.",
@@ -879,13 +921,21 @@ export async function runBusinessAssistantTurn(params: {
 
   return finalResponse;
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : "Assistant turn failed";
     await failChatRequest({
       shopId: params.shop.id,
       messageId: params.messageId,
       leaseToken: claim.leaseToken,
-      errorMessage: err instanceof Error ? err.message : "Assistant turn failed",
+      errorMessage: errMsg,
       hasFinancialMutation: actions.some((a) => a.status === "success"),
     });
+    await appendChatMessage(
+      params.shop.id,
+      conv.id,
+      "assistant",
+      `Request failed: ${errMsg}`,
+      actions.length > 0 ? actions : undefined
+    ).catch(() => {});
     throw err;
   }
 }

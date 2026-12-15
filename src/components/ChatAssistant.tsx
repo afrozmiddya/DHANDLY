@@ -30,6 +30,12 @@ const QUICK_PROMPTS = [
   "Show today's deliveries and collections.",
 ];
 
+interface ConversationSummary {
+  id: string;
+  title: string;
+  updated_at?: string;
+}
+
 export function ChatAssistant({
   onDataChanged,
   onNotify,
@@ -38,56 +44,75 @@ export function ChatAssistant({
   onNotify: (msg: string, type?: "success" | "error") => void;
 }) {
   const [messages, setMessages] = useState<UiMessage[]>([]);
+  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [conversationId, setConversationId] = useState<string | undefined>(undefined);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [confirmingToken, setConfirmingToken] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    fetch("/api/chat")
+  function hydrateMessages(
+    raw: Array<{ id: string; role: string; content: string; action_results?: ExecutedAction[] }>
+  ) {
+    const rawMsgs = raw.filter(
+      (m) => m.role === "user" || m.role === "assistant"
+    ) as Array<{ id: string; role: "user" | "assistant"; content: string; action_results?: ExecutedAction[] }>;
+    const confirmedRepeatIdx = rawMsgs.findLastIndex(
+      (m) =>
+        Array.isArray(m.action_results) &&
+        m.action_results.some((a) => a.tool === "order.repeat" && a.status === "success")
+    );
+    setMessages(
+      rawMsgs.map((m, idx) => {
+        const actions = Array.isArray(m.action_results) ? m.action_results : undefined;
+        const pendingRepeat = actions?.find(
+          (a) => a.tool === "order.repeat" && a.status === "needs_confirmation"
+        );
+        const pendingToken = (pendingRepeat?.data as { confirmationToken?: string } | undefined)
+          ?.confirmationToken;
+        return {
+          id: m.id,
+          role: m.role,
+          content: m.content,
+          actions,
+          pendingConfirmation:
+            pendingRepeat && pendingToken && idx > confirmedRepeatIdx
+              ? {
+                  token: pendingToken,
+                  actionName: pendingRepeat.tool,
+                  description: pendingRepeat.summary,
+                  payload: pendingRepeat.data || {},
+                }
+              : undefined,
+        };
+      })
+    );
+  }
+
+  function loadConversation(targetConversationId?: string) {
+    const url = targetConversationId
+      ? `/api/chat?conversationId=${encodeURIComponent(targetConversationId)}`
+      : "/api/chat";
+    fetch(url)
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (data?.conversations?.[0]?.id) {
-          setConversationId(data.conversations[0].id);
+        if (Array.isArray(data?.conversations)) {
+          setConversations(data.conversations);
         }
-        if (Array.isArray(data?.messages) && data.messages.length > 0) {
-          const rawMsgs = data.messages.filter(
-            (m: { role: string }) => m.role === "user" || m.role === "assistant"
-          ) as Array<{ id: string; role: "user" | "assistant"; content: string; action_results?: ExecutedAction[] }>;
-          const confirmedRepeatIdx = rawMsgs.findLastIndex(
-            (m) =>
-              Array.isArray(m.action_results) &&
-              m.action_results.some((a) => a.tool === "order.repeat" && a.status === "success")
-          );
-          setMessages(
-            rawMsgs.map((m, idx) => {
-              const actions = Array.isArray(m.action_results) ? m.action_results : undefined;
-              const pendingRepeat = actions?.find(
-                (a) => a.tool === "order.repeat" && a.status === "needs_confirmation"
-              );
-              const pendingToken = (pendingRepeat?.data as { confirmationToken?: string } | undefined)
-                ?.confirmationToken;
-              return {
-                id: m.id,
-                role: m.role,
-                content: m.content,
-                actions,
-                pendingConfirmation:
-                  pendingRepeat && pendingToken && idx > confirmedRepeatIdx
-                    ? {
-                        token: pendingToken,
-                        actionName: pendingRepeat.tool,
-                        description: pendingRepeat.summary,
-                        payload: pendingRepeat.data || {},
-                      }
-                    : undefined,
-              };
-            })
-          );
+        const activeId = targetConversationId || data?.conversations?.[0]?.id;
+        if (activeId) {
+          setConversationId(activeId);
+        }
+        if (Array.isArray(data?.messages)) {
+          hydrateMessages(data.messages);
         }
       })
       .catch(() => {});
+  }
+
+  useEffect(() => {
+    loadConversation();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -122,7 +147,14 @@ export function ChatAssistant({
         throw new Error(data.error || "Failed to process request");
       }
 
-      if (data.conversationId) setConversationId(data.conversationId);
+      if (data.conversationId) {
+        setConversationId(data.conversationId);
+        setConversations((prev) =>
+          prev.some((c) => c.id === data.conversationId)
+            ? prev
+            : [{ id: data.conversationId, title: "Business Assistant" }, ...prev]
+        );
+      }
 
       const assistantMsg: UiMessage = {
         id: `asst-${messageId}`,
@@ -222,16 +254,36 @@ export function ChatAssistant({
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            setConversationId(undefined);
-            setMessages([]);
-          }}
-          className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
-        >
-          New Session
-        </button>
+        <div className="flex items-center gap-2">
+          {conversations.length > 0 && (
+            <select
+              aria-label="Switch conversation"
+              value={conversationId || ""}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                if (nextId) loadConversation(nextId);
+              }}
+              className="max-w-[160px] rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-600 focus:border-teal-600 focus:outline-none"
+            >
+              {!conversationId && <option value="">New Session</option>}
+              {conversations.map((c, idx) => (
+                <option key={c.id} value={c.id}>
+                  {c.title || "Session"} #{conversations.length - idx}
+                </option>
+              ))}
+            </select>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setConversationId(undefined);
+              setMessages([]);
+            }}
+            className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+          >
+            New Session
+          </button>
+        </div>
       </div>
 
       {/* Messages */}

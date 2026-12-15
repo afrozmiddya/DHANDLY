@@ -13,15 +13,79 @@ function normalizeTokens(text: string): string[] {
     .filter((t) => t.length >= 2);
 }
 
+export interface PriorContextMessage {
+  id?: string;
+  role: string;
+  content: string;
+  action_results?: unknown;
+}
+
+function extractCustomerIdsFromActionResults(actionResults: unknown): string[] {
+  if (!Array.isArray(actionResults)) return [];
+  const ids: string[] = [];
+  for (const act of actionResults) {
+    if (!act || typeof act !== "object") continue;
+    const data = (act as { data?: Record<string, unknown> }).data;
+    if (!data || typeof data !== "object") continue;
+    const directId =
+      (typeof data.customerId === "string" && data.customerId) ||
+      (data.customer && typeof (data.customer as { id?: unknown }).id === "string"
+        ? (data.customer as { id: string }).id
+        : undefined);
+    if (directId) ids.push(directId);
+    if (Array.isArray(data.customers) && data.customers.length === 1) {
+      const only = data.customers[0] as { id?: unknown };
+      if (typeof only?.id === "string") ids.push(only.id);
+    }
+  }
+  return ids;
+}
+
+function findSingleCustomerInPriorContext(
+  priorMessages: PriorContextMessage[] | undefined,
+  allCustomers: Array<Pick<Customer, "id" | "name" | "phone">>
+): Pick<Customer, "id" | "name" | "phone"> | null {
+  if (!priorMessages || priorMessages.length === 0 || allCustomers.length === 0) return null;
+  const recent = priorMessages.slice(-10);
+
+  // Walk backwards from the most recent prior message to find the active customer subject.
+  for (let i = recent.length - 1; i >= 0; i -= 1) {
+    const msg = recent[i];
+    const actionIds = extractCustomerIdsFromActionResults(msg.action_results);
+    const uniqueActionIds = [...new Set(actionIds)];
+    if (uniqueActionIds.length === 1) {
+      const found = allCustomers.find((c) => c.id === uniqueActionIds[0]);
+      if (found) return found;
+    } else if (uniqueActionIds.length > 1) {
+      return null;
+    }
+
+    const text = (msg.content || "").trim();
+    if (!text) continue;
+    const lower = text.toLowerCase();
+    const matched = allCustomers.filter((c) => {
+      const fullLower = c.name.trim().toLowerCase();
+      if (fullLower.length < 2) return false;
+      const escaped = fullLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return new RegExp(`\\b${escaped}\\b`, "i").test(lower);
+    });
+    if (matched.length === 1) return matched[0];
+    if (matched.length > 1) return null;
+  }
+
+  return null;
+}
+
 /**
  * Verifies that the customer is explicitly and unambiguously identified in the
- * original user message. Never accepts a single common token shared by multiple
- * customers, and never relies on LLM-selected UUIDs alone.
+ * original user message, or unambiguously resolved as a follow-up subject from
+ * recent conversation history when no conflicting customer is named.
  */
 export function verifyCustomerIdentityInMessage(
   userMessage: string,
   customer: Pick<Customer, "id" | "name" | "phone">,
-  allCustomers: Array<Pick<Customer, "id" | "name" | "phone">> = []
+  allCustomers: Array<Pick<Customer, "id" | "name" | "phone">> = [],
+  priorMessages?: PriorContextMessage[]
 ): AuthorizationCheckResult {
   const lower = userMessage.toLowerCase();
 
@@ -56,31 +120,50 @@ export function verifyCustomerIdentityInMessage(
     new RegExp(`\\b${token}\\b`, "i").test(lower)
   );
 
-  if (matchedTokens.length === 0) {
-    return {
-      ok: false,
-      reason: `Customer "${customer.name}" was not explicitly named in your message. Please specify the customer's name or phone number.`,
-    };
+  if (matchedTokens.length > 0) {
+    const othersWithSameToken = allCustomers.filter((other) => {
+      if (other.id === customer.id) return false;
+      const otherTokens = normalizeTokens(other.name);
+      return matchedTokens.some((mt) => otherTokens.includes(mt));
+    });
+
+    if (othersWithSameToken.length > 0) {
+      return {
+        ok: false,
+        reason: `The name "${matchedTokens.join(" ")}" matches multiple customers (${[
+          customer.name,
+          ...othersWithSameToken.map((c) => c.name),
+        ].join(", ")}). Please specify the full name or phone number.`,
+      };
+    }
+
+    return { ok: true };
   }
 
-  // Reject if any other customer in the shop shares all/any of the matched tokens
-  const othersWithSameToken = allCustomers.filter((other) => {
+  // 4. Follow-up resolution from conversation context (pronouns / omitted customer)
+  // Ensure the current message does not name any OTHER existing customer.
+  const anyOtherNamed = allCustomers.some((other) => {
     if (other.id === customer.id) return false;
-    const otherTokens = normalizeTokens(other.name);
-    return matchedTokens.some((mt) => otherTokens.includes(mt));
+    const otherFull = other.name.trim().toLowerCase();
+    if (otherFull.length >= 2) {
+      const esc = otherFull.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`\\b${esc}\\b`, "i").test(lower)) return true;
+    }
+    const otherTokens = normalizeTokens(other.name).filter((t) => t.length >= 3);
+    return otherTokens.some((t) => new RegExp(`\\b${t}\\b`, "i").test(lower));
   });
 
-  if (othersWithSameToken.length > 0) {
-    return {
-      ok: false,
-      reason: `The name "${matchedTokens.join(" ")}" matches multiple customers (${[
-        customer.name,
-        ...othersWithSameToken.map((c) => c.name),
-      ].join(", ")}). Please specify the full name or phone number.`,
-    };
+  if (!anyOtherNamed && priorMessages && priorMessages.length > 0) {
+    const contextCustomer = findSingleCustomerInPriorContext(priorMessages, allCustomers);
+    if (contextCustomer && contextCustomer.id === customer.id) {
+      return { ok: true };
+    }
   }
 
-  return { ok: true };
+  return {
+    ok: false,
+    reason: `Customer "${customer.name}" was not explicitly named in your message. Please specify the customer's name or phone number.`,
+  };
 }
 
 /**
@@ -117,7 +200,7 @@ function hasExplicitPaymentAmount(userMessage: string, amount: number): boolean 
     }
     const afterVerb = [
       ...clause.matchAll(
-        /\b(?:paid|pay|payment(?:\s+of)?|received|collected|gave|sent|deposited|settled)\b(?:\s+(?:me|us|via\s+\w+|by\s+\w+|in\s+\w+|of))?\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)/gi
+        /\b(?:paid|pay|payment(?:\s+of)?|received|collected|gave|sent|deposited|settled|record|recorded|log|logged|enter|entered)\b(?:\s+(?:a|an|another|me|us|via\s+\w+|by\s+\w+|in\s+\w+|of))*\s*(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)/gi
       ),
     ];
     for (const m of afterVerb) {
@@ -125,14 +208,14 @@ function hasExplicitPaymentAmount(userMessage: string, amount: number): boolean 
     }
     const beforeVerb = [
       ...clause.matchAll(
-        /(?:₹|rs\.?|inr)\s*(\d+(?:\.\d+)?)\s*(?:was\s+|is\s+)?(?:paid|received|collected|deposited|settled)\b/gi
+        /(?:₹|rs\.?|inr)\s*(\d+(?:\.\d+)?)\s*(?:was\s+|is\s+)?(?:paid|received|collected|deposited|settled|payment)\b/gi
       ),
     ];
     for (const m of beforeVerb) {
       receivedAmounts.push(Number(m[1]));
     }
     const numBeforePaid = [
-      ...clause.matchAll(/(\d+(?:\.\d+)?)\s*(?:₹|rs\.?|inr)?\s*(?:payment|paid|received|collected)\b/gi),
+      ...clause.matchAll(/(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(?:₹|rs\.?|inr)?\s*(?:cash\s+|upi\s+|card\s+|bank\s+)?(?:payment|paid|received|collected)\b/gi),
     ];
     for (const m of numBeforePaid) {
       receivedAmounts.push(Number(m[1]));
@@ -164,6 +247,7 @@ export function validatePaymentAuthorization(params: {
   customer: Pick<Customer, "id" | "name" | "phone">;
   allCustomers?: Array<Pick<Customer, "id" | "name" | "phone">>;
   amount: number;
+  priorMessages?: PriorContextMessage[];
 }): AuthorizationCheckResult {
   const msg = params.userMessage?.trim();
   if (!msg) {
@@ -196,7 +280,8 @@ export function validatePaymentAuthorization(params: {
   const custCheck = verifyCustomerIdentityInMessage(
     msg,
     params.customer,
-    params.allCustomers || []
+    params.allCustomers || [],
+    params.priorMessages
   );
   if (!custCheck.ok) return custCheck;
 
@@ -215,6 +300,7 @@ export function validateOrderAuthorization(params: {
   customer: Pick<Customer, "id" | "name" | "phone">;
   allCustomers?: Array<Pick<Customer, "id" | "name" | "phone">>;
   items?: Array<{ productName: string; quantity: number }>;
+  priorMessages?: PriorContextMessage[];
 }): AuthorizationCheckResult {
   const msg = params.userMessage?.trim();
   if (!msg) {
@@ -259,7 +345,12 @@ export function validateOrderAuthorization(params: {
     };
   }
 
-  const custCheck = verifyCustomerIdentityInMessage(msg, params.customer, params.allCustomers || []);
+  const custCheck = verifyCustomerIdentityInMessage(
+    msg,
+    params.customer,
+    params.allCustomers || [],
+    params.priorMessages
+  );
   if (!custCheck.ok) return custCheck;
 
   if (!params.items || params.items.length === 0) {
@@ -290,6 +381,8 @@ export function validateOrderCorrectionAuthorization(params: {
   allCustomers?: Array<Pick<Customer, "id" | "name" | "phone">>;
   productName: string;
   newQuantity: number;
+  priorMessages?: PriorContextMessage[];
+  allowProductFromSingleItemOrder?: boolean;
 }): AuthorizationCheckResult {
   const msg = params.userMessage?.trim();
   if (!msg) {
@@ -300,7 +393,7 @@ export function validateOrderCorrectionAuthorization(params: {
   }
 
   const hasCorrectionIntent =
-    /\b(correct|correction|mistake|instead|change|changed|update|updated|fix|edit|wrong|only ordered|actually)\b/i.test(
+    /\b(correct|correction|mistake|instead|change|changed|update|updated|fix|edit|wrong|only ordered|only wanted|actually)\b/i.test(
       msg
     );
   if (!hasCorrectionIntent) {
@@ -310,10 +403,15 @@ export function validateOrderCorrectionAuthorization(params: {
     };
   }
 
-  const custCheck = verifyCustomerIdentityInMessage(msg, params.customer, params.allCustomers || []);
+  const custCheck = verifyCustomerIdentityInMessage(
+    msg,
+    params.customer,
+    params.allCustomers || [],
+    params.priorMessages
+  );
   if (!custCheck.ok) return custCheck;
 
-  if (!productMentionedInMessage(msg, params.productName)) {
+  if (!params.allowProductFromSingleItemOrder && !productMentionedInMessage(msg, params.productName)) {
     return {
       ok: false,
       reason: `Product "${params.productName}" was not explicitly mentioned in your correction request.`,
@@ -336,6 +434,7 @@ export function validateReturnAuthorization(params: {
   allCustomers?: Array<Pick<Customer, "id" | "name" | "phone">>;
   productName: string;
   quantity: number;
+  priorMessages?: PriorContextMessage[];
 }): AuthorizationCheckResult {
   const msg = params.userMessage?.trim();
   if (!msg) {
@@ -354,7 +453,12 @@ export function validateReturnAuthorization(params: {
     };
   }
 
-  const custCheck = verifyCustomerIdentityInMessage(msg, params.customer, params.allCustomers || []);
+  const custCheck = verifyCustomerIdentityInMessage(
+    msg,
+    params.customer,
+    params.allCustomers || [],
+    params.priorMessages
+  );
   if (!custCheck.ok) return custCheck;
 
   if (!productMentionedInMessage(msg, params.productName)) {
@@ -401,6 +505,7 @@ export function validateCustomerUpdateAuthorization(params: {
   customer: Pick<Customer, "id" | "name" | "phone">;
   allCustomers?: Array<Pick<Customer, "id" | "name" | "phone">>;
   patch: Record<string, unknown>;
+  priorMessages?: PriorContextMessage[];
 }): AuthorizationCheckResult {
   const msg = params.userMessage?.trim();
   if (!msg) {
@@ -411,8 +516,7 @@ export function validateCustomerUpdateAuthorization(params: {
   }
 
   if (
-    /^(?:should i|can you check|is |was |what is|maybe|perhaps|i think|do you think)\b/i.test(msg) ||
-    msg.endsWith("?")
+    /^(?:should i|can you check|is |was |what is|maybe|perhaps|i think|do you think)\b/i.test(msg)
   ) {
     return {
       ok: false,
@@ -420,7 +524,12 @@ export function validateCustomerUpdateAuthorization(params: {
     };
   }
 
-  const custCheck = verifyCustomerIdentityInMessage(msg, params.customer, params.allCustomers || []);
+  const custCheck = verifyCustomerIdentityInMessage(
+    msg,
+    params.customer,
+    params.allCustomers || [],
+    params.priorMessages
+  );
   if (!custCheck.ok) return custCheck;
 
   const updateEntries = Object.entries(params.patch).filter(
@@ -453,6 +562,7 @@ export function validateCancelAuthorization(params: {
   allCustomers?: Array<Pick<Customer, "id" | "name" | "phone">>;
   invoiceNumber?: string;
   orderNumber?: string;
+  priorMessages?: PriorContextMessage[];
 }): AuthorizationCheckResult {
   const msg = params.userMessage?.trim();
   if (!msg) {
@@ -491,7 +601,12 @@ export function validateCancelAuthorization(params: {
   }
 
   if (params.customer) {
-    return verifyCustomerIdentityInMessage(msg, params.customer, params.allCustomers || []);
+    return verifyCustomerIdentityInMessage(
+      msg,
+      params.customer,
+      params.allCustomers || [],
+      params.priorMessages
+    );
   }
 
   return {
@@ -508,6 +623,7 @@ export function validateOrderAddItemAuthorization(params: {
   orderNumber?: string;
   productName: string;
   quantity: number;
+  priorMessages?: PriorContextMessage[];
 }): AuthorizationCheckResult {
   const msg = params.userMessage?.trim();
   if (!msg) {
@@ -560,11 +676,60 @@ export function validateOrderAddItemAuthorization(params: {
   }
 
   if (params.customer) {
-    return verifyCustomerIdentityInMessage(msg, params.customer, params.allCustomers || []);
+    return verifyCustomerIdentityInMessage(
+      msg,
+      params.customer,
+      params.allCustomers || [],
+      params.priorMessages
+    );
   }
 
   return {
     ok: false,
     reason: "Please specify the customer name, invoice number, or order number to add items to.",
   };
+}
+
+export function validatePaymentCorrectionAuthorization(params: {
+  userMessage?: string;
+  customer: Pick<Customer, "id" | "name" | "phone">;
+  allCustomers?: Array<Pick<Customer, "id" | "name" | "phone">>;
+  newAmount: number;
+  priorMessages?: PriorContextMessage[];
+}): AuthorizationCheckResult {
+  const msg = params.userMessage?.trim();
+  if (!msg) {
+    return {
+      ok: false,
+      reason: "Original user instruction is required to authorize a payment correction.",
+    };
+  }
+
+  const hasIntent =
+    /\b(correct|correction|mistake|instead|change|changed|update|updated|fix|edit|wrong|reverse|reversal|actually)\b/i.test(
+      msg
+    );
+  if (!hasIntent) {
+    return {
+      ok: false,
+      reason: "Explicit payment correction intent was not stated in your message.",
+    };
+  }
+
+  const custCheck = verifyCustomerIdentityInMessage(
+    msg,
+    params.customer,
+    params.allCustomers || [],
+    params.priorMessages
+  );
+  if (!custCheck.ok) return custCheck;
+
+  if (!hasExplicitNumberInMessage(msg, params.newAmount)) {
+    return {
+      ok: false,
+      reason: `Corrected payment amount ₹${params.newAmount} was not explicitly stated in your message.`,
+    };
+  }
+
+  return { ok: true };
 }
