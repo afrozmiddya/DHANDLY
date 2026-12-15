@@ -193,6 +193,37 @@ While single-turn happy paths (creating a customer, placing a simple order, reco
   - P1 conversational defects (multi-turn conversation history in `runGeminiToolLoop`, `customer_update`, `order_cancel`/`invoice_cancel` AI tools, `customer_ledger` UUID lookup, Geniffy customer-level briefing filtering) remain open for Phase 2+.
 - **Phase 1 Verdict:** **PHASE 1 COMPLETE (P0 Financial Integrity Verified on Disposable PostgreSQL 16.16 with 3 Independent Connections)** — **NOT READY FOR PRODUCTION** until migrations `0003`/`0004` are applied to production Supabase and Phase 2+ P1 fixes are completed.
 
+---
+
+## Phase 1.4.1 — End-to-End Idempotency Enforcement Update
+
+- **Branch:** `fix/p0-remediation-phase-1`
+- **Code Commit SHA:** `8e685dd2cdedc34adc46b91477ac93fbb97ea0b2`
+- **CI PostgreSQL Run:** `https://github.com/afrozmiddya/DHANDLY/actions/runs/49466970083` (`status: completed`, `conclusion: success`)
+- **Test Environment & PostgreSQL Version:** `PostgreSQL 16.16 (Debian 16.16-1.pgdg13+1) on x86_64-pc-linux-gnu, 64-bit` (GitHub Actions `postgres:16` service container with 3 independent `pg.Client` TCP connections) + local `Vitest` / `PGlite` (`PostgreSQL 19.0`).
+- **Changes Implemented:**
+  1. **Stable `messageId` Required End-to-End (`ChatAssistant.tsx`, `/api/chat`, `appendChatMessage`):** `ChatAssistant` generates one `crypto.randomUUID()` per new user submission and reuses that exact `messageId` on retry (via the `"Retry with same ID"` button on failed submissions) while generating a fresh UUID for new messages; `confirmRepeatOrder` uses a stable UUID per confirmation token. `POST /api/chat` rejects normal chat submissions missing `messageId` with HTTP `400`. `appendChatMessage` deduplicates retried `messageId` submissions.
+  2. **Required & Operation-Scoped Idempotency (`0004_p0_financial_safety_rpcs.sql`, `repository.ts`, `erp-repository.ts`, `tools.ts`, `/api/orders`, `/api/payments`, `/api/returns`):**
+     - `create_order_tx`, `record_payment_tx`, `correct_order_item_tx`, and `create_product_return_tx` all reject NULL/empty `p_idempotency_key` at the PostgreSQL level, claim `idempotency_keys` lock-first (`ON CONFLICT DO NOTHING`), reject cross-operation key reuse (`v_existing_op IS DISTINCT FROM '<operation>'`), and are restricted to `service_role`.
+     - TypeScript repositories and REST endpoints (`/api/orders`, `/api/payments`, `/api/returns`) require non-empty `idempotencyKey` (body or `x-idempotency-key` header) and fail closed.
+     - AI tools (`execOrderCreate`, `execPaymentRecord`, `execOrderCorrect`, `execReturnCreate`) derive operation-prefixed SHA-256 keys (`ord-`, `pay-`, `cor-`, `ret-`) from `ctx.messageId` (preserving explicit keys from trusted callers and failing closed when both `messageId` and `idempotencyKey` are absent).
+- **Exact Test Counts (CI Run `49466970083`):**
+  - `npm run typecheck`: **PASS** (0 errors)
+  - `npm test` (with `TEST_DATABASE_URL` against `PostgreSQL 16.16`): **52 passed | 2 skipped (54 total)** across 6 files:
+    - `tests/postgres-concurrency.test.ts`: **6/6 passed** (3-connection `record_payment_tx`, `create_product_return_tx` & competing over-returns, multi-item invoice calculation parity, forced failure rollback, 3-connection `create_order_tx` retry, missing key & cross-operation key rejection across all 4 RPCs)
+    - `tests/postgres-integration.test.ts`: **6/6 passed**
+    - `tests/p0-financial-safety.test.ts`: **18/18 passed** (including `POST /api/chat` missing `messageId` -> `400`, `appendChatMessage` retry deduplication, fail-closed missing `messageId`)
+    - `tests/dhandly.test.ts`: **12/12 passed**
+    - `tests/erp-upgrade.test.ts`: **10/10 passed**
+    - `tests/live-ai-geniffy.test.ts`: **2 skipped** (`LIVE_VERIFY=true` not set)
+  - `npm run lint`: **PASS** (`No ESLint warnings or errors`)
+  - `npm run build`: **PASS** (26/26 routes compiled cleanly)
+- **Remaining Limitations & Blockers:**
+  - Production Supabase still lacks migrations `0003` and `0004` (and `0004` must be applied only after verifying zero duplicate `(shop_id, key)` rows exist in production `idempotency_keys`).
+  - Phase 2+ P1 conversational defects remain open (multi-turn conversation history in `runGeminiToolLoop`, `customer_update`, `order_cancel`/`invoice_cancel` AI tools, `customer_ledger` UUID lookup, Geniffy customer-level briefing filtering).
+- **Verdict:** **NOT READY FOR PRODUCTION** (Phase 1.4.1 end-to-end idempotency **PASS** on CI PostgreSQL 16.16, but production database migration `0003`/`0004` and Phase 2+ P1 fixes remain open blockers).
+
+
 
 
 
