@@ -499,3 +499,72 @@ export function validateCancelAuthorization(params: {
     reason: "Please specify the invoice number, order number, or customer name to cancel.",
   };
 }
+
+export function validateOrderAddItemAuthorization(params: {
+  userMessage?: string;
+  customer?: Pick<Customer, "id" | "name" | "phone"> | null;
+  allCustomers?: Array<Pick<Customer, "id" | "name" | "phone">>;
+  invoiceNumber?: string;
+  orderNumber?: string;
+  productName: string;
+  quantity: number;
+}): AuthorizationCheckResult {
+  const msg = params.userMessage?.trim();
+  if (!msg) {
+    return {
+      ok: false,
+      reason: "Adding items to an order requires an explicit instruction in the current message.",
+    };
+  }
+
+  if (
+    /^(?:should i|can i|would it|what if|suppose|maybe|perhaps|i think|do you think)\b/i.test(msg) ||
+    msg.endsWith("?")
+  ) {
+    return {
+      ok: false,
+      reason: "Message looks like a question or hypothetical statement. Please explicitly confirm adding the item.",
+    };
+  }
+
+  const hasAddIntent = /\b(add|include|also|more|extra|plus|put|append)\b/i.test(msg);
+  if (!hasAddIntent) {
+    return {
+      ok: false,
+      reason: "Explicit add-item intent was not found in your current message.",
+    };
+  }
+
+  if (!productMentionedInMessage(msg, params.productName)) {
+    return {
+      ok: false,
+      reason: `Product "${params.productName}" was not explicitly mentioned in your current message.`,
+    };
+  }
+
+  if (!hasExplicitNumberInMessage(msg, params.quantity)) {
+    return {
+      ok: false,
+      reason: `Quantity (${params.quantity}) was not explicitly stated in your current message.`,
+    };
+  }
+
+  const lower = msg.toLowerCase();
+  const invMentioned =
+    Boolean(params.invoiceNumber) && lower.includes(params.invoiceNumber!.trim().toLowerCase());
+  const ordMentioned =
+    Boolean(params.orderNumber) && lower.includes(params.orderNumber!.trim().toLowerCase());
+
+  if (invMentioned || ordMentioned) {
+    return { ok: true };
+  }
+
+  if (params.customer) {
+    return verifyCustomerIdentityInMessage(msg, params.customer, params.allCustomers || []);
+  }
+
+  return {
+    ok: false,
+    reason: "Please specify the customer name, invoice number, or order number to add items to.",
+  };
+}
