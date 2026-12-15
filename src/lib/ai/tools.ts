@@ -1503,14 +1503,6 @@ export async function execInvoiceCancel(
     };
   }
 
-  if (targetInv.status === "cancelled" || targetInv.status === "void") {
-    return {
-      tool: "invoice.cancel",
-      status: "error",
-      summary: `Invoice ${targetInv.invoice_number} is already cancelled.`,
-    };
-  }
-
   const authCheck = validateCancelAuthorization({
     userMessage: ctx.userMessage,
     customer,
