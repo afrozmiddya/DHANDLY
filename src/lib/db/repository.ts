@@ -1271,7 +1271,7 @@ export async function addOrderItem(input: AddOrderItemInput): Promise<AddOrderIt
       order = ds.orders.find((o) => o.id === invoice.order_id);
     }
 
-    if (order && (order.status === "cancelled" || order.status === "void")) {
+    if (order && order.status === "cancelled") {
       throw new DhandlyError("Cannot add items to a cancelled order", "CONFLICT");
     }
     if (invoice && (invoice.status === "cancelled" || invoice.status === "void")) {
