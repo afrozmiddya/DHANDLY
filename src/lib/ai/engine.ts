@@ -29,6 +29,7 @@ import {
   execInventoryGet,
   execInvoiceCancel,
   execInvoicePdfLink,
+  execOrderAddItem,
   execOrderCorrect,
   execOrderCreate,
   execOrderRepeat,
@@ -45,6 +46,7 @@ import {
   execSupplierDuesGet,
   ExpenseCreateSchema,
   InvoiceCancelSchema,
+  OrderAddItemSchema,
   OrderCorrectSchema,
   OrderCreateSchema,
   OrderRepeatSchema,
@@ -321,6 +323,22 @@ const GEMINI_FUNCTION_DECLARATIONS = [
     },
   },
   {
+    name: "order_add_item",
+    description: "Atomically add a product and quantity to an existing active order or invoice, updating totals, tax, stock, and customer ledger.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        customerNameOrId: { type: "STRING" },
+        orderNumberOrId: { type: "STRING" },
+        invoiceNumberOrId: { type: "STRING" },
+        productNameOrId: { type: "STRING" },
+        quantity: { type: "NUMBER" },
+        reason: { type: "STRING" },
+      },
+      required: ["productNameOrId", "quantity"],
+    },
+  },
+  {
     name: "return_create",
     description: "Atomically record a customer product return against an invoice, restoring stock and crediting the customer.",
     parameters: {
@@ -402,6 +420,8 @@ async function executeNamedTool(
       return execInvoicePdfLink(ctx, args);
     case "order_correct":
       return execOrderCorrect(ctx, args);
+    case "order_add_item":
+      return execOrderAddItem(ctx, args);
     case "return_create":
       return execReturnCreate(ctx, args);
     case "invoice_cancel":
@@ -793,6 +813,11 @@ export async function runBusinessAssistantTurn(params: {
           description: "Atomically correct an item quantity on an existing order, updating order, invoice, stock, and ledger.",
           parameters: OrderCorrectSchema,
           execute: async (args) => runTool(() => execOrderCorrect(toolCtx, args)),
+        }),
+        order_add_item: tool({
+          description: "Atomically add a product and quantity to an existing active order or invoice, updating totals, tax, stock, and customer ledger.",
+          parameters: OrderAddItemSchema,
+          execute: async (args) => runTool(() => execOrderAddItem(toolCtx, args)),
         }),
         return_create: tool({
           description: "Atomically record a customer product return against an invoice, restoring stock and crediting the customer.",
