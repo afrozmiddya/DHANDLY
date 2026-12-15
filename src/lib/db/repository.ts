@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { getIntegrationStatus } from "@/lib/env";
+import { calculateInvoice } from "@/lib/finance/calculator";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import {
   computeCustomerBalances,
@@ -1201,6 +1202,316 @@ export async function correctOrderItemQuantity(input: {
     throw new DhandlyError(error.message, "VALIDATION");
   }
   return data as OrderCorrectionResult;
+}
+
+export interface AddOrderItemInput {
+  shopId: string;
+  orderId?: string;
+  invoiceId?: string;
+  productId: string;
+  quantity: number;
+  reason?: string;
+  idempotencyKey?: string;
+}
+
+export interface AddOrderItemResult {
+  orderId: string | null;
+  orderNumber: string | null;
+  invoiceId: string | null;
+  invoiceNumber: string | null;
+  productId: string;
+  productName: string;
+  addedQuantity: number;
+  newItemQuantity: number;
+  oldTotal: number;
+  newTotal: number;
+  stockDelta: number;
+  customerOutstanding: number;
+  idempotentReplay?: boolean;
+}
+
+export async function addOrderItem(input: AddOrderItemInput): Promise<AddOrderItemResult> {
+  if (!input.orderId && !input.invoiceId) {
+    throw new DhandlyError("Order ID or Invoice ID is required", "VALIDATION");
+  }
+  if (!Number.isFinite(input.quantity) || input.quantity <= 0) {
+    throw new DhandlyError("Added quantity must be greater than zero", "VALIDATION");
+  }
+  if (!input.idempotencyKey || !input.idempotencyKey.trim()) {
+    throw new DhandlyError("Idempotency key is required for adding order items", "VALIDATION");
+  }
+
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(input.shopId);
+    const payloadHash = computePayloadHash({
+      shopId: input.shopId,
+      orderId: input.orderId ?? null,
+      invoiceId: input.invoiceId ?? null,
+      productId: input.productId,
+      quantity: Number(input.quantity.toFixed(3)),
+    });
+    const replayed = checkLocalIdempotency<AddOrderItemResult>(
+      ds,
+      input.idempotencyKey,
+      "order.add_item",
+      payloadHash
+    );
+    if (replayed) return replayed;
+
+    let order = input.orderId ? ds.orders.find((o) => o.id === input.orderId) : undefined;
+    if (input.orderId && !order) throw new DhandlyError("Order not found in shop", "NOT_FOUND");
+
+    const invoice = input.invoiceId
+      ? ds.invoices.find((i) => i.id === input.invoiceId)
+      : order
+        ? ds.invoices.find((i) => i.order_id === order!.id)
+        : undefined;
+    if (input.invoiceId && !invoice) throw new DhandlyError("Invoice not found in shop", "NOT_FOUND");
+    if (!order && invoice?.order_id) {
+      order = ds.orders.find((o) => o.id === invoice.order_id);
+    }
+
+    if (order && (order.status === "cancelled" || order.status === "void")) {
+      throw new DhandlyError("Cannot add items to a cancelled order", "CONFLICT");
+    }
+    if (invoice && (invoice.status === "cancelled" || invoice.status === "void")) {
+      throw new DhandlyError("Cannot add items to a cancelled or void invoice", "CONFLICT");
+    }
+
+    const product = ds.products.find((p) => p.id === input.productId);
+    if (!product) throw new DhandlyError("Product not found in shop", "NOT_FOUND");
+    if (product.stock_qty < input.quantity) {
+      throw new DhandlyError(
+        `Insufficient stock for ${product.name} (available: ${product.stock_qty} ${product.unit}, requested: ${input.quantity} ${product.unit})`,
+        "INSUFFICIENT_STOCK"
+      );
+    }
+
+    const now = new Date().toISOString();
+    const customerId = order?.customer_id || invoice!.customer_id;
+    const refType: "order" | "invoice" = order ? "order" : "invoice";
+    const refId = order ? order.id : invoice!.id;
+    const refNumber = order ? order.order_number : invoice!.invoice_number;
+
+    const oldOrderTotal = order?.total_amount ?? 0;
+    let newOrderTotal = oldOrderTotal;
+    let newItemQty = Number(input.quantity.toFixed(3));
+
+    if (order) {
+      const existingOrderItem = ds.orderItems.find(
+        (oi) => oi.order_id === order!.id && oi.product_id === product.id
+      );
+      if (existingOrderItem) {
+        newItemQty = Number((existingOrderItem.quantity + input.quantity).toFixed(3));
+        existingOrderItem.quantity = newItemQty;
+        existingOrderItem.line_total = Number((newItemQty * existingOrderItem.unit_price).toFixed(2));
+      } else {
+        ds.orderItems.push({
+          id: randomUUID(),
+          shop_id: input.shopId,
+          order_id: order.id,
+          product_id: product.id,
+          product_name: product.name,
+          unit: product.unit,
+          quantity: newItemQty,
+          unit_price: product.price,
+          line_total: Number((newItemQty * product.price).toFixed(2)),
+          created_at: now,
+        });
+      }
+
+      const orderItems = ds.orderItems.filter((oi) => oi.order_id === order!.id);
+      const oldOrderSubtotal = order.subtotal;
+      const newOrderSubtotal = Number(
+        orderItems.reduce((sum, oi) => sum + oi.line_total, 0).toFixed(2)
+      );
+      const newOrderTax =
+        oldOrderSubtotal > 0 && order.tax_amount > 0
+          ? Number((newOrderSubtotal * (order.tax_amount / oldOrderSubtotal)).toFixed(2))
+          : order.tax_amount;
+      const newOrderDiscount = Math.min(order.discount_amount, newOrderSubtotal);
+      newOrderTotal = Math.max(
+        Number((newOrderSubtotal + newOrderTax - newOrderDiscount).toFixed(2)),
+        0
+      );
+      order.subtotal = newOrderSubtotal;
+      order.tax_amount = newOrderTax;
+      order.discount_amount = newOrderDiscount;
+      order.total_amount = newOrderTotal;
+      order.updated_at = now;
+    }
+
+    const oldInvTotal = invoice?.total_amount ?? oldOrderTotal;
+    let newInvTotal = newOrderTotal;
+
+    if (invoice) {
+      const existingInvItem = ds.invoiceItems.find(
+        (ii) => ii.invoice_id === invoice.id && ii.product_id === product.id
+      );
+      if (existingInvItem) {
+        newItemQty = Number((existingInvItem.quantity + input.quantity).toFixed(3));
+        existingInvItem.quantity = newItemQty;
+      } else {
+        ds.invoiceItems.push({
+          id: randomUUID(),
+          shop_id: input.shopId,
+          invoice_id: invoice.id,
+          product_id: product.id,
+          description: product.name,
+          unit: product.unit,
+          quantity: newItemQty,
+          unit_price: product.price,
+          discount_percent: 0,
+          discount_amount: 0,
+          tax_rate: product.tax_rate ?? 0,
+          tax_amount: 0,
+          line_total: 0,
+          created_at: now,
+        });
+      }
+
+      const invItems = ds.invoiceItems.filter((ii) => ii.invoice_id === invoice.id);
+      const calc = calculateInvoice({
+        items: invItems.map((ii) => ({
+          productId: ii.product_id || product.id,
+          productName: ii.description,
+          unit: ii.unit,
+          quantity: ii.quantity,
+          unitPrice: ii.unit_price,
+          discountPercent: ii.discount_percent ?? 0,
+          taxRate: ii.tax_rate ?? 0,
+        })),
+        invoiceDiscountAmount: invoice.discount_amount ?? 0,
+        additionalCharges: invoice.additional_charges ?? 0,
+        availableAdvance: invoice.advance_used ?? 0,
+        useAdvance: (invoice.advance_used ?? 0) > 0,
+        requestedAdvanceAmount: invoice.advance_used ?? 0,
+        immediatePayment: invoice.paid_amount ?? 0,
+      });
+
+      invItems.forEach((ii, idx) => {
+        const calcItem = calc.items[idx];
+        if (calcItem) {
+          ii.discount_amount = calcItem.discountAmount;
+          ii.tax_amount = calcItem.taxAmount;
+          ii.line_total = calcItem.lineTotal;
+        }
+      });
+
+      const hasItemTax = calc.items.some((ci) => ci.taxAmount > 0);
+      const preservedInvTax =
+        !hasItemTax && invoice.subtotal > 0 && invoice.tax_amount > 0
+          ? Number((calc.subtotal * (invoice.tax_amount / invoice.subtotal)).toFixed(2))
+          : calc.taxAmount;
+
+      newInvTotal = hasItemTax
+        ? calc.grandTotal
+        : Math.max(
+            Number(
+              (
+                calc.subtotal -
+                calc.discountAmount +
+                preservedInvTax +
+                (invoice.additional_charges ?? 0)
+              ).toFixed(2)
+            ),
+            0
+          );
+
+      const settled = (invoice.paid_amount ?? 0) + (invoice.advance_used ?? 0);
+      invoice.subtotal = calc.subtotal;
+      invoice.tax_amount = preservedInvTax;
+      invoice.discount_amount = calc.discountAmount;
+      invoice.total_amount = newInvTotal;
+      invoice.status =
+        settled >= newInvTotal ? "paid" : settled > 0 ? "partial" : "unpaid";
+      invoice.updated_at = now;
+    }
+
+    product.stock_qty = Number((product.stock_qty - input.quantity).toFixed(3));
+    product.updated_at = now;
+
+    ds.stockMovements.unshift({
+      id: randomUUID(),
+      shop_id: input.shopId,
+      product_id: product.id,
+      product_name: product.name,
+      movement_type: "sale",
+      quantity_delta: -input.quantity,
+      balance_after: product.stock_qty,
+      reference_type: refType,
+      reference_id: refId,
+      notes: input.reason || `Added item to ${refNumber}`,
+      created_at: now,
+    });
+
+    const totalDelta = Number((newInvTotal - oldInvTotal).toFixed(2));
+    if (totalDelta !== 0) {
+      ds.customerLedger.push({
+        id: randomUUID(),
+        shop_id: input.shopId,
+        customer_id: customerId,
+        entry_date: now,
+        entry_type: "manual_adjustment",
+        reference_type: refType,
+        reference_id: refId,
+        reference_number: refNumber,
+        debit: totalDelta > 0 ? totalDelta : 0,
+        credit: totalDelta < 0 ? Math.abs(totalDelta) : 0,
+        description: `${input.reason || "Added item"}: +${input.quantity} ${product.unit} ${product.name}`,
+        created_by: null,
+        created_at: now,
+      });
+    }
+
+    const custBal = computeCustomerBalances(ds).find((b) => b.id === customerId);
+    const result: AddOrderItemResult = {
+      orderId: order?.id || null,
+      orderNumber: order?.order_number || null,
+      invoiceId: invoice?.id || null,
+      invoiceNumber: invoice?.invoice_number || null,
+      productId: product.id,
+      productName: product.name,
+      addedQuantity: Number(input.quantity.toFixed(3)),
+      newItemQuantity: newItemQty,
+      oldTotal: oldInvTotal,
+      newTotal: newInvTotal,
+      stockDelta: -Number(input.quantity.toFixed(3)),
+      customerOutstanding: custBal?.outstanding_balance ?? 0,
+      idempotentReplay: false,
+    };
+    saveLocalIdempotency(ds, input.idempotencyKey, "order.add_item", payloadHash, result);
+    return result;
+  }
+
+  const db = getAdmin();
+  const { data, error } = await db.rpc("add_order_item_tx", {
+    p_shop_id: input.shopId,
+    p_order_id: input.orderId ?? null,
+    p_product_id: input.productId,
+    p_quantity: input.quantity,
+    p_reason: input.reason ?? "Added item to order",
+    p_idempotency_key: input.idempotencyKey,
+    p_invoice_id: input.invoiceId ?? null,
+  });
+  if (error) {
+    if (error.message.includes("not found")) {
+      throw new DhandlyError(error.message, "NOT_FOUND");
+    }
+    if (error.message.includes("Insufficient stock")) {
+      throw new DhandlyError(error.message, "INSUFFICIENT_STOCK");
+    }
+    if (
+      error.message.includes("Idempotency conflict") ||
+      error.message.includes("already used for operation") ||
+      error.message.includes("cancelled") ||
+      error.message.includes("Concurrent duplicate")
+    ) {
+      throw new DhandlyError(error.message, "CONFLICT");
+    }
+    throw new DhandlyError(error.message, "VALIDATION");
+  }
+  return data as AddOrderItemResult;
 }
 
 export async function listOrders(shopId: string, customerId?: string): Promise<Order[]> {
