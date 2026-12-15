@@ -446,3 +446,56 @@ export function validateCustomerUpdateAuthorization(params: {
 
   return { ok: true };
 }
+
+export function validateCancelAuthorization(params: {
+  userMessage?: string;
+  customer?: Pick<Customer, "id" | "name" | "phone"> | null;
+  allCustomers?: Array<Pick<Customer, "id" | "name" | "phone">>;
+  invoiceNumber?: string;
+  orderNumber?: string;
+}): AuthorizationCheckResult {
+  const msg = params.userMessage?.trim();
+  if (!msg) {
+    return {
+      ok: false,
+      reason: "Invoice cancellation requires an explicit instruction in the current message.",
+    };
+  }
+
+  if (
+    /^(?:should i|can i|would it|what if|suppose|maybe|perhaps|i think|do you think)\b/i.test(msg) ||
+    msg.endsWith("?")
+  ) {
+    return {
+      ok: false,
+      reason: "Message looks like a question or hypothetical statement. Please explicitly confirm if you want to cancel the invoice.",
+    };
+  }
+
+  const hasCancelIntent = /\b(cancel|cancelled|canceled|void|delete|mistake|wrong)\b/i.test(msg);
+  if (!hasCancelIntent) {
+    return {
+      ok: false,
+      reason: "Explicit cancellation intent was not found in your current message.",
+    };
+  }
+
+  const lower = msg.toLowerCase();
+  const invMentioned =
+    Boolean(params.invoiceNumber) && lower.includes(params.invoiceNumber!.trim().toLowerCase());
+  const ordMentioned =
+    Boolean(params.orderNumber) && lower.includes(params.orderNumber!.trim().toLowerCase());
+
+  if (invMentioned || ordMentioned) {
+    return { ok: true };
+  }
+
+  if (params.customer) {
+    return verifyCustomerIdentityInMessage(msg, params.customer, params.allCustomers || []);
+  }
+
+  return {
+    ok: false,
+    reason: "Please specify the invoice number, order number, or customer name to cancel.",
+  };
+}
