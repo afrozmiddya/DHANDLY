@@ -23,8 +23,10 @@ import {
   listCustomerLedger,
   listCustomersWithAdvances,
   listSuppliers,
+  updateCustomerDetails,
 } from "@/lib/db/erp-repository";
 import {
+  validateCustomerUpdateAuthorization,
   validateOrderAuthorization,
   validateOrderCorrectionAuthorization,
   validatePaymentAuthorization,
@@ -99,6 +101,19 @@ export const CustomerCreateSchema = z.object({
   phone: z.string().optional().describe("Phone number if explicitly provided"),
   address: z.string().optional().describe("Delivery address if explicitly provided"),
   notes: z.string().optional().describe("Customer notes or preferences"),
+});
+
+export const CustomerUpdateSchema = z.object({
+  customerNameOrId: z.string().min(1).describe("Existing customer ID, exact name, or phone"),
+  name: z.string().trim().min(1).optional().describe("Updated customer name"),
+  phone: z.string().trim().min(4).max(30).nullable().optional().describe("Updated phone number"),
+  email: z.string().trim().email().nullable().optional().describe("Updated email"),
+  address: z.string().trim().nullable().optional().describe("Updated billing/delivery address"),
+  shipping_address: z.string().trim().nullable().optional().describe("Updated shipping address"),
+  business_name: z.string().trim().nullable().optional().describe("Updated business name"),
+  gstin: z.string().trim().nullable().optional().describe("Updated GSTIN"),
+  customer_type: z.string().trim().min(1).optional().describe("Customer type"),
+  notes: z.string().trim().nullable().optional().describe("Updated customer notes"),
 });
 
 export const ProductSearchSchema = z.object({
@@ -261,6 +276,95 @@ export async function execCustomerCreate(
     status: "success",
     summary: `Customer "${customer.name}" is ready.`,
     data: { customer },
+  };
+}
+
+export async function execCustomerUpdate(
+  ctx: ToolExecutionContext,
+  rawArgs: unknown
+): Promise<ExecutedAction> {
+  const args = CustomerUpdateSchema.parse(rawArgs);
+  const patch: Parameters<typeof updateCustomerDetails>[2] = {};
+  if (args.name !== undefined) patch.name = args.name;
+  if (args.phone !== undefined) patch.phone = args.phone;
+  if (args.email !== undefined) patch.email = args.email;
+  if (args.address !== undefined) patch.address = args.address;
+  if (args.shipping_address !== undefined) patch.shipping_address = args.shipping_address;
+  if (args.business_name !== undefined) patch.business_name = args.business_name;
+  if (args.gstin !== undefined) patch.gstin = args.gstin;
+  if (args.customer_type !== undefined) patch.customer_type = args.customer_type;
+  if (args.notes !== undefined) patch.notes = args.notes;
+
+  if (Object.keys(patch).length === 0) {
+    return {
+      tool: "customer.update",
+      status: "needs_clarification",
+      summary: "Please specify which customer fields (such as name, phone, or address) should be updated.",
+    };
+  }
+
+  const resolved = await resolveCustomer(ctx.shop.id, args.customerNameOrId);
+  if (resolved.ambiguous.length > 1) {
+    return {
+      tool: "customer.update",
+      status: "needs_clarification",
+      summary: `Multiple customers match "${args.customerNameOrId}": ${resolved.ambiguous.map((c) => c.name).join(", ")}. Which customer would you like to update?`,
+      data: { candidates: resolved.ambiguous },
+    };
+  }
+  if (!resolved.match) {
+    return {
+      tool: "customer.update",
+      status: "error",
+      summary: `Customer "${args.customerNameOrId}" was not found in your shop.`,
+    };
+  }
+
+  const allCustomers = await listCustomers(ctx.shop.id);
+  const authCheck = validateCustomerUpdateAuthorization({
+    userMessage: ctx.userMessage,
+    customer: resolved.match,
+    allCustomers,
+    patch: patch as Record<string, unknown>,
+  });
+  if (!authCheck.ok) {
+    return {
+      tool: "customer.update",
+      status: "needs_clarification",
+      summary: authCheck.reason || "Customer update requires explicit confirmation in the current message.",
+    };
+  }
+
+  if (patch.name) {
+    const targetNameLower = patch.name.trim().toLowerCase();
+    const duplicate = allCustomers.find(
+      (c) => c.id !== resolved.match!.id && c.name.trim().toLowerCase() === targetNameLower
+    );
+    if (duplicate) {
+      return {
+        tool: "customer.update",
+        status: "needs_clarification",
+        summary: `Another customer named "${duplicate.name}" already exists. Please specify a distinct name or update the existing profile directly.`,
+        data: { candidates: [resolved.match, duplicate] },
+      };
+    }
+  }
+
+  const updated = await updateCustomerDetails(ctx.shop.id, resolved.match.id, patch);
+  await logActivity(ctx.shop.id, {
+    actorUserId: ctx.userId,
+    actionType: "customer.update",
+    entityType: "customer",
+    entityId: updated.id,
+    summary: `Updated customer ${updated.name}`,
+  });
+
+  const changedFields = Object.keys(patch).join(", ");
+  return {
+    tool: "customer.update",
+    status: "success",
+    summary: `Updated ${updated.name} (${changedFields}).`,
+    data: { customer: updated },
   };
 }
 
@@ -899,11 +1003,23 @@ export async function execCustomerAdvanceGet(
   rawArgs: unknown
 ): Promise<ExecutedAction> {
   const args = CustomerSearchSchema.parse(rawArgs);
-  const all = await listCustomersWithAdvances(ctx.shop.id, args.query);
-  if (all.length === 0) {
+  const resolved = await resolveCustomer(ctx.shop.id, args.query);
+  if (resolved.ambiguous.length > 1) {
+    return {
+      tool: "customer.advance",
+      status: "needs_clarification",
+      summary: `Multiple customers match "${args.query}": ${resolved.ambiguous.map((c) => c.name).join(", ")}. Please specify which customer.`,
+      data: { candidates: resolved.ambiguous },
+    };
+  }
+  if (!resolved.match) {
     return { tool: "customer.advance", status: "error", summary: `Customer "${args.query}" not found.` };
   }
-  const c = all[0];
+  const all = await listCustomersWithAdvances(ctx.shop.id);
+  const c = all.find((item) => item.id === resolved.match!.id && item.shop_id === ctx.shop.id);
+  if (!c) {
+    return { tool: "customer.advance", status: "error", summary: `Customer "${args.query}" not found.` };
+  }
   return {
     tool: "customer.advance",
     status: "success",
@@ -917,11 +1033,23 @@ export async function execCustomerLedgerGet(
   rawArgs: unknown
 ): Promise<ExecutedAction> {
   const args = CustomerLedgerQuerySchema.parse(rawArgs);
-  const all = await listCustomersWithAdvances(ctx.shop.id, args.customerNameOrId);
-  if (all.length === 0) {
+  const resolved = await resolveCustomer(ctx.shop.id, args.customerNameOrId);
+  if (resolved.ambiguous.length > 1) {
+    return {
+      tool: "customer.ledger",
+      status: "needs_clarification",
+      summary: `Multiple customers match "${args.customerNameOrId}": ${resolved.ambiguous.map((c) => c.name).join(", ")}. Please specify which customer.`,
+      data: { candidates: resolved.ambiguous },
+    };
+  }
+  if (!resolved.match) {
     return { tool: "customer.ledger", status: "error", summary: `Customer "${args.customerNameOrId}" not found.` };
   }
-  const c = all[0];
+  const all = await listCustomersWithAdvances(ctx.shop.id);
+  const c = all.find((item) => item.id === resolved.match!.id && item.shop_id === ctx.shop.id);
+  if (!c) {
+    return { tool: "customer.ledger", status: "error", summary: `Customer "${args.customerNameOrId}" not found.` };
+  }
   const entries = await listCustomerLedger(ctx.shop.id, c.id, {
     fromDate: args.fromDate,
     toDate: args.toDate,
