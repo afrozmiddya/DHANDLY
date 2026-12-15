@@ -58,6 +58,7 @@ describePg("Independent-Connection PostgreSQL Concurrency & Financial Reconcilia
       "0005_strict_replay_protection.sql",
       "0006_phase1_final_closure.sql",
       "0007_phase2_invoice_cancel_hardening.sql",
+      "0008_phase2_add_order_item.sql",
     ]) {
       const sql = fs.readFileSync(path.join(process.cwd(), "supabase/migrations", file), "utf8");
       await c1.query(sql);
@@ -712,5 +713,120 @@ describePg("Independent-Connection PostgreSQL Concurrency & Financial Reconcilia
         OWNER_B,
       ])
     ).rejects.toThrow(/not found in shop/i);
+  });
+
+  it("15. Concurrent add_order_item_tx: tax/charges/advance preservation, stock/ledger reconciliation, replay, conflict & rollback", async () => {
+    const custId = "c9999999-9999-4999-8999-999999999991";
+    const prod1 = "d9999999-9999-4999-8999-999999999991";
+    const prod2 = "d9999999-9999-4999-8999-999999999992";
+    const prodShopB = "d9999999-9999-4999-8999-999999999999";
+    const orderId = "e9999999-9999-4999-8999-999999999991";
+    const invId = "e9999999-9999-4999-8999-999999999992";
+
+    await c1.query(`
+      INSERT INTO public.customers (id, shop_id, name, phone)
+      VALUES ('${custId}', '${SHOP_A}', 'AddItem Buyer', '9000000991')
+      ON CONFLICT (id) DO NOTHING;
+      INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty, tax_rate) VALUES
+        ('${prod1}', '${SHOP_A}', 'Atta', 'kg', 50, 20, 0),
+        ('${prod2}', '${SHOP_A}', 'Mustard Oil', 'L', 200, 10, 5),
+        ('${prodShopB}', '${SHOP_B}', 'ShopB Item', 'kg', 100, 10, 0)
+      ON CONFLICT (id) DO NOTHING;
+    `);
+
+    // Seed order + ERP invoice with 10% item discount, ₹20 charges, ₹50 advance_used, ₹100 paid (total 500 -> 450 + 20 = 470)
+    await c1.query(`
+      INSERT INTO public.orders (id, shop_id, customer_id, order_number, status, subtotal, total_amount)
+      VALUES ('${orderId}', '${SHOP_A}', '${custId}', 'ORD-ADD-1', 'confirmed', 500, 500);
+      INSERT INTO public.order_items (shop_id, order_id, product_id, product_name, unit, quantity, unit_price, line_total)
+      VALUES ('${SHOP_A}', '${orderId}', '${prod1}', 'Atta', 'kg', 10, 50, 500);
+      INSERT INTO public.invoices (id, shop_id, customer_id, order_id, invoice_number, status, subtotal, discount_amount, tax_amount, additional_charges, advance_used, paid_amount, total_amount)
+      VALUES ('${invId}', '${SHOP_A}', '${custId}', '${orderId}', 'INV-ADD-1', 'partial', 450, 0, 0, 20, 50, 100, 470);
+      INSERT INTO public.invoice_items (shop_id, invoice_id, product_id, description, unit, quantity, unit_price, discount_percent, discount_amount, tax_rate, tax_amount, line_total)
+      VALUES ('${SHOP_A}', '${invId}', '${prod1}', 'Atta', 'kg', 10, 50, 10, 50, 0, 0, 450);
+    `);
+
+    // 3 concurrent add_order_item_tx calls for 2 L Mustard Oil (₹200 * 2 + 5% tax = ₹420 -> new total = 470 + 420 = 890)
+    const addKey = "add-item-3conn-1";
+    const callAdd = (client: Client) =>
+      client.query<{ res: { newTotal: number; oldTotal: number; idempotentReplay: boolean } }>(
+        `SELECT public.add_order_item_tx($1, $2, $3, 2, 'Add mustard oil', $4, $5) AS res`,
+        [SHOP_A, orderId, prod2, addKey, invId]
+      );
+
+    const results = await Promise.allSettled([callAdd(c1), callAdd(c2), callAdd(c3)]);
+    expect(results.filter((r) => r.status === "fulfilled").length).toBeGreaterThanOrEqual(1);
+
+    const replay = await c2.query<{ res: { newTotal: number; idempotentReplay: boolean } }>(
+      `SELECT public.add_order_item_tx($1, $2, $3, 2, 'Add mustard oil', $4, $5) AS res`,
+      [SHOP_A, orderId, prod2, addKey, invId]
+    );
+    expect(replay.rows[0].res.idempotentReplay).toBe(true);
+    expect(replay.rows[0].res.newTotal).toBe(890);
+
+    // Stock deducted once (10 - 2 = 8), 1 stock movement, 1 ledger debit (420)
+    const prod2Row = await c1.query<{ stock_qty: string }>(`SELECT stock_qty FROM public.products WHERE id = $1`, [prod2]);
+    expect(Number(prod2Row.rows[0].stock_qty)).toBe(8);
+
+    const invRow = await c1.query<{ total_amount: string; paid_amount: string; advance_used: string; additional_charges: string; status: string }>(
+      `SELECT total_amount, paid_amount, advance_used, additional_charges, status FROM public.invoices WHERE id = $1`,
+      [invId]
+    );
+    expect(Number(invRow.rows[0].total_amount)).toBe(890);
+    expect(Number(invRow.rows[0].paid_amount)).toBe(100);
+    expect(Number(invRow.rows[0].advance_used)).toBe(50);
+    expect(Number(invRow.rows[0].additional_charges)).toBe(20);
+    expect(invRow.rows[0].status).toBe("partial");
+
+    // Same key conflicting payload -> Idempotency conflict!
+    await expect(
+      c3.query(`SELECT public.add_order_item_tx($1, $2, $3, 5, 'Changed qty', $4, $5)`, [
+        SHOP_A,
+        orderId,
+        prod2,
+        addKey,
+        invId,
+      ])
+    ).rejects.toThrow(/Idempotency conflict/i);
+
+    // Insufficient stock -> rolls back cleanly (no dangling idempotency key!)
+    await expect(
+      c1.query(`SELECT public.add_order_item_tx($1, $2, $3, 999, 'Over stock', 'add-item-roll-1', $4)`, [
+        SHOP_A,
+        orderId,
+        prod2,
+        invId,
+      ])
+    ).rejects.toThrow(/Insufficient stock/i);
+    const rollKey = await c1.query<{ cnt: string }>(
+      `SELECT count(*) AS cnt FROM public.idempotency_keys WHERE shop_id = $1 AND key = 'add-item-roll-1'`,
+      [SHOP_A]
+    );
+    expect(Number(rollKey.rows[0].cnt)).toBe(0);
+
+    // Cross-shop product rejection
+    await expect(
+      c2.query(`SELECT public.add_order_item_tx($1, $2, $3, 1, 'Cross product', 'add-item-cross-1', $4)`, [
+        SHOP_A,
+        orderId,
+        prodShopB,
+        invId,
+      ])
+    ).rejects.toThrow(/Product not found in shop/i);
+
+    // Cancelled invoice rejection
+    await c1.query(`SELECT public.cancel_invoice_tx($1, $2, 'Cancel before add', $3, 'cancel-before-add-1')`, [
+      SHOP_A,
+      invId,
+      OWNER_A,
+    ]);
+    await expect(
+      c1.query(`SELECT public.add_order_item_tx($1, $2, $3, 1, 'After cancel', 'add-item-after-cancel', $4)`, [
+        SHOP_A,
+        orderId,
+        prod1,
+        invId,
+      ])
+    ).rejects.toThrow(/cancelled/i);
   });
 });
