@@ -1,9 +1,9 @@
 # DHANDLY — Phase Roadmap
 
-**Repository:** `https://github.com/afrozmiddya/DHANDLY.git`  
-**Active Feature Branch:** `fix/p0-remediation-phase-1` (`098b04d0eac4ce4ae91fb245fbbe6d1db38e3d49`)  
-**Main Branch:** `main` (`2b25b64`)  
-**Live Deployment:** `https://dhandly.vercel.app/`  
+**Repository:** `https://github.com/afrozmiddya/DHANDLY.git`
+**Active Feature Branch:** `fix/p0-remediation-phase-1` (`88cd782ac12e8bb94e1a7b88c0d52975ae6313e0`; CI Push `49647634077`, PR `49647650982` passed)
+**Main Branch:** `main` (`2b25b64`)
+**Live Deployment:** `https://dhandly.vercel.app/`
 **Last Updated:** 2026-12-16
 
 ---

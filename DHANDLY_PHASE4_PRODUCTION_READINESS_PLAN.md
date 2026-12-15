@@ -1,10 +1,10 @@
 # DHANDLY — Phase 4 Production Readiness Plan
 
-**Repository:** `https://github.com/afrozmiddya/DHANDLY.git`  
-**Branch:** `fix/p0-remediation-phase-1`  
-**Verified Commit:** `098b04d0eac4ce4ae91fb245fbbe6d1db38e3d49`  
-**Open PR:** PR #1 (`fix/p0-remediation-phase-1` -> `main`, **DO NOT MERGE** during audit)  
-**Date:** 2026-12-16  
+**Repository:** `https://github.com/afrozmiddya/DHANDLY.git`
+**Branch:** `fix/p0-remediation-phase-1`
+**Verified Commit:** `88cd782ac12e8bb94e1a7b88c0d52975ae6313e0` (CI Push Run `49647634077`, PR Run `49647650982` — both success)
+**Open PR:** PR #1 (`fix/p0-remediation-phase-1` -> `main`, open & unmerged)
+**Date:** 2026-12-16
 **Stage:** Phase 4 — Audit & Rollout Planning (No production mutations executed)
 
 ---
@@ -26,7 +26,7 @@ Execute a comprehensive, evidence-based production readiness audit and rollout p
 
 | Component | Purpose | Current Verified State |
 |---|---|---|
-| **GitHub Repo** | Source control & CI (`postgres-integration.yml`) | `fix/p0-remediation-phase-1` @ `098b04d0eac4ce4ae91fb245fbbe6d1db38e3d49` (clean) |
+| **GitHub Repo** | Source control & CI (`postgres-integration.yml`) | `fix/p0-remediation-phase-1` @ `88cd782ac12e8bb94e1a7b88c0d52975ae6313e0` (clean) |
 | **Supabase** | PostgreSQL DB, Auth, RLS, RPCs | `0001`–`0002` reported applied (not independently verified); `0003`–`0015` reported pending, live status `UNVERIFIED` |
 | **Vercel** | Next.js 15 App Hosting & API Routes | `UNVERIFIED — production environment configuration was not independently inspected.` |
 | **Upstash Redis** | Distributed atomic rate limiting (`EVAL` Lua) | Code ready & fail-closed; production Redis instance & env vars `UNVERIFIED` |
