@@ -27,3 +27,13 @@
 - **Lease & Fencing Ownership (`chat_request_locks`):** Added `lease_token` (`uuid`), `lease_expires_at` (`timestamptz`), and `fence_version` (`bigint`) to `public.chat_request_locks`, plus atomic `service_role`-only RPCs `claim_chat_request_tx`, `mark_chat_request_mutated_tx`, `complete_chat_request_tx`, and `fail_chat_request_tx` so stale/displaced workers are fenced out and interrupted turns with committed mutations fail closed.
 - **Atomic Expense Idempotency:** Added `create_expense_tx(...)` with required `p_idempotency_key`, lock-first `idempotency_keys` claim, canonical SHA-256 `payload_hash` verification, and `service_role`-only grant.
 - **Atomic Customer Creation Inside Orders:** Replaced 9-arg `create_order_tx` with 10-arg `create_order_tx(..., p_new_customer_name text DEFAULT NULL)` so new customers are created inside the same order transaction (rolling back cleanly on stock/validation failure) and retries matching by `(shop_id, lower(name))` replay without creating duplicate customers.
+
+## `0007_phase2_invoice_cancel_hardening.sql` & `0008_phase2_add_order_item.sql` (Verified on PGlite; Pending Production Migration)
+- Hardened `cancel_invoice_tx` with required `idempotency_key`, SHA-256 `payload_hash`, and linked-order cancellation.
+- Added `add_order_item_tx` for atomic item additions to active orders/invoices with tax/discount/stock/ledger recalculation.
+
+## `0009_phase3_financial_hardening.sql` (Verified on PGlite; Pending Production Migration)
+- **Atomic Payment Correction (`correct_payment_tx`):** Tracks net effective payment amount across repeated corrections (`orig.amount + SUM(adjustments)`), prevents over-reversal, reconciles `invoices.paid_amount`/`status`, and queries `customer_balances_v` with `idempotency_keys` + SHA-256 `payload_hash`.
+- **Atomic ERP RPCs:** Added `create_standalone_invoice_tx`, `create_purchase_tx`, `record_supplier_payment_tx`, `set_opening_balance_tx`, and `adjust_stock_tx`, all `SECURITY DEFINER`, `service_role`-only, with `FOR UPDATE` row locks.
+- **Order Item Removal (`correct_order_item_tx`):** Supports `p_new_quantity = 0` on multi-item orders (rejects removing the sole remaining item).
+- **Conditional Unique Customer Name Index:** Safely adds `uq_customers_shop_lower_name` when no duplicate customer names exist.

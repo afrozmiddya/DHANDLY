@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireShopContext } from "@/lib/auth/context";
+import { requireShopContext, requireShopRole } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
 import { createExpense, listExpenses, logActivity } from "@/lib/db/repository";
 import { updateExpenseDetails } from "@/lib/db/erp-repository";
+import { enforceApiRateLimit } from "@/lib/rate-limit";
 
 const CreateExpenseSchema = z.object({
   category: z.string().default("general"),
@@ -42,6 +43,9 @@ export async function GET() {
 export async function POST(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
+    const limited = enforceApiRateLimit("mutation", ctx.shop.id, ctx.userId);
+    if (limited) return limited;
+
     const body = CreateExpenseSchema.parse(await req.json());
     const idempotencyKey = body.idempotencyKey?.trim() || req.headers.get("x-idempotency-key")?.trim();
     if (!idempotencyKey) {
@@ -76,6 +80,10 @@ export async function POST(req: NextRequest) {
 export async function PATCH(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
+    requireShopRole(ctx, ["owner", "manager"]);
+    const limited = enforceApiRateLimit("mutation", ctx.shop.id, ctx.userId);
+    if (limited) return limited;
+
     const body = UpdateExpenseSchema.parse(await req.json());
     const { expenseId, ...patch } = body;
     const expense = await updateExpenseDetails(ctx.shop.id, expenseId, patch, ctx.userId);

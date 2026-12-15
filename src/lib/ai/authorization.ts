@@ -41,39 +41,170 @@ function extractCustomerIdsFromActionResults(actionResults: unknown): string[] {
   return ids;
 }
 
-function findSingleCustomerInPriorContext(
-  priorMessages: PriorContextMessage[] | undefined,
+const ANAPHORIC_CUSTOMER_CUE_REGEX =
+  /\b(he|him|his|she|her|hers|they|them|their|the\s+customer|this\s+customer|that\s+customer|same\s+customer)\b/i;
+
+const NON_CUSTOMER_TARGET_PHRASES = new Set([
+  "him",
+  "her",
+  "his",
+  "hers",
+  "they",
+  "them",
+  "their",
+  "this",
+  "that",
+  "the",
+  "a",
+  "an",
+  "me",
+  "us",
+  "you",
+  "today",
+  "yesterday",
+  "tomorrow",
+  "now",
+  "cash",
+  "upi",
+  "card",
+  "bank",
+  "bank transfer",
+  "transfer",
+  "cheque",
+  "check",
+  "online",
+  "order",
+  "invoice",
+  "bill",
+  "payment",
+  "account",
+  "khata",
+  "ledger",
+  "customer",
+  "client",
+  "party",
+  "this customer",
+  "the customer",
+  "that customer",
+  "same customer",
+  "last order",
+  "the order",
+  "my order",
+  "existing order",
+]);
+
+function hasUnknownTargetCustomerName(
+  userMessage: string,
   allCustomers: Array<Pick<Customer, "id" | "name" | "phone">>
-): Pick<Customer, "id" | "name" | "phone"> | null {
-  if (!priorMessages || priorMessages.length === 0 || allCustomers.length === 0) return null;
-  const recent = priorMessages.slice(-10);
+): boolean {
+  const prepMatches = [
+    ...userMessage.matchAll(
+      /\b(?:from|for|to)\s+([a-z][a-z\s.'-]{1,35}?)(?=\s*(?:[,.;!?]|$|\b(?:and|on|via|by|in|at|with|of|instead|about|please|rs|inr|rupees)\b|\d))/gi
+    ),
+  ];
 
-  // Walk backwards from the most recent prior message to find the active customer subject.
-  for (let i = recent.length - 1; i >= 0; i -= 1) {
-    const msg = recent[i];
-    const actionIds = extractCustomerIdsFromActionResults(msg.action_results);
-    const uniqueActionIds = [...new Set(actionIds)];
-    if (uniqueActionIds.length === 1) {
-      const found = allCustomers.find((c) => c.id === uniqueActionIds[0]);
-      if (found) return found;
-    } else if (uniqueActionIds.length > 1) {
-      return null;
-    }
+  for (const m of prepMatches) {
+    const candidate = (m[1] || "").trim().replace(/[.'-]+$/g, "").trim();
+    if (!candidate || candidate.length < 2) continue;
+    const lower = candidate.toLowerCase();
+    if (NON_CUSTOMER_TARGET_PHRASES.has(lower)) continue;
 
-    const text = (msg.content || "").trim();
-    if (!text) continue;
-    const lower = text.toLowerCase();
-    const matched = allCustomers.filter((c) => {
-      const fullLower = c.name.trim().toLowerCase();
-      if (fullLower.length < 2) return false;
-      const escaped = fullLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(`\\b${escaped}\\b`, "i").test(lower);
+    // Strip leading articles/honorifics/pronouns
+    const cleanedTokens = normalizeTokens(candidate).filter(
+      (t) => t.length >= 2 && !NON_CUSTOMER_TARGET_PHRASES.has(t)
+    );
+    if (cleanedTokens.length === 0) continue;
+
+    const matchesKnown = allCustomers.some((c) => {
+      const custLower = c.name.trim().toLowerCase();
+      if (custLower === lower || custLower.includes(lower) || lower.includes(custLower)) {
+        return true;
+      }
+      const custTokens = normalizeTokens(c.name);
+      return cleanedTokens.some((ct) => custTokens.includes(ct));
     });
-    if (matched.length === 1) return matched[0];
-    if (matched.length > 1) return null;
+
+    if (!matchesKnown) {
+      // Only treat as an unknown customer name if capitalized OR preceded by `from <Name>`
+      const startsCapital = /^[A-Z]/.test(candidate);
+      const isFromCustomerClause = /\bfrom\s+/i.test(m[0]);
+      if (startsCapital || isFromCustomerClause) {
+        return true;
+      }
+    }
   }
 
-  return null;
+  return false;
+}
+
+export function findSingleCustomerInPriorContext(
+  priorMessages: PriorContextMessage[] | undefined,
+  allCustomers: Array<Pick<Customer, "id" | "name" | "phone">>,
+  currentUserMessage?: string
+): Pick<Customer, "id" | "name" | "phone"> | null {
+  if (!priorMessages || priorMessages.length === 0 || allCustomers.length === 0) return null;
+
+  if (currentUserMessage && hasUnknownTargetCustomerName(currentUserMessage, allCustomers)) {
+    return null;
+  }
+
+  // Gather distinct customers referenced across recent 6 messages (3 turns) & immediate 4 messages (2 turns)
+  const recent6 = priorMessages.slice(-6);
+  const recent4 = priorMessages.slice(-4);
+  const distinctIn6 = new Set<string>();
+  const distinctIn4 = new Set<string>();
+  let mostRecentCustomer: Pick<Customer, "id" | "name" | "phone"> | null = null;
+
+  for (let i = recent6.length - 1; i >= 0; i -= 1) {
+    const msg = recent6[i];
+    const inRecent4 = i >= recent6.length - recent4.length;
+    const actionIds = [...new Set(extractCustomerIdsFromActionResults(msg.action_results))];
+    const text = (msg.content || "").trim();
+    const lower = text.toLowerCase();
+    const matchedByText = text
+      ? allCustomers.filter((c) => {
+          const fullLower = c.name.trim().toLowerCase();
+          if (fullLower.length < 2) return false;
+          const escaped = fullLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          return new RegExp(`\\b${escaped}\\b`, "i").test(lower);
+        })
+      : [];
+
+    for (const id of actionIds) {
+      distinctIn6.add(id);
+      if (inRecent4) distinctIn4.add(id);
+    }
+    for (const c of matchedByText) {
+      distinctIn6.add(c.id);
+      if (inRecent4) distinctIn4.add(c.id);
+    }
+
+    if (!mostRecentCustomer) {
+      if (actionIds.length > 1 || matchedByText.length > 1) {
+        return null;
+      }
+      if (actionIds.length === 1) {
+        const found = allCustomers.find((c) => c.id === actionIds[0]);
+        if (found) mostRecentCustomer = found;
+      } else if (matchedByText.length === 1) {
+        mostRecentCustomer = matchedByText[0];
+      }
+    }
+  }
+
+  if (!mostRecentCustomer) return null;
+
+  const hasAnaphora = currentUserMessage ? ANAPHORIC_CUSTOMER_CUE_REGEX.test(currentUserMessage) : false;
+
+  if (hasAnaphora) {
+    // With explicit pronoun/anaphora, reject if the last 2 turns mixed or switched between customers
+    if (distinctIn4.size > 1) return null;
+  } else {
+    // Without an anaphoric cue, allow fallback only in a strictly single-customer recent window
+    if (distinctIn6.size !== 1) return null;
+  }
+
+  return mostRecentCustomer;
 }
 
 /**
@@ -154,7 +285,7 @@ export function verifyCustomerIdentityInMessage(
   });
 
   if (!anyOtherNamed && priorMessages && priorMessages.length > 0) {
-    const contextCustomer = findSingleCustomerInPriorContext(priorMessages, allCustomers);
+    const contextCustomer = findSingleCustomerInPriorContext(priorMessages, allCustomers, userMessage);
     if (contextCustomer && contextCustomer.id === customer.id) {
       return { ok: true };
     }
@@ -185,10 +316,11 @@ function hasExplicitPaymentAmount(userMessage: string, amount: number): boolean 
       /\b\d+(?:\.\d+)?\s*(?:kg|g|gm|gms|litre|litres|liter|liters|l|ml|unit|units|pcs|pc|box|boxes|carton|cartons|pack|packs|dozen)\b/gi,
       " "
     )
-    .replace(/,/g, "");
+    // Strip thousands separators inside numbers without losing comma clause boundaries
+    .replace(/(?<=\d),(?=\d)/g, "");
 
-  // Split into clauses so owed/invoice/due amounts cannot masquerade as received payment amounts
-  const clauses = cleaned.split(/[;.\n]+|\b(?:but|while|although|however)\b/i);
+  // Split into clauses (including `,` and `and`) so owed/invoice/due amounts cannot masquerade as received payment amounts
+  const clauses = cleaned.split(/[,;.\n]+|\b(?:and|but|while|although|however)\b/i);
   const receivedAmounts: number[] = [];
 
   for (const rawClause of clauses) {
@@ -254,6 +386,17 @@ export function validatePaymentAuthorization(params: {
     return {
       ok: false,
       reason: "Original user instruction is required to authorize recording a payment.",
+    };
+  }
+
+  if (
+    msg.endsWith("?") ||
+    /^(?:did|does|do|has|have|had|was|were|is|are|will|would|could|should|can)\b/i.test(msg)
+  ) {
+    return {
+      ok: false,
+      reason:
+        "This looks like a question rather than an instruction to record a payment. Please confirm the exact customer and received payment amount.",
     };
   }
 
@@ -393,7 +536,7 @@ export function validateOrderCorrectionAuthorization(params: {
   }
 
   const hasCorrectionIntent =
-    /\b(correct|correction|mistake|instead|change|changed|update|updated|fix|edit|wrong|only ordered|only wanted|actually)\b/i.test(
+    /\b(correct|correction|mistake|instead|change|changed|update|updated|fix|edit|wrong|only ordered|only wanted|actually|remove|removed|delete|deleted|drop|dropped)\b/i.test(
       msg
     );
   if (!hasCorrectionIntent) {
@@ -418,7 +561,17 @@ export function validateOrderCorrectionAuthorization(params: {
     };
   }
 
-  if (!hasExplicitNumberInMessage(msg, params.newQuantity)) {
+  if (params.newQuantity === 0) {
+    const hasZeroOrRemoval =
+      hasExplicitNumberInMessage(msg, 0) ||
+      /\b(remove|removed|delete|deleted|drop|dropped|zero|none)\b/i.test(msg);
+    if (!hasZeroOrRemoval) {
+      return {
+        ok: false,
+        reason: `Item removal or zero quantity for "${params.productName}" was not explicitly stated in your message.`,
+      };
+    }
+  } else if (!hasExplicitNumberInMessage(msg, params.newQuantity)) {
     return {
       ok: false,
       reason: `Corrected quantity (${params.newQuantity}) was not explicitly stated in your message.`,

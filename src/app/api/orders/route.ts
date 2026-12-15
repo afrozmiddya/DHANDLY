@@ -4,6 +4,7 @@ import { requireShopContext } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
 import { createOrderTransaction, DhandlyError, listCustomers, listOrders, logActivity } from "@/lib/db/repository";
 import { saveCustomerMemory } from "@/lib/geniffy/memory";
+import { enforceApiRateLimit } from "@/lib/rate-limit";
 
 const CreateOrderSchema = z.object({
   customerId: z.string().min(1),
@@ -29,6 +30,9 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
+    const limited = enforceApiRateLimit("mutation", ctx.shop.id, ctx.userId);
+    if (limited) return limited;
+
     const body = CreateOrderSchema.parse(await req.json());
     const idempotencyKey = body.idempotencyKey || req.headers.get("x-idempotency-key") || "";
     if (!idempotencyKey.trim()) {
@@ -46,30 +50,32 @@ export async function POST(req: NextRequest) {
       idempotencyKey,
     });
 
-    const customers = await listCustomers(ctx.shop.id);
-    const customer = customers.find((c) => c.id === body.customerId);
+    if (!result.idempotentReplay) {
+      const customers = await listCustomers(ctx.shop.id);
+      const customer = customers.find((c) => c.id === body.customerId);
 
-    await logActivity(ctx.shop.id, {
-      actorUserId: ctx.userId,
-      actionType: "order.create",
-      entityType: "order",
-      entityId: result.orderId,
-      summary: `Order ${result.orderNumber} created for ${customer?.name || body.customerId} (₹${result.totalAmount})`,
-    });
-
-    if (customer) {
-      await saveCustomerMemory({
-        shopId: ctx.shop.id,
-        spaceId: ctx.shop.geniffy_space_id,
-        customerId: customer.id,
-        customerName: customer.name,
+      await logActivity(ctx.shop.id, {
+        actorUserId: ctx.userId,
+        actionType: "order.create",
         entityType: "order",
         entityId: result.orderId,
-        summary: `Order ${result.orderNumber}: ${result.items.map((i) => `${i.quantity} ${i.unit} ${i.productName}`).join(", ")}. Total ₹${result.totalAmount}, Paid ₹${result.paidAmount}, Outstanding ₹${result.customerOutstanding}.`,
+        summary: `Order ${result.orderNumber} created for ${customer?.name || body.customerId} (₹${result.totalAmount})`,
       });
+
+      if (customer) {
+        await saveCustomerMemory({
+          shopId: ctx.shop.id,
+          spaceId: ctx.shop.geniffy_space_id,
+          customerId: customer.id,
+          customerName: customer.name,
+          entityType: "order",
+          entityId: result.orderId,
+          summary: `Order ${result.orderNumber}: ${result.items.map((i) => `${i.quantity} ${i.unit} ${i.productName}`).join(", ")}. Total ₹${result.totalAmount}, Paid ₹${result.paidAmount}, Outstanding ₹${result.customerOutstanding}.`,
+        });
+      }
     }
 
-    return NextResponse.json({ result }, { status: 201 });
+    return NextResponse.json({ result }, { status: result.idempotentReplay ? 200 : 201 });
   } catch (err) {
     return handleApiError(err);
   }

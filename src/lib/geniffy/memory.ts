@@ -57,10 +57,10 @@ export function buildCustomerMemoryTag(customerId: string): string {
  * Enforces strict server-side customer scoping on any text returned from a shared shop space.
  * Lines tagged with another customer's ID `[customer:<otherId>]` are stripped so one customer's
  * context can never leak into another customer's AI prompt.
+ * When `targetCustomerId` is unset, ALL customer-tagged lines `[customer:...]` are stripped.
  */
 export function filterScopedMemories(rawText: string, targetCustomerId?: string): string {
   if (!rawText) return "";
-  if (!targetCustomerId) return rawText;
 
   const lines = rawText.split(/\r?\n/);
   const kept: string[] = [];
@@ -68,7 +68,7 @@ export function filterScopedMemories(rawText: string, targetCustomerId?: string)
   for (const line of lines) {
     const match = line.match(/\[customer:([^\]]+)\]/i);
     if (match) {
-      if (match[1] === targetCustomerId) {
+      if (targetCustomerId && match[1] === targetCustomerId) {
         kept.push(line);
       }
       continue;

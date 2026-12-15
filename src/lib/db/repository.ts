@@ -84,6 +84,12 @@ export function computePayloadHash(payload: unknown): string {
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isValidUuid(value: string): boolean {
+  return UUID_REGEX.test(value.trim());
+}
+
 export function checkLocalIdempotency<T>(
   ds: ShopDataset,
   key: string,
@@ -790,8 +796,23 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
     if (error.message.includes("Insufficient stock")) {
       throw new DhandlyError(error.message, "INSUFFICIENT_STOCK");
     }
-    if (error.message.includes("Idempotency conflict") || error.message.includes("already used for operation")) {
+    if (
+      error.message.includes("Idempotency conflict") ||
+      error.message.includes("already used for operation") ||
+      error.message.includes("Concurrent duplicate")
+    ) {
       throw new DhandlyError(error.message, "CONFLICT");
+    }
+    if (error.message.toLowerCase().includes("not found")) {
+      throw new DhandlyError(error.message, "NOT_FOUND");
+    }
+    if (
+      error.message.includes("invalid input syntax for type uuid") ||
+      error.message.includes("required") ||
+      error.message.includes("must be positive") ||
+      error.message.includes("exceeds order total")
+    ) {
+      throw new DhandlyError(error.message, "VALIDATION");
     }
     throw new Error(error.message);
   }
@@ -1025,13 +1046,34 @@ export async function correctPaymentAmount(input: {
     if (!customer) throw new DhandlyError("Customer not found in shop", "NOT_FOUND");
 
     const orig = ds.payments.find(
-      (p) => p.id === input.paymentId && p.customer_id === customer.id && !p.is_reversal
+      (p) =>
+        p.id === input.paymentId &&
+        p.customer_id === customer.id &&
+        !p.is_reversal &&
+        !p.reversed_payment_id
     );
     if (!orig) throw new DhandlyError("Original payment not found for customer", "NOT_FOUND");
 
-    const delta = Number((roundedNew - orig.amount).toFixed(2));
+    const priorAdjustments = ds.payments
+      .filter(
+        (p) =>
+          p.customer_id === customer.id &&
+          p.id !== orig.id &&
+          (p.reversed_payment_id === orig.id || p.reference === orig.id)
+      )
+      .reduce((sum, p) => sum + (p.is_reversal ? -p.amount : p.amount), 0);
+
+    const effectiveOld = Number((orig.amount + priorAdjustments).toFixed(2));
+    if (effectiveOld <= 0 && roundedNew <= 0) {
+      throw new DhandlyError("Payment is already fully reversed (effective amount is 0)", "VALIDATION");
+    }
+
+    const delta = Number((roundedNew - effectiveOld).toFixed(2));
     if (Math.abs(delta) < 0.01) {
-      throw new DhandlyError("Corrected payment amount matches the existing payment amount", "VALIDATION");
+      throw new DhandlyError(
+        `Corrected payment amount matches the current effective payment amount (₹${effectiveOld})`,
+        "VALIDATION"
+      );
     }
 
     const now = new Date().toISOString();
@@ -1048,7 +1090,8 @@ export async function correctPaymentAmount(input: {
       amount: absDelta,
       method: orig.method,
       reference: orig.id,
-      notes: input.reason || `Payment correction (${orig.amount} -> ${roundedNew})`,
+      reversed_payment_id: orig.id,
+      notes: input.reason || `Payment correction (${effectiveOld} -> ${roundedNew})`,
       paid_at: now,
       created_at: now,
       is_reversal: isReversal,
@@ -1068,7 +1111,7 @@ export async function correctPaymentAmount(input: {
       credit: isReversal ? 0 : absDelta,
       description:
         input.reason ||
-        `Payment correction from ₹${orig.amount} to ₹${roundedNew}`,
+        `Payment correction from ₹${effectiveOld} to ₹${roundedNew}`,
       created_by: null,
       created_at: now,
     });
@@ -1083,15 +1126,22 @@ export async function correctPaymentAmount(input: {
             inv.status !== "void" &&
             inv.status !== "cancelled"
         )
-        .sort((a, b) => b.created_at.localeCompare(a.created_at));
+        .sort((a, b) => {
+          if (orig.invoice_id) {
+            if (a.id === orig.invoice_id) return -1;
+            if (b.id === orig.invoice_id) return 1;
+          }
+          return b.created_at.localeCompare(a.created_at);
+        });
       for (const inv of paidInvoices) {
         if (remainingToUnapply <= 0) break;
         const reduce = Math.min(inv.paid_amount, remainingToUnapply);
         inv.paid_amount = Number((inv.paid_amount - reduce).toFixed(2));
+        const settled = inv.paid_amount + (inv.advance_used ?? 0);
         inv.status =
-          inv.paid_amount <= 0
+          settled <= 0
             ? "unpaid"
-            : inv.paid_amount >= inv.total_amount
+            : settled >= inv.total_amount
               ? "paid"
               : "partial";
         inv.updated_at = now;
@@ -1107,13 +1157,20 @@ export async function correctPaymentAmount(input: {
             inv.status !== "void" &&
             inv.status !== "cancelled"
         )
-        .sort((a, b) => a.created_at.localeCompare(b.created_at));
+        .sort((a, b) => {
+          if (orig.invoice_id) {
+            if (a.id === orig.invoice_id) return -1;
+            if (b.id === orig.invoice_id) return 1;
+          }
+          return a.created_at.localeCompare(b.created_at);
+        });
       for (const inv of openInvoices) {
         if (remainingToApply <= 0) break;
-        const due = Math.max(inv.total_amount - inv.paid_amount, 0);
+        const due = Math.max(inv.total_amount - (inv.paid_amount + (inv.advance_used ?? 0)), 0);
         const applied = Math.min(due, remainingToApply);
         inv.paid_amount = Number((inv.paid_amount + applied).toFixed(2));
-        inv.status = inv.paid_amount >= inv.total_amount ? "paid" : "partial";
+        const settled = inv.paid_amount + (inv.advance_used ?? 0);
+        inv.status = settled >= inv.total_amount ? "paid" : "partial";
         inv.updated_at = now;
         remainingToApply = Number((remainingToApply - applied).toFixed(2));
       }
@@ -1122,7 +1179,7 @@ export async function correctPaymentAmount(input: {
     const custBal = computeCustomerBalances(ds).find((b) => b.id === customer.id);
     const res: PaymentCorrectionResult = {
       adjustmentPayment,
-      oldAmount: orig.amount,
+      oldAmount: effectiveOld,
       newAmount: roundedNew,
       deltaAmount: delta,
       customerOutstanding: custBal?.outstanding_balance ?? 0,
@@ -1136,74 +1193,55 @@ export async function correctPaymentAmount(input: {
   }
 
   const db = getAdmin();
-  const { data: orig, error: origErr } = await db
-    .from("payments")
-    .select("*")
-    .eq("shop_id", input.shopId)
-    .eq("customer_id", input.customerId)
-    .eq("id", input.paymentId)
-    .maybeSingle();
-  if (origErr) throw new Error(origErr.message);
-  if (!orig || orig.is_reversal) {
-    throw new DhandlyError("Original payment not found for customer", "NOT_FOUND");
-  }
-
-  const origAmount = Number(orig.amount);
-  const delta = Number((roundedNew - origAmount).toFixed(2));
-  if (Math.abs(delta) < 0.01) {
-    throw new DhandlyError("Corrected payment amount matches the existing payment amount", "VALIDATION");
-  }
-
-  const isReversal = delta < 0;
-  const absDelta = Number(Math.abs(delta).toFixed(2));
-  const now = new Date().toISOString();
-
-  const { data: adjPay, error: adjErr } = await db
-    .from("payments")
-    .insert({
-      shop_id: input.shopId,
-      customer_id: input.customerId,
-      invoice_id: orig.invoice_id || null,
-      order_id: orig.order_id || null,
-      amount: absDelta,
-      method: orig.method || "cash",
-      reference: orig.id,
-      notes: input.reason || `Payment correction (${origAmount} -> ${roundedNew})`,
-      is_reversal: isReversal,
-      paid_at: now,
-    })
-    .select("*")
-    .single();
-  if (adjErr) throw new Error(adjErr.message);
-
-  await db.from("customer_ledger_entries").insert({
-    shop_id: input.shopId,
-    customer_id: input.customerId,
-    entry_date: now,
-    entry_type: isReversal ? "payment_reversal" : "payment_credit",
-    reference_type: "payment",
-    reference_id: adjPay.id,
-    reference_number: orig.reference || "PAYMENT-CORRECTION",
-    debit: isReversal ? absDelta : 0,
-    credit: isReversal ? 0 : absDelta,
-    description: input.reason || `Payment correction from ₹${origAmount} to ₹${roundedNew}`,
+  const { data: rpcData, error: rpcError } = await db.rpc("correct_payment_tx", {
+    p_shop_id: input.shopId,
+    p_customer_id: input.customerId,
+    p_payment_id: input.paymentId,
+    p_new_amount: roundedNew,
+    p_reason: input.reason ?? null,
+    p_idempotency_key: input.idempotencyKey,
   });
 
-  const { data: balRow } = await db
-    .from("customer_balances")
-    .select("outstanding_balance")
-    .eq("shop_id", input.shopId)
-    .eq("customer_id", input.customerId)
-    .maybeSingle();
+  if (!rpcError && rpcData) {
+    const parsed = rpcData as PaymentCorrectionResult;
+    return {
+      adjustmentPayment: {
+        ...parsed.adjustmentPayment,
+        amount: Number(parsed.adjustmentPayment.amount),
+      },
+      oldAmount: Number(parsed.oldAmount),
+      newAmount: Number(parsed.newAmount),
+      deltaAmount: Number(parsed.deltaAmount),
+      customerOutstanding: Number(parsed.customerOutstanding ?? 0),
+      advanceBalance: Number(parsed.advanceBalance ?? 0),
+      idempotentReplay: Boolean(parsed.idempotentReplay),
+    };
+  }
 
-  return {
-    adjustmentPayment: { ...adjPay, amount: Number(adjPay.amount) },
-    oldAmount: origAmount,
-    newAmount: roundedNew,
-    deltaAmount: delta,
-    customerOutstanding: Number(balRow?.outstanding_balance ?? 0),
-    advanceBalance: 0,
-  };
+  const missingRpc =
+    rpcError?.code === "PGRST202" ||
+    rpcError?.message?.includes("correct_payment_tx");
+  if (missingRpc) {
+    throw new DhandlyError(
+      "Database migration 0009 (correct_payment_tx) is required for atomic payment correction.",
+      "CONFIG_ERROR"
+    );
+  }
+  if (rpcError) {
+    if (rpcError.message.toLowerCase().includes("not found")) {
+      throw new DhandlyError(rpcError.message, "NOT_FOUND");
+    }
+    if (
+      rpcError.message.includes("Idempotency conflict") ||
+      rpcError.message.includes("already used for operation") ||
+      rpcError.message.includes("Concurrent duplicate")
+    ) {
+      throw new DhandlyError(rpcError.message, "CONFLICT");
+    }
+    throw new DhandlyError(rpcError.message, "VALIDATION");
+  }
+
+  throw new DhandlyError("Payment correction RPC returned no data.", "CONFIG_ERROR");
 }
 
 export interface OrderCorrectionResult {
@@ -1215,6 +1253,7 @@ export interface OrderCorrectionResult {
   productName: string;
   oldQuantity: number;
   newQuantity: number;
+  removed?: boolean;
   oldTotal: number;
   newTotal: number;
   stockDelta: number;
@@ -1230,8 +1269,8 @@ export async function correctOrderItemQuantity(input: {
   reason?: string;
   idempotencyKey?: string;
 }): Promise<OrderCorrectionResult> {
-  if (input.newQuantity <= 0) {
-    throw new DhandlyError("Corrected quantity must be greater than zero", "VALIDATION");
+  if (input.newQuantity < 0) {
+    throw new DhandlyError("Corrected quantity cannot be negative", "VALIDATION");
   }
   if (!input.idempotencyKey || !input.idempotencyKey.trim()) {
     throw new DhandlyError("Idempotency key is required for order correction", "VALIDATION");
@@ -1258,10 +1297,17 @@ export async function correctOrderItemQuantity(input: {
       throw new DhandlyError("Cannot correct a cancelled order", "VALIDATION");
     }
 
-    const item = ds.orderItems.find(
-      (oi) => oi.order_id === order.id && oi.product_id === input.productId
-    );
+    const orderItemsForOrder = ds.orderItems.filter((oi) => oi.order_id === order.id);
+    const item = orderItemsForOrder.find((oi) => oi.product_id === input.productId);
     if (!item) throw new DhandlyError("Product not found in order", "NOT_FOUND");
+
+    const removed = input.newQuantity === 0;
+    if (removed && orderItemsForOrder.length <= 1) {
+      throw new DhandlyError(
+        "Cannot remove the only item in an order. Cancel the order/invoice instead.",
+        "VALIDATION"
+      );
+    }
 
     const product = ds.products.find((p) => p.id === input.productId);
     if (!product) throw new DhandlyError("Product not found in shop", "NOT_FOUND");
@@ -1281,8 +1327,13 @@ export async function correctOrderItemQuantity(input: {
     const oldQuantity = item.quantity;
     const oldSubtotal = order.subtotal;
     const oldTotal = order.total_amount;
-    item.quantity = input.newQuantity;
-    item.line_total = Number((input.newQuantity * item.unit_price).toFixed(2));
+    if (removed) {
+      const idx = ds.orderItems.indexOf(item);
+      if (idx >= 0) ds.orderItems.splice(idx, 1);
+    } else {
+      item.quantity = input.newQuantity;
+      item.line_total = Number((input.newQuantity * item.unit_price).toFixed(2));
+    }
 
     const newSubtotal = Number(
       ds.orderItems
@@ -1309,21 +1360,30 @@ export async function correctOrderItemQuantity(input: {
     const oldInvTotal = invoice ? invoice.total_amount : oldTotal;
     let newInvTotal = newTotal;
     if (invoice) {
-      const invItems = ds.invoiceItems.filter((ii) => ii.invoice_id === invoice.id);
-      const targetInvItem = invItems.find((ii) => ii.product_id === input.productId);
-      if (targetInvItem) {
-        targetInvItem.quantity = input.newQuantity;
-        const gross = Number((input.newQuantity * targetInvItem.unit_price).toFixed(2));
-        const discPct = targetInvItem.discount_percent ?? 0;
-        const itemDisc = Number(((gross * discPct) / 100).toFixed(2));
-        const taxable = Math.max(0, Number((gross - itemDisc).toFixed(2)));
-        const taxRate = targetInvItem.tax_rate ?? 0;
-        const itemTax = Number(((taxable * taxRate) / 100).toFixed(2));
-        targetInvItem.discount_amount = itemDisc;
-        targetInvItem.tax_amount = itemTax;
-        targetInvItem.line_total = Number((taxable + itemTax).toFixed(2));
+      if (removed) {
+        const invIdx = ds.invoiceItems.findIndex(
+          (ii) => ii.invoice_id === invoice.id && ii.product_id === input.productId
+        );
+        if (invIdx >= 0) ds.invoiceItems.splice(invIdx, 1);
+      } else {
+        const targetInvItem = ds.invoiceItems.find(
+          (ii) => ii.invoice_id === invoice.id && ii.product_id === input.productId
+        );
+        if (targetInvItem) {
+          targetInvItem.quantity = input.newQuantity;
+          const gross = Number((input.newQuantity * targetInvItem.unit_price).toFixed(2));
+          const discPct = targetInvItem.discount_percent ?? 0;
+          const itemDisc = Number(((gross * discPct) / 100).toFixed(2));
+          const taxable = Math.max(0, Number((gross - itemDisc).toFixed(2)));
+          const taxRate = targetInvItem.tax_rate ?? 0;
+          const itemTax = Number(((taxable * taxRate) / 100).toFixed(2));
+          targetInvItem.discount_amount = itemDisc;
+          targetInvItem.tax_amount = itemTax;
+          targetInvItem.line_total = Number((taxable + itemTax).toFixed(2));
+        }
       }
 
+      const invItems = ds.invoiceItems.filter((ii) => ii.invoice_id === invoice.id);
       const invSubtotal =
         invItems.length > 0
           ? Number(
@@ -1378,7 +1438,11 @@ export async function correctOrderItemQuantity(input: {
       balance_after: product.stock_qty,
       reference_type: "order",
       reference_id: order.id,
-      notes: input.reason || `Order quantity correction: ${order.order_number}`,
+      notes:
+        input.reason ||
+        (removed
+          ? `Removed item from ${order.order_number}`
+          : `Order quantity correction: ${order.order_number}`),
       created_at: now,
     });
 
@@ -1395,7 +1459,9 @@ export async function correctOrderItemQuantity(input: {
         reference_number: order.order_number,
         debit: totalDelta > 0 ? totalDelta : 0,
         credit: totalDelta < 0 ? Math.abs(totalDelta) : 0,
-        description: `${input.reason || "Order quantity correction"}: ${product.name} ${oldQuantity} -> ${input.newQuantity}`,
+        description: `${
+          input.reason || (removed ? "Removed item from order" : "Order quantity correction")
+        }: ${product.name} ${oldQuantity} -> ${input.newQuantity}`,
         created_by: null,
         created_at: now,
       });
@@ -1411,6 +1477,7 @@ export async function correctOrderItemQuantity(input: {
       productName: product.name,
       oldQuantity,
       newQuantity: input.newQuantity,
+      removed,
       oldTotal: oldInvTotal,
       newTotal: newInvTotal,
       stockDelta: -qtyDelta,
@@ -2110,15 +2177,24 @@ export async function getOrCreateConversation(
   userId: string,
   conversationId?: string
 ): Promise<LocalConversation> {
+  if (conversationId !== undefined && conversationId !== "") {
+    if (!isValidUuid(conversationId)) {
+      throw new DhandlyError("Invalid conversationId format", "VALIDATION");
+    }
+  }
+
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(shopId);
     if (conversationId) {
-      const found = ds.conversations.find((c) => c.id === conversationId);
-      if (found) return found;
+      const found = ds.conversations.find((c) => c.id === conversationId && c.shop_id === shopId);
+      if (!found) {
+        throw new DhandlyError("Conversation not found in shop", "NOT_FOUND");
+      }
+      return found;
     }
     const now = new Date().toISOString();
     const conv: LocalConversation = {
-      id: conversationId || randomUUID(),
+      id: randomUUID(),
       shop_id: shopId,
       user_id: userId,
       title: "Business Assistant",
@@ -2131,13 +2207,17 @@ export async function getOrCreateConversation(
 
   const db = getAdmin();
   if (conversationId) {
-    const { data } = await db
+    const { data, error } = await db
       .from("conversations")
       .select("*")
       .eq("id", conversationId)
       .eq("shop_id", shopId)
       .maybeSingle();
-    if (data) return data;
+    if (error) throw new Error(error.message);
+    if (!data) {
+      throw new DhandlyError("Conversation not found in shop", "NOT_FOUND");
+    }
+    return data;
   }
 
   const { data, error } = await db
@@ -2220,8 +2300,20 @@ export async function listChatMessages(
   shopId: string,
   conversationId?: string
 ): Promise<{ conversations: LocalConversation[]; messages: LocalChatMessage[] }> {
+  if (conversationId !== undefined && conversationId !== "") {
+    if (!isValidUuid(conversationId)) {
+      throw new DhandlyError("Invalid conversationId format", "VALIDATION");
+    }
+  }
+
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(shopId);
+    if (conversationId) {
+      const found = ds.conversations.find((c) => c.id === conversationId && c.shop_id === shopId);
+      if (!found) {
+        throw new DhandlyError("Conversation not found in shop", "NOT_FOUND");
+      }
+    }
     const targetConvId = conversationId || ds.conversations[0]?.id;
     return {
       conversations: ds.conversations,
@@ -2231,6 +2323,18 @@ export async function listChatMessages(
     };
   }
   const db = getAdmin();
+  if (conversationId) {
+    const { data: convCheck, error: cErr } = await db
+      .from("conversations")
+      .select("id")
+      .eq("id", conversationId)
+      .eq("shop_id", shopId)
+      .maybeSingle();
+    if (cErr) throw new Error(cErr.message);
+    if (!convCheck) {
+      throw new DhandlyError("Conversation not found in shop", "NOT_FOUND");
+    }
+  }
   const { data: convs } = await db
     .from("conversations")
     .select("*")

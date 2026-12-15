@@ -4,6 +4,7 @@ import { requireShopContext } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
 import { createCustomer, logActivity } from "@/lib/db/repository";
 import { listCustomersWithAdvances, updateCustomerDetails } from "@/lib/db/erp-repository";
+import { enforceApiRateLimit } from "@/lib/rate-limit";
 
 const CreateCustomerSchema = z.object({
   name: z.string().min(1),
@@ -31,6 +32,9 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
+    const limited = enforceApiRateLimit("mutation", ctx.shop.id, ctx.userId);
+    if (limited) return limited;
+
     const body = CreateCustomerSchema.parse(await req.json());
     const base = await createCustomer(ctx.shop.id, {
       name: body.name,

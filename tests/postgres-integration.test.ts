@@ -54,6 +54,7 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
     await execMigrationFile("0006_phase1_final_closure.sql");
     await execMigrationFile("0007_phase2_invoice_cancel_hardening.sql");
     await execMigrationFile("0008_phase2_add_order_item.sql");
+    await execMigrationFile("0009_phase3_financial_hardening.sql");
 
     // Seed two isolated shops & owners
     await pg.exec(`
@@ -95,7 +96,9 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
         AND p.proname IN (
           'create_order_tx', 'record_payment_tx', 'correct_order_item_tx', 'create_product_return_tx',
           'claim_chat_request_tx', 'mark_chat_request_mutated_tx', 'complete_chat_request_tx', 'fail_chat_request_tx',
-          'create_expense_tx', 'cancel_invoice_tx', 'add_order_item_tx'
+          'create_expense_tx', 'cancel_invoice_tx', 'add_order_item_tx',
+          'correct_payment_tx', 'create_standalone_invoice_tx', 'create_purchase_tx',
+          'record_supplier_payment_tx', 'set_opening_balance_tx', 'adjust_stock_tx'
         )
     `);
 
@@ -297,5 +300,110 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
 
     const prodRow = await pg.query<{ stock_qty: string }>(`SELECT stock_qty::text FROM public.products WHERE id = $1`, [prodB]);
     expect(Number(prodRow.rows[0].stock_qty)).toBe(8);
+  });
+
+  it("7. Phase 3 (0009): correct_payment_tx tracks net amount across repeated corrections and reconciles invoices", async () => {
+    const custId = "c5555555-5555-4555-8555-555555555555";
+    const prodId = "d5555555-5555-4555-8555-555555555555";
+    await pg.exec(`
+      INSERT INTO public.customers (id, shop_id, name, phone) VALUES ('${custId}', '${SHOP_A}', 'PG Pay Corrector', '9000000005');
+      INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty) VALUES ('${prodId}', '${SHOP_A}', 'Atta', 'kg', 100, 30);
+    `);
+    const ordRes = await pg.query<{ res: { invoice_id: string } }>(
+      `SELECT public.create_order_tx('${SHOP_A}', '${custId}', '[{"product_id":"${prodId}","quantity":10}]'::jsonb, 0, 'cash', CURRENT_DATE, NULL, 'chat', 'ord-pg-p3-1') AS res`
+    );
+    const invId = ordRes.rows[0].res.invoice_id;
+
+    const payRes = await pg.query<{ res: { payment: { id: string } } }>(
+      `SELECT public.record_payment_tx($1, $2, 500, 'cash', $3, 'Initial 500', 'pay-pg-p3-1') AS res`,
+      [SHOP_A, custId, invId]
+    );
+    const payId = payRes.rows[0].res.payment.id;
+
+    // 500 -> 300
+    const c1 = await pg.query<{ res: { oldAmount: number; newAmount: number; deltaAmount: number; customerOutstanding: number } }>(
+      `SELECT public.correct_payment_tx($1, $2, $3, 300, 'Typo 1', 'pcor-pg-1') AS res`,
+      [SHOP_A, custId, payId]
+    );
+    expect(c1.rows[0].res.oldAmount).toBe(500);
+    expect(c1.rows[0].res.newAmount).toBe(300);
+    expect(c1.rows[0].res.deltaAmount).toBe(-200);
+    expect(c1.rows[0].res.customerOutstanding).toBe(700);
+
+    // 300 -> 200 (net paid must be 200, NOT 0!)
+    const c2 = await pg.query<{ res: { oldAmount: number; newAmount: number; deltaAmount: number; customerOutstanding: number } }>(
+      `SELECT public.correct_payment_tx($1, $2, $3, 200, 'Typo 2', 'pcor-pg-2') AS res`,
+      [SHOP_A, custId, payId]
+    );
+    expect(c2.rows[0].res.oldAmount).toBe(300);
+    expect(c2.rows[0].res.newAmount).toBe(200);
+    expect(c2.rows[0].res.deltaAmount).toBe(-100);
+    expect(c2.rows[0].res.customerOutstanding).toBe(800);
+
+    // Replay same key -> idempotentReplay: true
+    const replay = await pg.query<{ res: { idempotentReplay: boolean; customerOutstanding: number } }>(
+      `SELECT public.correct_payment_tx($1, $2, $3, 200, 'Typo 2', 'pcor-pg-2') AS res`,
+      [SHOP_A, custId, payId]
+    );
+    expect(replay.rows[0].res.idempotentReplay).toBe(true);
+
+    // Invoice paid_amount must be 200, status 'partial'
+    const invRow = await pg.query<{ paid_amount: string; status: string }>(
+      `SELECT paid_amount::text, status FROM public.invoices WHERE id = $1`,
+      [invId]
+    );
+    expect(Number(invRow.rows[0].paid_amount)).toBe(200);
+    expect(invRow.rows[0].status).toBe("partial");
+  });
+
+  it("8. Phase 3 (0009): create_standalone_invoice_tx rolls back on item 2 stock failure & correct_order_item_tx removes item at 0", async () => {
+    const custId = "c6666666-6666-4666-8666-666666666666";
+    const prod1 = "d6666666-6666-4666-8666-666666666661";
+    const prod2 = "d6666666-6666-4666-8666-666666666662";
+    await pg.exec(`
+      INSERT INTO public.customers (id, shop_id, name, phone) VALUES ('${custId}', '${SHOP_A}', 'PG Multi Buyer', '9000000006');
+      INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty) VALUES
+        ('${prod1}', '${SHOP_A}', 'Dal', 'kg', 120, 20),
+        ('${prod2}', '${SHOP_A}', 'Tea', 'kg', 250, 2);
+    `);
+
+    // Item 2 exceeds stock -> entire standalone invoice rolls back (prod1 stays at 20)
+    await expect(
+      pg.query(
+        `SELECT public.create_standalone_invoice_tx($1, $2, $3::jsonb, 0, 0, 0, false, NULL, 0, 'cash', CURRENT_DATE, CURRENT_DATE, NULL, NULL, 'issued', 'inv-fail-1', $4)`,
+        [
+          SHOP_A,
+          custId,
+          JSON.stringify([
+            { productId: prod1, quantity: 5 },
+            { productId: prod2, quantity: 10 },
+          ]),
+          OWNER_A,
+        ]
+      )
+    ).rejects.toThrow(/Insufficient stock/i);
+
+    const p1Stock = await pg.query<{ stock_qty: string }>(`SELECT stock_qty::text FROM public.products WHERE id = $1`, [prod1]);
+    expect(Number(p1Stock.rows[0].stock_qty)).toBe(20);
+
+    // Multi-item order -> remove prod2 (newQuantity = 0)
+    const ord = await pg.query<{ res: { order_id: string } }>(
+      `SELECT public.create_order_tx($1, $2, $3::jsonb, 0, 'cash', CURRENT_DATE, NULL, 'chat', 'ord-pg-p3-multi') AS res`,
+      [SHOP_A, custId, JSON.stringify([{ product_id: prod1, quantity: 2 }, { product_id: prod2, quantity: 1 }])]
+    );
+    const orderId = ord.rows[0].res.order_id;
+
+    const rem = await pg.query<{ res: { removed: boolean; newTotal: number; stockDelta: number } }>(
+      `SELECT public.correct_order_item_tx($1, $2, $3, 0, 'Remove tea', 'pg-rem-1') AS res`,
+      [SHOP_A, orderId, prod2]
+    );
+    expect(rem.rows[0].res.removed).toBe(true);
+    expect(rem.rows[0].res.newTotal).toBe(240);
+    expect(rem.rows[0].res.stockDelta).toBe(1);
+
+    // Removing the sole remaining item must fail
+    await expect(
+      pg.query(`SELECT public.correct_order_item_tx($1, $2, $3, 0, 'Remove dal', 'pg-rem-2')`, [SHOP_A, orderId, prod1])
+    ).rejects.toThrow(/Cannot remove the only item/i);
   });
 });

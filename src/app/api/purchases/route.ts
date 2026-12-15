@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireShopContext } from "@/lib/auth/context";
+import { requireShopContext, requireShopRole } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
 import { createPurchase, listPurchases } from "@/lib/db/erp-repository";
-import { logActivity } from "@/lib/db/repository";
+import { DhandlyError, logActivity } from "@/lib/db/repository";
+import { enforceApiRateLimit } from "@/lib/rate-limit";
 
 const CreatePurchaseSchema = z.object({
   supplierId: z.string().min(1),
@@ -23,6 +24,7 @@ const CreatePurchaseSchema = z.object({
       })
     )
     .min(1),
+  idempotencyKey: z.string().min(1).optional(),
 });
 
 export async function GET() {
@@ -38,16 +40,29 @@ export async function GET() {
 export async function POST(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
+    requireShopRole(ctx, ["owner", "manager"]);
+    const limited = enforceApiRateLimit("mutation", ctx.shop.id, ctx.userId);
+    if (limited) return limited;
+
     const body = CreatePurchaseSchema.parse(await req.json());
-    const purchase = await createPurchase(ctx.shop.id, body);
-    await logActivity(ctx.shop.id, {
-      actorUserId: ctx.userId,
-      actionType: "purchase.create",
-      entityType: "purchase",
-      entityId: purchase.id,
-      summary: `Purchase ${purchase.purchase_number} recorded (₹${purchase.total_amount})`,
-    });
-    return NextResponse.json({ purchase }, { status: 201 });
+    const idempotencyKey = body.idempotencyKey?.trim() || req.headers.get("x-idempotency-key")?.trim() || "";
+    if (!idempotencyKey) {
+      throw new DhandlyError("idempotencyKey is required for purchase creation", "VALIDATION");
+    }
+    const purchase = await createPurchase(ctx.shop.id, { ...body, idempotencyKey });
+    if (!purchase.idempotentReplay) {
+      await logActivity(ctx.shop.id, {
+        actorUserId: ctx.userId,
+        actionType: "purchase.create",
+        entityType: "purchase",
+        entityId: purchase.id,
+        summary: `Purchase ${purchase.purchase_number} recorded (₹${purchase.total_amount})`,
+      });
+    }
+    return NextResponse.json(
+      { purchase, idempotentReplay: Boolean(purchase.idempotentReplay) },
+      { status: purchase.idempotentReplay ? 200 : 201 }
+    );
   } catch (err) {
     return handleApiError(err);
   }

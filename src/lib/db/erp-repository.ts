@@ -71,6 +71,48 @@ function computeRunningLedger(entries: CustomerLedgerEntry[]): CustomerLedgerEnt
   });
 }
 
+function mapPhase3RpcError(
+  rpcError: { code?: string; message?: string } | null,
+  rpcName: string
+): never {
+  if (!rpcError) {
+    throw new DhandlyError(`RPC ${rpcName} returned no data.`, "CONFIG_ERROR");
+  }
+  const msg = rpcError.message || "Database error";
+  if (rpcError.code === "PGRST202" || msg.includes(rpcName)) {
+    throw new DhandlyError(
+      `Database migration 0009 (${rpcName}) is required for atomic operation.`,
+      "CONFIG_ERROR"
+    );
+  }
+  if (msg.includes("Insufficient stock")) {
+    throw new DhandlyError(msg, "INSUFFICIENT_STOCK");
+  }
+  if (
+    msg.includes("Idempotency conflict") ||
+    msg.includes("already used for operation") ||
+    msg.includes("Concurrent duplicate") ||
+    msg.includes("already been initialized")
+  ) {
+    throw new DhandlyError(msg, "CONFLICT");
+  }
+  if (msg.toLowerCase().includes("not found")) {
+    throw new DhandlyError(msg, "NOT_FOUND");
+  }
+  if (
+    msg.includes("required") ||
+    msg.includes("positive") ||
+    msg.includes("negative") ||
+    msg.includes("cannot be zero") ||
+    msg.includes("Invalid") ||
+    msg.includes("Select Due") ||
+    msg.includes("contain at least")
+  ) {
+    throw new DhandlyError(msg, "VALIDATION");
+  }
+  throw new Error(msg);
+}
+
 // ------------------------------------------------------------------------------
 // 1. Customer Profile, Opening Balance & Ledger
 // ------------------------------------------------------------------------------
@@ -92,31 +134,75 @@ export async function updateCustomerDetails(
     is_active: boolean;
   }>
 ): Promise<Customer> {
+  const cleanPatch = { ...patch };
+  if (cleanPatch.name !== undefined) {
+    cleanPatch.name = cleanPatch.name.trim();
+    if (!cleanPatch.name) {
+      throw new DhandlyError("Customer name cannot be empty.", "VALIDATION");
+    }
+  }
+
   if (shouldUseLocal()) {
     const ds = getOrCreateShopDataset(shopId);
     const cust = ds.customers.find((c) => c.id === customerId);
     if (!cust) throw new DhandlyError("Customer not found", "NOT_FOUND");
-    Object.assign(cust, patch, { updated_at: new Date().toISOString() });
+    if (cleanPatch.name) {
+      const targetLower = cleanPatch.name.toLowerCase();
+      const dup = ds.customers.find(
+        (c) => c.id !== customerId && c.name.trim().toLowerCase() === targetLower
+      );
+      if (dup) {
+        throw new DhandlyError(
+          `Another customer named "${dup.name}" already exists.`,
+          "CONFLICT"
+        );
+      }
+    }
+    Object.assign(cust, cleanPatch, { updated_at: new Date().toISOString() });
     return cust;
   }
 
   const db = getAdmin();
+  if (cleanPatch.name) {
+    const targetLower = cleanPatch.name.toLowerCase();
+    const { data: existingList } = await db
+      .from("customers")
+      .select("id, name")
+      .eq("shop_id", shopId);
+    const dup = (existingList || []).find(
+      (c: { id: string; name: string }) =>
+        c.id !== customerId && c.name.trim().toLowerCase() === targetLower
+    );
+    if (dup) {
+      throw new DhandlyError(
+        `Another customer named "${dup.name}" already exists.`,
+        "CONFLICT"
+      );
+    }
+  }
+
   const { data, error } = await db
     .from("customers")
-    .update({ ...patch, updated_at: new Date().toISOString() })
+    .update({ ...cleanPatch, updated_at: new Date().toISOString() })
     .eq("id", customerId)
     .eq("shop_id", shopId)
     .select("*")
     .maybeSingle();
-  if (error || !data) throw new DhandlyError(error?.message || "Customer not found", "NOT_FOUND");
+  if (error) {
+    if (error.code === "23505") {
+      throw new DhandlyError("A customer with this name already exists.", "CONFLICT");
+    }
+    throw new DhandlyError(error.message, "VALIDATION");
+  }
+  if (!data) throw new DhandlyError("Customer not found", "NOT_FOUND");
   return data;
 }
 
 export async function setCustomerOpeningBalance(
   shopId: string,
   customerId: string,
-  input: { type: "none" | "due" | "advance"; amount: number; userId?: string }
-): Promise<{ customer: CustomerWithBalance; entry: CustomerLedgerEntry | null }> {
+  input: { type: "none" | "due" | "advance"; amount: number; userId?: string; idempotencyKey?: string }
+): Promise<{ customer: CustomerWithBalance; entry: CustomerLedgerEntry | null; idempotentReplay?: boolean }> {
   if (input.amount < 0) {
     throw new DhandlyError("Opening balance amount cannot be negative. Select Due or Advance.", "VALIDATION");
   }
@@ -128,6 +214,20 @@ export async function setCustomerOpeningBalance(
 
   if (shouldUseLocal()) {
     const ds = getOrCreateShopDataset(shopId);
+    const payloadHash = computePayloadHash({
+      shopId,
+      customerId,
+      type: input.type,
+      amount: Number(input.amount.toFixed(2)),
+    });
+    if (input.idempotencyKey?.trim()) {
+      const replayed = checkLocalIdempotency<{
+        customer: CustomerWithBalance;
+        entry: CustomerLedgerEntry | null;
+      }>(ds, input.idempotencyKey.trim(), "customer.opening_balance", payloadHash);
+      if (replayed) return replayed;
+    }
+
     const cust = ds.customers.find((c) => c.id === customerId);
     if (!cust) throw new DhandlyError("Customer not found", "NOT_FOUND");
     if (cust.opening_balance_set) {
@@ -162,60 +262,41 @@ export async function setCustomerOpeningBalance(
     }
 
     const updated = computeCustomerBalances(ds).find((c) => c.id === customerId)!;
-    return { customer: updated, entry };
+    const result = { customer: updated, entry, idempotentReplay: false };
+    if (input.idempotencyKey?.trim()) {
+      saveLocalIdempotency(ds, input.idempotencyKey.trim(), "customer.opening_balance", payloadHash, result);
+    }
+    return result;
   }
 
   const db = getAdmin();
-  const { data: cust, error: cErr } = await db
-    .from("customers")
-    .select("*")
-    .eq("id", customerId)
-    .eq("shop_id", shopId)
-    .maybeSingle();
-  if (cErr || !cust) throw new DhandlyError("Customer not found", "NOT_FOUND");
-  if (cust.opening_balance_set) {
-    throw new DhandlyError("Opening balance has already been initialized for this customer.", "CONFLICT");
+  const { data: rpcRes, error: rpcErr } = await db.rpc("set_opening_balance_tx", {
+    p_shop_id: shopId,
+    p_customer_id: customerId,
+    p_type: input.type,
+    p_amount: Number(input.amount.toFixed(2)),
+    p_user_id: input.userId ?? null,
+    p_idempotency_key: input.idempotencyKey?.trim() || null,
+  });
+  if (rpcErr || !rpcRes) {
+    mapPhase3RpcError(rpcErr, "set_opening_balance_tx");
   }
-
-  const amt = Number(input.amount.toFixed(2));
-  const { error: uErr } = await db
-    .from("customers")
-    .update({
-      opening_balance_type: input.type,
-      opening_balance_amount: amt,
-      opening_balance_set: true,
-      updated_at: now,
-    })
-    .eq("id", customerId)
-    .eq("shop_id", shopId);
-  if (uErr) throw new Error(uErr.message);
-
-  let entry: CustomerLedgerEntry | null = null;
-  if (amt > 0 && (input.type === "due" || input.type === "advance")) {
-    const { data: ledgerRow, error: lErr } = await db
-      .from("customer_ledger_entries")
-      .insert({
-        shop_id: shopId,
-        customer_id: customerId,
-        entry_date: now,
-        entry_type: input.type === "due" ? "opening_due" : "opening_advance",
-        reference_type: "opening_balance",
-        reference_id: customerId,
-        reference_number: "OPENING",
-        debit: input.type === "due" ? amt : 0,
-        credit: input.type === "advance" ? amt : 0,
-        description:
-          input.type === "due" ? `Opening due balance ₹${amt}` : `Opening advance credit ₹${amt}`,
-        created_by: input.userId ?? null,
-      })
-      .select("*")
-      .single();
-    if (lErr) throw new Error(lErr.message);
-    entry = ledgerRow;
-  }
-
-  const refreshed = (await listCustomersWithAdvances(shopId)).find((c) => c.id === customerId)!;
-  return { customer: refreshed, entry };
+  const parsed = rpcRes as {
+    customer: CustomerWithBalance;
+    entry: CustomerLedgerEntry | null;
+    idempotentReplay?: boolean;
+  };
+  return {
+    customer: {
+      ...parsed.customer,
+      total_billed: Number(parsed.customer.total_billed ?? 0),
+      total_paid: Number(parsed.customer.total_paid ?? 0),
+      outstanding_balance: Number(parsed.customer.outstanding_balance ?? 0),
+      advance_balance: Number(parsed.customer.advance_balance ?? 0),
+    },
+    entry: parsed.entry,
+    idempotentReplay: Boolean(parsed.idempotentReplay),
+  };
 }
 
 export async function listCustomersWithAdvances(shopId: string, query?: string): Promise<CustomerWithBalance[]> {
@@ -402,8 +483,27 @@ export async function createStandaloneInvoice(input: CreateStandaloneInvoiceInpu
 
   if (shouldUseLocal()) {
     const ds = getOrCreateShopDataset(input.shopId);
-    if (input.idempotencyKey && ds.idempotencyKeys.has(input.idempotencyKey)) {
-      return ds.idempotencyKeys.get(input.idempotencyKey)!;
+    const payloadHash = computePayloadHash({
+      shopId: input.shopId,
+      customerId: input.customerId,
+      items: input.items,
+      invoiceDiscountAmount: Number((input.invoiceDiscountAmount ?? 0).toFixed(2)),
+      invoiceDiscountPercent: Number((input.invoiceDiscountPercent ?? 0).toFixed(2)),
+      additionalCharges: Number((input.additionalCharges ?? 0).toFixed(2)),
+      useAdvance: Boolean(input.useAdvance),
+      requestedAdvanceAmount: input.requestedAdvanceAmount ?? null,
+      immediatePayment: Number((input.immediatePayment ?? 0).toFixed(2)),
+      paymentMethod: input.paymentMethod ?? "cash",
+      status: input.status ?? "issued",
+    });
+    if (input.idempotencyKey?.trim()) {
+      const replayed = checkLocalIdempotency<{
+        invoice: Invoice;
+        items: InvoiceItem[];
+        customerOutstanding: number;
+        customerAdvance: number;
+      }>(ds, input.idempotencyKey.trim(), "invoice.create", payloadHash);
+      if (replayed) return replayed;
     }
 
     const lineInputs = input.items.map((item) => {
@@ -565,182 +665,71 @@ export async function createStandaloneInvoice(input: CreateStandaloneInvoiceInpu
       items: invItems,
       customerOutstanding: updatedCust.outstanding_balance,
       customerAdvance: updatedCust.advance_balance ?? 0,
+      idempotentReplay: false,
     };
-    if (input.idempotencyKey) ds.idempotencyKeys.set(input.idempotencyKey, res);
+    if (input.idempotencyKey?.trim()) {
+      saveLocalIdempotency(ds, input.idempotencyKey.trim(), "invoice.create", payloadHash, res);
+    }
     return res;
   }
 
-  // Supabase PostgreSQL path
+  if (!input.idempotencyKey?.trim()) {
+    throw new DhandlyError("Idempotency key is required for invoice creation.", "VALIDATION");
+  }
+
   const db = getAdmin();
-  if (input.idempotencyKey) {
-    const { data: existing } = await db
-      .from("idempotency_keys")
-      .select("response")
-      .eq("shop_id", input.shopId)
-      .eq("key", input.idempotencyKey)
-      .maybeSingle();
-    if (existing?.response) return existing.response;
-  }
-
-  const { data: prodRows } = await db.from("products").select("*").eq("shop_id", input.shopId);
-  const prodMap = new Map((prodRows || []).map((p) => [p.id, p]));
-
-  const lineInputs = input.items.map((item) => {
-    const prod = prodMap.get(item.productId);
-    if (!prod) throw new DhandlyError(`Product ${item.productId} not found.`, "NOT_FOUND");
-    if (input.status !== "draft" && Number(prod.stock_qty) < item.quantity) {
-      throw new DhandlyError(
-        `Insufficient stock for ${prod.name} (available: ${prod.stock_qty}, requested: ${item.quantity}).`,
-        "INSUFFICIENT_STOCK"
-      );
-    }
-    return {
-      productId: prod.id,
-      productName: prod.name,
-      unit: prod.unit,
-      quantity: item.quantity,
-      unitPrice: Number(prod.price),
-      discountPercent: item.discountPercent ?? Number(prod.default_discount ?? 0),
-      taxRate: item.taxRate ?? Number(prod.tax_rate ?? settings.default_tax_rate ?? 0),
-    };
+  const { data: rpcRes, error: rpcErr } = await db.rpc("create_standalone_invoice_tx", {
+    p_shop_id: input.shopId,
+    p_customer_id: input.customerId,
+    p_items: input.items,
+    p_invoice_discount_amount: input.invoiceDiscountAmount ?? 0,
+    p_invoice_discount_percent: input.invoiceDiscountPercent ?? 0,
+    p_additional_charges: input.additionalCharges ?? 0,
+    p_use_advance: input.useAdvance ?? false,
+    p_requested_advance_amount: input.requestedAdvanceAmount ?? null,
+    p_immediate_payment: input.immediatePayment ?? 0,
+    p_payment_method: input.paymentMethod ?? "cash",
+    p_invoice_date: invDate,
+    p_due_date: dueDate,
+    p_payment_terms: input.paymentTerms ?? null,
+    p_notes: input.notes ?? null,
+    p_status: input.status ?? "issued",
+    p_idempotency_key: input.idempotencyKey.trim(),
+    p_user_id: input.userId ?? null,
   });
-
-  const calc = calculateInvoice({
-    items: lineInputs,
-    invoiceDiscountAmount: input.invoiceDiscountAmount,
-    invoiceDiscountPercent: input.invoiceDiscountPercent,
-    additionalCharges: input.additionalCharges,
-    availableAdvance: customer.advance_balance ?? 0,
-    useAdvance: input.useAdvance,
-    requestedAdvanceAmount: input.requestedAdvanceAmount,
-    immediatePayment: input.immediatePayment,
-  });
-
-  const seq = settings.invoice_next_number ?? 1001;
-  const invoiceNumber = `${settings.invoice_prefix || "DHN"}-${seq}`;
-  await db
-    .from("business_settings")
-    .update({ invoice_next_number: seq + 1 })
-    .eq("shop_id", input.shopId);
-
-  const finalStatus = input.status === "draft" ? "draft" : calc.status;
-  const { data: inv, error: invErr } = await db
-    .from("invoices")
-    .insert({
-      shop_id: input.shopId,
-      customer_id: customer.id,
-      invoice_number: invoiceNumber,
-      status: finalStatus,
-      subtotal: calc.subtotal,
-      tax_amount: calc.taxAmount,
-      discount_amount: calc.discountAmount,
-      discount_percent: input.invoiceDiscountPercent ?? 0,
-      additional_charges: calc.additionalCharges,
-      advance_used: calc.advanceUsed,
-      total_amount: calc.grandTotal,
-      paid_amount: calc.paidAmount,
-      invoice_date: invDate,
-      due_date: dueDate,
-      payment_terms: input.paymentTerms || settings.default_payment_terms || "Due on receipt",
-      notes: input.notes || null,
-    })
-    .select("*")
-    .single();
-  if (invErr) throw new Error(invErr.message);
-
-  const itemInserts = calc.items.map((ci) => ({
-    shop_id: input.shopId,
-    invoice_id: inv.id,
-    product_id: ci.productId,
-    description: ci.productName,
-    unit: ci.unit,
-    quantity: ci.quantity,
-    unit_price: ci.unitPrice,
-    discount_percent: ci.discountPercent ?? 0,
-    discount_amount: ci.discountAmount,
-    tax_rate: ci.taxRate ?? 0,
-    tax_amount: ci.taxAmount,
-    line_total: ci.lineTotal,
-  }));
-  const { data: insertedItems } = await db.from("invoice_items").insert(itemInserts).select("*");
-
-  if (finalStatus !== "draft") {
-    for (const ci of calc.items) {
-      const prod = prodMap.get(ci.productId)!;
-      const nextStock = Number((Number(prod.stock_qty) - ci.quantity).toFixed(3));
-      await db.from("products").update({ stock_qty: nextStock, updated_at: now }).eq("id", prod.id).eq("shop_id", input.shopId);
-      await db.from("stock_movements").insert({
-        shop_id: input.shopId,
-        product_id: prod.id,
-        movement_type: "sale",
-        quantity_delta: -ci.quantity,
-        balance_after: nextStock,
-        reference_type: "invoice",
-        reference_id: inv.id,
-        notes: `Invoice ${invoiceNumber}`,
-      });
-    }
-
-    await db.from("customer_ledger_entries").insert({
-      shop_id: input.shopId,
-      customer_id: customer.id,
-      entry_date: now,
-      entry_type: "invoice_debit",
-      reference_type: "invoice",
-      reference_id: inv.id,
-      reference_number: invoiceNumber,
-      debit: calc.grandTotal,
-      credit: 0,
-      description: `Invoice ${invoiceNumber}`,
-      created_by: input.userId ?? null,
-    });
-
-    if (calc.paidAmount > 0) {
-      const { data: pay } = await db
-        .from("payments")
-        .insert({
-          shop_id: input.shopId,
-          customer_id: customer.id,
-          invoice_id: inv.id,
-          amount: calc.paidAmount,
-          method: input.paymentMethod || "cash",
-          reference: invoiceNumber,
-          notes: `Payment on invoice ${invoiceNumber}`,
-        })
-        .select("*")
-        .single();
-      await db.from("customer_ledger_entries").insert({
-        shop_id: input.shopId,
-        customer_id: customer.id,
-        entry_date: now,
-        entry_type: "payment_credit",
-        reference_type: "payment",
-        reference_id: pay?.id ?? null,
-        reference_number: invoiceNumber,
-        debit: 0,
-        credit: calc.paidAmount,
-        description: `Payment (${input.paymentMethod || "cash"}) for ${invoiceNumber}`,
-        created_by: input.userId ?? null,
-      });
-    }
+  if (rpcErr || !rpcRes) {
+    mapPhase3RpcError(rpcErr, "create_standalone_invoice_tx");
   }
-
-  const updatedCust = (await listCustomersWithAdvances(input.shopId)).find((c) => c.id === customer.id)!;
-  const res = {
-    invoice: inv,
-    items: insertedItems || [],
-    customerOutstanding: updatedCust.outstanding_balance,
-    customerAdvance: updatedCust.advance_balance ?? 0,
+  const parsed = rpcRes as {
+    invoice: Invoice;
+    items: InvoiceItem[];
+    customerOutstanding: number;
+    customerAdvance: number;
+    idempotentReplay?: boolean;
   };
-  if (input.idempotencyKey) {
-    await db.from("idempotency_keys").insert({
-      shop_id: input.shopId,
-      key: input.idempotencyKey,
-      operation: "invoice.create",
-      response: res,
-    });
-  }
-  return res;
+  return {
+    invoice: {
+      ...parsed.invoice,
+      subtotal: Number(parsed.invoice.subtotal),
+      tax_amount: Number(parsed.invoice.tax_amount),
+      discount_amount: Number(parsed.invoice.discount_amount),
+      additional_charges: Number(parsed.invoice.additional_charges ?? 0),
+      advance_used: Number(parsed.invoice.advance_used ?? 0),
+      total_amount: Number(parsed.invoice.total_amount),
+      paid_amount: Number(parsed.invoice.paid_amount),
+    },
+    items: (parsed.items || []).map((it) => ({
+      ...it,
+      quantity: Number(it.quantity),
+      unit_price: Number(it.unit_price),
+      discount_amount: Number(it.discount_amount ?? 0),
+      tax_amount: Number(it.tax_amount ?? 0),
+      line_total: Number(it.line_total),
+    })),
+    customerOutstanding: Number(parsed.customerOutstanding ?? 0),
+    customerAdvance: Number(parsed.customerAdvance ?? 0),
+    idempotentReplay: Boolean(parsed.idempotentReplay),
+  };
 }
 
 export async function getInvoiceDetail(shopId: string, invoiceId: string): Promise<{
@@ -1223,14 +1212,30 @@ export async function createProductReturn(input: {
 export async function adjustProductStock(
   shopId: string,
   productId: string,
-  input: { delta: number; reason: string; userId?: string }
-): Promise<Product> {
+  input: { delta: number; reason: string; userId?: string; idempotencyKey?: string }
+): Promise<Product & { idempotentReplay?: boolean }> {
   if (!input.reason.trim()) throw new DhandlyError("Reason is required for stock adjustment.", "VALIDATION");
   if (input.delta === 0) throw new DhandlyError("Adjustment delta cannot be zero.", "VALIDATION");
   const now = new Date().toISOString();
 
   if (shouldUseLocal()) {
     const ds = getOrCreateShopDataset(shopId);
+    const payloadHash = computePayloadHash({
+      shopId,
+      productId,
+      delta: Number(input.delta.toFixed(3)),
+      reason: input.reason.trim(),
+    });
+    if (input.idempotencyKey?.trim()) {
+      const replayed = checkLocalIdempotency<{ product: Product }>(
+        ds,
+        input.idempotencyKey.trim(),
+        "inventory.adjust",
+        payloadHash
+      );
+      if (replayed) return { ...replayed.product, idempotentReplay: true };
+    }
+
     const prod = ds.products.find((p) => p.id === productId);
     if (!prod) throw new DhandlyError("Product not found.", "NOT_FOUND");
     const nextStock = Number((prod.stock_qty + input.delta).toFixed(3));
@@ -1259,47 +1264,45 @@ export async function adjustProductStock(
       entityId: prod.id,
       summary: `Adjusted ${prod.name} by ${input.delta > 0 ? "+" : ""}${input.delta} (${input.reason})`,
     });
-    return prod;
+    if (input.idempotencyKey?.trim()) {
+      saveLocalIdempotency(ds, input.idempotencyKey.trim(), "inventory.adjust", payloadHash, {
+        product: prod,
+      });
+    }
+    return { ...prod, idempotentReplay: false };
   }
 
   const db = getAdmin();
-  const { data: prod } = await db
-    .from("products")
-    .select("*")
-    .eq("id", productId)
-    .eq("shop_id", shopId)
-    .maybeSingle();
-  if (!prod) throw new DhandlyError("Product not found.", "NOT_FOUND");
-  const nextStock = Number((Number(prod.stock_qty) + input.delta).toFixed(3));
-  if (nextStock < 0) {
-    throw new DhandlyError(`Insufficient stock for ${prod.name}. Current: ${prod.stock_qty}`, "INSUFFICIENT_STOCK");
+  const { data: rpcRes, error: rpcErr } = await db.rpc("adjust_stock_tx", {
+    p_shop_id: shopId,
+    p_product_id: productId,
+    p_delta: input.delta,
+    p_reason: input.reason.trim(),
+    p_user_id: input.userId ?? null,
+    p_idempotency_key: input.idempotencyKey?.trim() || null,
+  });
+  if (rpcErr || !rpcRes) {
+    mapPhase3RpcError(rpcErr, "adjust_stock_tx");
   }
-  const { data: updated, error } = await db
-    .from("products")
-    .update({ stock_qty: nextStock, updated_at: now })
-    .eq("id", productId)
-    .select("*")
-    .single();
-  if (error) throw new Error(error.message);
-
-  await db.from("stock_movements").insert({
-    shop_id: shopId,
-    product_id: productId,
-    movement_type: input.delta > 0 ? "purchase" : "adjustment",
-    quantity_delta: input.delta,
-    balance_after: nextStock,
-    reference_type: "manual_adjustment",
-    reference_id: productId,
-    notes: input.reason.trim(),
-  });
-  await logActivity(shopId, {
-    actorUserId: input.userId,
-    actionType: "inventory.adjust",
-    entityType: "product",
-    entityId: productId,
-    summary: `Adjusted ${prod.name} by ${input.delta > 0 ? "+" : ""}${input.delta} (${input.reason})`,
-  });
-  return updated;
+  const parsed = rpcRes as { product: Product; idempotentReplay?: boolean };
+  const product: Product & { idempotentReplay?: boolean } = {
+    ...parsed.product,
+    price: Number(parsed.product.price),
+    cost_price: Number(parsed.product.cost_price ?? 0),
+    stock_qty: Number(parsed.product.stock_qty),
+    low_stock_threshold: Number(parsed.product.low_stock_threshold),
+    idempotentReplay: Boolean(parsed.idempotentReplay),
+  };
+  if (!product.idempotentReplay) {
+    await logActivity(shopId, {
+      actorUserId: input.userId,
+      actionType: "inventory.adjust",
+      entityType: "product",
+      entityId: productId,
+      summary: `Adjusted ${product.name} by ${input.delta > 0 ? "+" : ""}${input.delta} (${input.reason})`,
+    });
+  }
+  return product;
 }
 
 // ------------------------------------------------------------------------------
@@ -1435,9 +1438,10 @@ export async function createPurchase(
     paidAmount?: number;
     paymentMethod?: string;
     notes?: string;
+    idempotencyKey?: string;
     items: Array<{ productId: string; quantity: number; unitCost: number }>;
   }
-): Promise<Purchase> {
+): Promise<Purchase & { idempotentReplay?: boolean }> {
   if (input.items.length === 0) throw new DhandlyError("Purchase must contain at least one item.", "VALIDATION");
   const now = new Date().toISOString();
   const purDate = input.purchaseDate || now.slice(0, 10);
@@ -1458,6 +1462,24 @@ export async function createPurchase(
 
   if (shouldUseLocal()) {
     const ds = getOrCreateShopDataset(shopId);
+    const payloadHash = computePayloadHash({
+      shopId,
+      supplierId: input.supplierId,
+      items: input.items,
+      taxAmount: Number((input.taxAmount ?? 0).toFixed(2)),
+      otherCharges: Number((input.otherCharges ?? 0).toFixed(2)),
+      paidAmount: Number((input.paidAmount ?? 0).toFixed(2)),
+    });
+    if (input.idempotencyKey?.trim()) {
+      const replayed = checkLocalIdempotency<Purchase>(
+        ds,
+        input.idempotencyKey.trim(),
+        "purchase.create",
+        payloadHash
+      );
+      if (replayed) return replayed;
+    }
+
     const sup = ds.suppliers.find((s) => s.id === input.supplierId);
     if (!sup) throw new DhandlyError("Supplier not found.", "NOT_FOUND");
     const purId = randomUUID();
@@ -1551,104 +1573,77 @@ export async function createPurchase(
         created_at: now,
       });
     }
-    return purchase;
+    if (input.idempotencyKey?.trim()) {
+      saveLocalIdempotency(ds, input.idempotencyKey.trim(), "purchase.create", payloadHash, purchase);
+    }
+    return { ...purchase, idempotentReplay: false };
+  }
+
+  if (!input.idempotencyKey?.trim()) {
+    throw new DhandlyError("Idempotency key is required for purchase creation.", "VALIDATION");
   }
 
   const db = getAdmin();
-  const { data: sup } = await db.from("suppliers").select("id, name").eq("id", input.supplierId).eq("shop_id", shopId).maybeSingle();
-  if (!sup) throw new DhandlyError("Supplier not found.", "NOT_FOUND");
-
-  const { data: purRow, error: pErr } = await db
-    .from("purchases")
-    .insert({
-      shop_id: shopId,
-      supplier_id: sup.id,
-      purchase_number: purchaseNumber,
-      supplier_invoice_ref: input.supplierInvoiceRef || null,
-      purchase_date: purDate,
-      subtotal: fromPaise(subtotalPaise),
-      tax_amount: fromPaise(taxPaise),
-      other_charges: fromPaise(otherPaise),
-      total_amount: totalAmount,
-      paid_amount: paidAmount,
-      status,
-      notes: input.notes || null,
-    })
-    .select("*")
-    .single();
-  if (pErr) throw new Error(pErr.message);
-
-  const itemInserts: Array<Record<string, unknown>> = [];
-  for (const it of input.items) {
-    const { data: prod } = await db.from("products").select("id, name, stock_qty").eq("id", it.productId).eq("shop_id", shopId).maybeSingle();
-    if (!prod) throw new DhandlyError("Product not found.", "NOT_FOUND");
-    const nextStock = Number((Number(prod.stock_qty) + it.quantity).toFixed(3));
-    await db.from("products").update({ stock_qty: nextStock, cost_price: it.unitCost, updated_at: now }).eq("id", prod.id);
-    await db.from("stock_movements").insert({
-      shop_id: shopId,
-      product_id: prod.id,
-      movement_type: "purchase",
-      quantity_delta: it.quantity,
-      balance_after: nextStock,
-      reference_type: "purchase",
-      reference_id: purRow.id,
-      notes: `Purchase ${purchaseNumber} from ${sup.name}`,
-    });
-    itemInserts.push({
-      shop_id: shopId,
-      purchase_id: purRow.id,
-      product_id: prod.id,
-      product_name: prod.name,
-      quantity: it.quantity,
-      unit_cost: it.unitCost,
-      line_total: fromPaise(Math.round(toPaise(it.unitCost) * it.quantity)),
-    });
-  }
-  const { data: insertedItems } = await db.from("purchase_items").insert(itemInserts).select("*");
-  await db.from("supplier_ledger_entries").insert({
-    shop_id: shopId,
-    supplier_id: sup.id,
-    entry_date: now,
-    entry_type: "purchase_credit",
-    reference_number: purchaseNumber,
-    debit: 0,
-    credit: totalAmount,
-    description: `Purchase ${purchaseNumber}`,
+  const { data: rpcRes, error: rpcErr } = await db.rpc("create_purchase_tx", {
+    p_shop_id: shopId,
+    p_supplier_id: input.supplierId,
+    p_items: input.items,
+    p_supplier_invoice_ref: input.supplierInvoiceRef ?? null,
+    p_purchase_date: purDate,
+    p_tax_amount: input.taxAmount ?? 0,
+    p_other_charges: input.otherCharges ?? 0,
+    p_paid_amount: input.paidAmount ?? 0,
+    p_payment_method: input.paymentMethod ?? "bank_transfer",
+    p_notes: input.notes ?? null,
+    p_idempotency_key: input.idempotencyKey.trim(),
   });
-
-  if (paidAmount > 0) {
-    await db.from("supplier_payments").insert({
-      shop_id: shopId,
-      supplier_id: sup.id,
-      purchase_id: purRow.id,
-      amount: paidAmount,
-      method: input.paymentMethod || "bank_transfer",
-      reference: purchaseNumber,
-      notes: `Paid on ${purchaseNumber}`,
-    });
-    await db.from("supplier_ledger_entries").insert({
-      shop_id: shopId,
-      supplier_id: sup.id,
-      entry_date: now,
-      entry_type: "payment_debit",
-      reference_number: purchaseNumber,
-      debit: paidAmount,
-      credit: 0,
-      description: `Payment on ${purchaseNumber}`,
-    });
+  if (rpcErr || !rpcRes) {
+    mapPhase3RpcError(rpcErr, "create_purchase_tx");
   }
-
-  return { ...purRow, supplier_name: sup.name, items: insertedItems || [] };
+  const parsed = rpcRes as Purchase & { idempotentReplay?: boolean };
+  return {
+    ...parsed,
+    subtotal: Number(parsed.subtotal),
+    tax_amount: Number(parsed.tax_amount),
+    other_charges: Number(parsed.other_charges),
+    total_amount: Number(parsed.total_amount),
+    paid_amount: Number(parsed.paid_amount),
+    idempotentReplay: Boolean(parsed.idempotentReplay),
+  };
 }
 
 export async function recordSupplierPayment(
   shopId: string,
-  input: { supplierId: string; amount: number; method?: string; reference?: string; notes?: string }
-): Promise<SupplierPayment> {
+  input: {
+    supplierId: string;
+    amount: number;
+    method?: string;
+    reference?: string;
+    notes?: string;
+    idempotencyKey?: string;
+  }
+): Promise<SupplierPayment & { idempotentReplay?: boolean }> {
   if (input.amount <= 0) throw new DhandlyError("Payment amount must be positive.", "VALIDATION");
   const now = new Date().toISOString();
   if (shouldUseLocal()) {
     const ds = getOrCreateShopDataset(shopId);
+    const payloadHash = computePayloadHash({
+      shopId,
+      supplierId: input.supplierId,
+      amount: Number(input.amount.toFixed(2)),
+      method: input.method || "bank_transfer",
+      reference: input.reference || null,
+    });
+    if (input.idempotencyKey?.trim()) {
+      const replayed = checkLocalIdempotency<{ payment: SupplierPayment }>(
+        ds,
+        input.idempotencyKey.trim(),
+        "supplier.payment",
+        payloadHash
+      );
+      if (replayed) return { ...replayed.payment, idempotentReplay: true };
+    }
+
     const sup = ds.suppliers.find((s) => s.id === input.supplierId);
     if (!sup) throw new DhandlyError("Supplier not found.", "NOT_FOUND");
     const pay: SupplierPayment = {
@@ -1677,34 +1672,37 @@ export async function recordSupplierPayment(
       description: `Supplier payment (${pay.method})`,
       created_at: now,
     });
-    return pay;
+    if (input.idempotencyKey?.trim()) {
+      saveLocalIdempotency(ds, input.idempotencyKey.trim(), "supplier.payment", payloadHash, {
+        payment: pay,
+      });
+    }
+    return { ...pay, idempotentReplay: false };
+  }
+
+  if (!input.idempotencyKey?.trim()) {
+    throw new DhandlyError("Idempotency key is required for supplier payment.", "VALIDATION");
   }
 
   const db = getAdmin();
-  const { data: pay, error } = await db
-    .from("supplier_payments")
-    .insert({
-      shop_id: shopId,
-      supplier_id: input.supplierId,
-      amount: input.amount,
-      method: input.method || "bank_transfer",
-      reference: input.reference || null,
-      notes: input.notes || null,
-    })
-    .select("*")
-    .single();
-  if (error) throw new Error(error.message);
-  await db.from("supplier_ledger_entries").insert({
-    shop_id: shopId,
-    supplier_id: input.supplierId,
-    entry_date: now,
-    entry_type: "payment_debit",
-    reference_number: input.reference || "SUP-PAY",
-    debit: input.amount,
-    credit: 0,
-    description: `Supplier payment (${input.method || "bank_transfer"})`,
+  const { data: rpcRes, error: rpcErr } = await db.rpc("record_supplier_payment_tx", {
+    p_shop_id: shopId,
+    p_supplier_id: input.supplierId,
+    p_amount: Number(input.amount.toFixed(2)),
+    p_method: input.method || "bank_transfer",
+    p_reference: input.reference ?? null,
+    p_notes: input.notes ?? null,
+    p_idempotency_key: input.idempotencyKey.trim(),
   });
-  return pay;
+  if (rpcErr || !rpcRes) {
+    mapPhase3RpcError(rpcErr, "record_supplier_payment_tx");
+  }
+  const parsed = rpcRes as { payment: SupplierPayment; idempotentReplay?: boolean };
+  return {
+    ...parsed.payment,
+    amount: Number(parsed.payment.amount),
+    idempotentReplay: Boolean(parsed.idempotentReplay),
+  };
 }
 
 // ------------------------------------------------------------------------------

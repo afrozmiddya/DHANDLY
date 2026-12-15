@@ -52,6 +52,7 @@ import type { ExecutedAction, Shop } from "@/lib/types";
 export interface ToolExecutionContext {
   shop: Shop;
   userId: string;
+  role?: "owner" | "manager" | "staff";
   conversationId?: string;
   messageId?: string;
   leaseToken?: string;
@@ -60,6 +61,22 @@ export interface ToolExecutionContext {
   operationCounters?: Record<string, number>;
   onMemorySaved?: () => void;
   onMemoryCorrected?: () => void;
+}
+
+function checkToolRole(
+  ctx: ToolExecutionContext,
+  toolName: string,
+  allowedRoles: Array<"owner" | "manager" | "staff">
+): ExecutedAction | null {
+  const role = ctx.role || "owner";
+  if (!allowedRoles.includes(role)) {
+    return {
+      tool: toolName,
+      status: "error",
+      summary: `Permission denied: ${toolName} requires ${allowedRoles.join(" or ")} role (current role: ${role}).`,
+    };
+  }
+  return null;
 }
 
 async function ensureActiveLease(ctx: ToolExecutionContext): Promise<void> {
@@ -229,7 +246,7 @@ export const OrderCorrectSchema = z.object({
   customerNameOrId: z.string().min(1),
   orderNumberOrId: z.string().optional(),
   productNameOrId: z.string().min(1),
-  newQuantity: z.number().positive(),
+  newQuantity: z.number().nonnegative().describe("Corrected quantity, or 0 to remove this item from a multi-item order"),
   reason: z.string().optional(),
   idempotencyKey: z.string().optional(),
 });
@@ -423,6 +440,8 @@ export async function execProductCreate(
   ctx: ToolExecutionContext,
   rawArgs: unknown
 ): Promise<ExecutedAction> {
+  const roleDeny = checkToolRole(ctx, "product.create", ["owner", "manager"]);
+  if (roleDeny) return roleDeny;
   const args = ProductCreateSchema.parse(rawArgs);
   const product = await createProduct(ctx.shop.id, args);
   await logActivity(ctx.shop.id, {
@@ -444,6 +463,8 @@ export async function execProductUpdate(
   ctx: ToolExecutionContext,
   rawArgs: unknown
 ): Promise<ExecutedAction> {
+  const roleDeny = checkToolRole(ctx, "product.update", ["owner", "manager"]);
+  if (roleDeny) return roleDeny;
   const args = ProductUpdateSchema.parse(rawArgs);
   const authCheck = validateProductUpdateAuthorization({ userMessage: ctx.userMessage });
   if (!authCheck.ok) {
@@ -779,6 +800,9 @@ export async function execOrderRepeat(
         customerId: customer.id,
         customerName: customer.name,
         previousOrderNumber: lastOrder.order_number,
+        additionalItems: args.additionalItems,
+        paymentAmount: args.paymentAmount,
+        paymentMethod: args.paymentMethod,
         items: draftItems,
         draftTotal,
         currentOutstanding: customer.outstanding_balance,
@@ -934,6 +958,8 @@ export async function execPaymentCorrect(
   ctx: ToolExecutionContext,
   rawArgs: unknown
 ): Promise<ExecutedAction> {
+  const roleDeny = checkToolRole(ctx, "payment.correct", ["owner", "manager"]);
+  if (roleDeny) return roleDeny;
   const args = PaymentCorrectSchema.parse(rawArgs);
   const { match: customer, ambiguous } = await resolveCustomer(ctx.shop.id, args.customerNameOrId);
   if (ambiguous.length > 1) {
@@ -968,49 +994,80 @@ export async function execPaymentCorrect(
     };
   }
 
-  const payments = (await listPayments(ctx.shop.id)).filter(
-    (p) => p.customer_id === customer.id && !p.is_reversal
+  const allCustPayments = (await listPayments(ctx.shop.id)).filter(
+    (p) => p.customer_id === customer.id
   );
-  let targetPayment = args.paymentId
-    ? payments.find((p) => p.id === args.paymentId)
+  const originalPayments = allCustPayments
+    .filter((p) => !p.is_reversal && !p.reversed_payment_id)
+    .map((orig) => {
+      const priorAdj = allCustPayments
+        .filter(
+          (adj) =>
+            adj.id !== orig.id &&
+            (adj.reversed_payment_id === orig.id || adj.reference === orig.id)
+        )
+        .reduce((s, adj) => s + (adj.is_reversal ? -adj.amount : adj.amount), 0);
+      const effectiveAmount = Number((orig.amount + priorAdj).toFixed(2));
+      return { orig, effectiveAmount };
+    });
+
+  let targetEntry = args.paymentId
+    ? originalPayments.find((entry) => entry.orig.id === args.paymentId)
     : undefined;
 
-  if (!targetPayment) {
-    if (payments.length === 0) {
+  if (!targetEntry) {
+    if (originalPayments.length === 0) {
       return {
         tool: "payment.correct",
         status: "error",
         summary: `No recorded payments found for ${customer.name} to correct.`,
       };
     }
-    if (payments.length > 1) {
-      // If the user mentioned the old amount in their message, try to disambiguate uniquely
+    const activeEntries = originalPayments.filter((e) => e.effectiveAmount > 0);
+    const pool = activeEntries.length > 0 ? activeEntries : originalPayments;
+    if (pool.length > 1) {
+      // If the user mentioned the old/effective amount in their message, try to disambiguate uniquely
       const msg = ctx.userMessage || "";
-      const matchingByOld = payments.filter((p) =>
-        new RegExp(`\\b${Math.round(p.amount)}\\b`).test(msg.replace(/,/g, ""))
+      const matchingByOld = pool.filter(
+        (e) =>
+          new RegExp(`\\b${Math.round(e.effectiveAmount)}\\b`).test(msg.replace(/,/g, "")) ||
+          new RegExp(`\\b${Math.round(e.orig.amount)}\\b`).test(msg.replace(/,/g, ""))
       );
       if (matchingByOld.length === 1) {
-        targetPayment = matchingByOld[0];
+        targetEntry = matchingByOld[0];
       } else {
         return {
           tool: "payment.correct",
           status: "needs_clarification",
-          summary: `${customer.name} has ${payments.length} payments (${payments.slice(0, 5).map((p) => `₹${p.amount} (${p.method})`).join(", ")}). Which payment should be corrected to ₹${args.newAmount}?`,
-          data: { candidates: payments.slice(0, 5) },
+          summary: `${customer.name} has ${pool.length} payments (${pool
+            .slice(0, 5)
+            .map((e) =>
+              e.effectiveAmount !== e.orig.amount
+                ? `₹${e.effectiveAmount} net of ₹${e.orig.amount} (${e.orig.method})`
+                : `₹${e.effectiveAmount} (${e.orig.method})`
+            )
+            .join(", ")}). Which payment should be corrected to ₹${args.newAmount}?`,
+          data: {
+            candidates: pool.slice(0, 5).map((e) => ({
+              ...e.orig,
+              effective_amount: e.effectiveAmount,
+            })),
+          },
         };
       }
     } else {
-      targetPayment = payments[0];
+      targetEntry = pool[0];
     }
   }
 
-  if (!targetPayment) {
+  if (!targetEntry) {
     return {
       tool: "payment.correct",
       status: "error",
       summary: `Target payment not found for ${customer.name}.`,
     };
   }
+  const targetPayment = targetEntry.orig;
 
   try {
     await ensureActiveLease(ctx);
@@ -1137,11 +1194,18 @@ export async function execReportDailyDeliveries(ctx: ToolExecutionContext): Prom
 
 export async function execReportDailyCollections(ctx: ToolExecutionContext): Promise<ExecutedAction> {
   const summary = await getDashboardSummary(ctx.shop.id);
+  const collectionsTotal = Number(
+    summary.todaysCollections.reduce((sum, item) => sum + item.outstandingBalance, 0).toFixed(2)
+  );
   return {
     tool: "report.daily_collections",
     status: "success",
-    summary: `${summary.todaysCollections.length} customer(s) on today's collection list totaling ₹${summary.kpis.totalOutstanding}.`,
-    data: { collections: summary.todaysCollections, totalOutstanding: summary.kpis.totalOutstanding },
+    summary: `${summary.todaysCollections.length} customer(s) on today's collection list totaling ₹${collectionsTotal}.`,
+    data: {
+      collections: summary.todaysCollections,
+      totalCollectable: collectionsTotal,
+      totalOutstanding: collectionsTotal,
+    },
   };
 }
 
@@ -1392,6 +1456,14 @@ export async function execOrderCorrect(
     };
   }
 
+  if (args.newQuantity === 0 && targetOrder && (targetOrder.items || []).length <= 1) {
+    return {
+      tool: "order.correct",
+      status: "needs_clarification",
+      summary: `${targetOrder.order_number} only contains ${prodRes.match.name}. To remove the only item, please confirm cancelling ${targetOrder.order_number} instead.`,
+    };
+  }
+
   try {
     await ensureActiveLease(ctx);
     const corrIdemKey = deriveMessageScopedKey(ctx, "order.correct", args.idempotencyKey);
@@ -1417,14 +1489,18 @@ export async function execOrderCorrect(
         actionType: "order.correct",
         entityType: "order",
         entityId: result.orderId,
-        summary: `Corrected ${result.orderNumber} (${result.productName}: ${result.oldQuantity} -> ${result.newQuantity}). New total ₹${result.newTotal}, customer outstanding ₹${result.customerOutstanding}.`,
+        summary: result.removed
+          ? `Removed ${result.productName} (${result.oldQuantity}) from ${result.orderNumber}. New total ₹${result.newTotal}, customer outstanding ₹${result.customerOutstanding}.`
+          : `Corrected ${result.orderNumber} (${result.productName}: ${result.oldQuantity} -> ${result.newQuantity}). New total ₹${result.newTotal}, customer outstanding ₹${result.customerOutstanding}.`,
       });
     }
 
     return {
       tool: "order.correct",
       status: "success",
-      summary: `Corrected ${result.orderNumber} for ${customer.name}: ${result.productName} ${result.oldQuantity} → ${result.newQuantity}. Total updated from ₹${result.oldTotal} to ₹${result.newTotal}. Stock adjusted by ${result.stockDelta >= 0 ? `+${result.stockDelta}` : result.stockDelta}. Customer outstanding: ₹${result.customerOutstanding}.`,
+      summary: result.removed
+        ? `Removed ${result.productName} (${result.oldQuantity}) from ${result.orderNumber} for ${customer.name}. Total updated from ₹${result.oldTotal} to ₹${result.newTotal}. Stock restored by +${result.stockDelta}. Customer outstanding: ₹${result.customerOutstanding}.`
+        : `Corrected ${result.orderNumber} for ${customer.name}: ${result.productName} ${result.oldQuantity} → ${result.newQuantity}. Total updated from ₹${result.oldTotal} to ₹${result.newTotal}. Stock adjusted by ${result.stockDelta >= 0 ? `+${result.stockDelta}` : result.stockDelta}. Customer outstanding: ₹${result.customerOutstanding}.`,
       data: result as unknown as Record<string, unknown>,
     };
   } catch (err) {
@@ -1584,6 +1660,8 @@ export async function execInvoiceCancel(
   ctx: ToolExecutionContext,
   rawArgs: unknown
 ): Promise<ExecutedAction> {
+  const roleDeny = checkToolRole(ctx, "invoice.cancel", ["owner", "manager"]);
+  if (roleDeny) return roleDeny;
   const args = InvoiceCancelSchema.parse(rawArgs);
   const allCustomers = await listCustomers(ctx.shop.id);
   let customer: (typeof allCustomers)[number] | null = null;

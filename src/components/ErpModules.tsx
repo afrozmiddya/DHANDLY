@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   Download,
@@ -395,6 +395,7 @@ export function ProInvoicesModule({
   const [useAdvance, setUseAdvance] = useState(true);
   const [immediatePayment, setImmediatePayment] = useState("0");
   const [submitting, setSubmitting] = useState(false);
+  const invoiceIdemKeyRef = useRef<string>(crypto.randomUUID());
 
   async function load() {
     const [iRes, cRes, pRes] = await Promise.all([
@@ -437,11 +438,12 @@ export function ProInvoicesModule({
           additionalCharges: Number(addCharges || 0),
           useAdvance,
           immediatePayment: Number(immediatePayment || 0),
-          idempotencyKey: `ui-inv-${customerId}-${Date.now()}`,
+          idempotencyKey: invoiceIdemKeyRef.current,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to create invoice");
+      invoiceIdemKeyRef.current = crypto.randomUUID();
       onNotify(`Invoice ${data.invoice.invoice_number} created (₹${data.invoice.total_amount})`, "success");
       setShowCreate(false);
       await load();
@@ -737,6 +739,7 @@ export function ReturnsModule({
   const [settlementType, setSettlementType] = useState<"advance" | "cash" | "upi">("advance");
   const [restoreStock, setRestoreStock] = useState(true);
   const [reason, setReason] = useState("");
+  const returnIdemKeyRef = useRef<string>(crypto.randomUUID());
 
   async function load() {
     const [rRes, iRes, pRes] = await Promise.all([
@@ -773,11 +776,12 @@ export function ReturnsModule({
         settlementType,
         restoreStock,
         reason,
-        idempotencyKey: `ui-ret-${invoiceId}-${Date.now()}`,
+        idempotencyKey: returnIdemKeyRef.current,
       }),
     });
     const data = await res.json();
     if (res.ok) {
+      returnIdemKeyRef.current = crypto.randomUUID();
       onNotify(`Return ${data.returnRecord.return_number} processed (₹${data.returnRecord.total_amount})`, "success");
       setReason("");
       await load();
@@ -871,6 +875,7 @@ export function SuppliersPurchasesModule({
   const [qty, setQty] = useState("10");
   const [unitCost, setUnitCost] = useState("60");
   const [paidAmount, setPaidAmount] = useState("0");
+  const purchaseIdemKeyRef = useRef<string>(crypto.randomUUID());
 
   async function load() {
     const [sRes, puRes, prRes] = await Promise.all([
@@ -920,10 +925,12 @@ export function SuppliersPurchasesModule({
         supplierId,
         paidAmount: Number(paidAmount || 0),
         items: [{ productId, quantity: Number(qty), unitCost: Number(unitCost) }],
+        idempotencyKey: purchaseIdemKeyRef.current,
       }),
     });
     const data = await res.json();
     if (res.ok) {
+      purchaseIdemKeyRef.current = crypto.randomUUID();
       onNotify(`Purchase ${data.purchase.purchase_number} received & stock updated`, "success");
       await load();
       onRefresh();

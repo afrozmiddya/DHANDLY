@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireShopContext } from "@/lib/auth/context";
+import { requireShopContext, requireShopRole } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
 import { logActivity } from "@/lib/db/repository";
 import {
@@ -8,11 +8,12 @@ import {
   setCustomerOpeningBalance,
   updateCustomerDetails,
 } from "@/lib/db/erp-repository";
+import { enforceApiRateLimit } from "@/lib/rate-limit";
 
 const UpdateCustomerSchema = z.object({
-  name: z.string().min(1).optional(),
+  name: z.string().trim().min(1).optional(),
   phone: z.string().nullable().optional(),
-  email: z.string().nullable().optional(),
+  email: z.string().trim().email().nullable().optional(),
   address: z.string().nullable().optional(),
   shipping_address: z.string().nullable().optional(),
   business_name: z.string().nullable().optional(),
@@ -26,6 +27,7 @@ const UpdateCustomerSchema = z.object({
 const OpeningBalanceSchema = z.object({
   type: z.enum(["none", "due", "advance"]),
   amount: z.number().finite().nonnegative(),
+  idempotencyKey: z.string().min(1).optional(),
 });
 
 export async function GET(
@@ -48,6 +50,9 @@ export async function PATCH(
 ) {
   try {
     const ctx = await requireShopContext();
+    const limited = enforceApiRateLimit("mutation", ctx.shop.id, ctx.userId);
+    if (limited) return limited;
+
     const { id } = await context.params;
     const body = UpdateCustomerSchema.parse(await req.json());
     const customer = await updateCustomerDetails(ctx.shop.id, id, body);
@@ -70,20 +75,30 @@ export async function POST(
 ) {
   try {
     const ctx = await requireShopContext();
+    requireShopRole(ctx, ["owner", "manager"]);
+    const limited = enforceApiRateLimit("mutation", ctx.shop.id, ctx.userId);
+    if (limited) return limited;
+
     const { id } = await context.params;
     const body = OpeningBalanceSchema.parse(await req.json());
+    const idempotencyKey =
+      body.idempotencyKey?.trim() || req.headers.get("x-idempotency-key")?.trim() || undefined;
     const result = await setCustomerOpeningBalance(ctx.shop.id, id, {
-      ...body,
+      type: body.type,
+      amount: body.amount,
       userId: ctx.userId,
+      idempotencyKey,
     });
-    await logActivity(ctx.shop.id, {
-      actorUserId: ctx.userId,
-      actionType: "customer.opening_balance",
-      entityType: "customer",
-      entityId: id,
-      summary: `Initialized opening balance (${body.type}: ₹${body.amount}) for ${result.customer.name}`,
-    });
-    return NextResponse.json(result, { status: 201 });
+    if (!result.idempotentReplay) {
+      await logActivity(ctx.shop.id, {
+        actorUserId: ctx.userId,
+        actionType: "customer.opening_balance",
+        entityType: "customer",
+        entityId: id,
+        summary: `Initialized opening balance (${body.type}: ₹${body.amount}) for ${result.customer.name}`,
+      });
+    }
+    return NextResponse.json(result, { status: result.idempotentReplay ? 200 : 201 });
   } catch (err) {
     return handleApiError(err);
   }

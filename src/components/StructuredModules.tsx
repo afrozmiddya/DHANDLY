@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -577,6 +577,7 @@ export function PaymentsModule({
   const [amount, setAmount] = useState("");
   const [method, setMethod] = useState<"cash" | "upi" | "bank_transfer" | "card" | "other">("cash");
   const [submitting, setSubmitting] = useState(false);
+  const paymentIdemKeyRef = useRef<string>(crypto.randomUUID());
 
   async function load() {
     const [pRes, cRes] = await Promise.all([fetch("/api/payments"), fetch("/api/customers")]);
@@ -605,11 +606,12 @@ export function PaymentsModule({
           customerId,
           amount: Number(amount),
           method,
-          idempotencyKey: `ui-pay-${customerId}-${Date.now()}`,
+          idempotencyKey: paymentIdemKeyRef.current,
         }),
       });
       const data = await res.json();
       if (res.ok) {
+        paymentIdemKeyRef.current = crypto.randomUUID();
         setAmount("");
         onNotify(
           `Recorded ₹${data.result.payment.amount}. Remaining due: ₹${data.result.customerOutstanding}`,

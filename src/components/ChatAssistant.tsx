@@ -141,9 +141,29 @@ export function ChatAssistant({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ message: trimmed, conversationId, messageId }),
       });
-      const data = (await res.json()) as ChatTurnResponse & { error?: string };
+      const data = (await res.json()) as ChatTurnResponse & { error?: string; code?: string };
 
       if (!res.ok) {
+        const isConflictOrAlreadyMutated =
+          res.status === 409 ||
+          data.code === "CONFLICT" ||
+          Boolean(data.error?.includes("already recorded a financial mutation"));
+        if (isConflictOrAlreadyMutated) {
+          setMessages((prev) => [
+            ...prev.filter((m) => m.retrySubmission?.messageId !== messageId),
+            {
+              id: `err-${messageId}`,
+              role: "assistant",
+              content:
+                data.error ||
+                "A financial mutation was already recorded for this message. Refreshing your ledger and chat history.",
+            },
+          ]);
+          onDataChanged();
+          if (conversationId) loadConversation(conversationId);
+          onNotify(data.error || "Refreshing ledger state", "error");
+          return;
+        }
         throw new Error(data.error || "Failed to process request");
       }
 
@@ -197,6 +217,9 @@ export function ChatAssistant({
       const payload = pending.payload as {
         customerName?: string;
         customerId?: string;
+        additionalItems?: Array<{ productNameOrId: string; quantity: number }>;
+        paymentAmount?: number;
+        paymentMethod?: "cash" | "upi" | "bank_transfer" | "card" | "other";
         items?: Array<{ productId: string; quantity: number }>;
       };
       const idemKey = `repeat-confirm-${pending.token}`;
@@ -208,7 +231,9 @@ export function ChatAssistant({
           conversationId,
           confirmRepeatOrder: {
             customerNameOrId: payload.customerId || payload.customerName || "",
-            additionalItems: [],
+            additionalItems: Array.isArray(payload.additionalItems) ? payload.additionalItems : [],
+            paymentAmount: typeof payload.paymentAmount === "number" ? payload.paymentAmount : 0,
+            paymentMethod: payload.paymentMethod || "cash",
             confirmationToken: pending.token,
             idempotencyKey: idemKey,
           },

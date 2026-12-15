@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireShopContext } from "@/lib/auth/context";
+import { requireShopContext, requireShopRole } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
 import { cancelInvoice, getInvoiceDetail } from "@/lib/db/erp-repository";
 import { logActivity } from "@/lib/db/repository";
+import { enforceApiRateLimit } from "@/lib/rate-limit";
 
 const CancelInvoiceSchema = z.object({
   reason: z.string().min(1).max(300),
@@ -30,6 +31,10 @@ export async function POST(
 ) {
   try {
     const ctx = await requireShopContext();
+    requireShopRole(ctx, ["owner", "manager"]);
+    const limited = enforceApiRateLimit("mutation", ctx.shop.id, ctx.userId);
+    if (limited) return limited;
+
     const { id } = await context.params;
     const body = CancelInvoiceSchema.parse(await req.json());
     const idempotencyKey =

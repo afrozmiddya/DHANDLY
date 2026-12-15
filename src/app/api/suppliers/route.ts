@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireShopContext } from "@/lib/auth/context";
+import { requireShopContext, requireShopRole } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
 import { createSupplier, listSuppliers, recordSupplierPayment } from "@/lib/db/erp-repository";
-import { logActivity } from "@/lib/db/repository";
+import { DhandlyError, logActivity } from "@/lib/db/repository";
+import { enforceApiRateLimit } from "@/lib/rate-limit";
 
 const CreateSupplierSchema = z.object({
   action: z.enum(["create", "payment"]).default("create"),
@@ -17,6 +18,7 @@ const CreateSupplierSchema = z.object({
   amount: z.number().finite().positive().optional(),
   method: z.string().optional(),
   reference: z.string().optional(),
+  idempotencyKey: z.string().min(1).optional(),
 });
 
 export async function GET() {
@@ -32,11 +34,20 @@ export async function GET() {
 export async function POST(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
+    requireShopRole(ctx, ["owner", "manager"]);
+    const limited = enforceApiRateLimit("mutation", ctx.shop.id, ctx.userId);
+    if (limited) return limited;
+
     const body = CreateSupplierSchema.parse(await req.json());
 
     if (body.action === "payment") {
       if (!body.supplierId || !body.amount) {
         return NextResponse.json({ error: "supplierId and amount are required" }, { status: 400 });
+      }
+      const idempotencyKey =
+        body.idempotencyKey?.trim() || req.headers.get("x-idempotency-key")?.trim() || "";
+      if (!idempotencyKey) {
+        throw new DhandlyError("idempotencyKey is required for supplier payment", "VALIDATION");
       }
       const payment = await recordSupplierPayment(ctx.shop.id, {
         supplierId: body.supplierId,
@@ -44,15 +55,21 @@ export async function POST(req: NextRequest) {
         method: body.method,
         reference: body.reference,
         notes: body.notes,
+        idempotencyKey,
       });
-      await logActivity(ctx.shop.id, {
-        actorUserId: ctx.userId,
-        actionType: "supplier.payment",
-        entityType: "supplier_payment",
-        entityId: payment.id,
-        summary: `Paid ₹${payment.amount} to supplier`,
-      });
-      return NextResponse.json({ payment }, { status: 201 });
+      if (!payment.idempotentReplay) {
+        await logActivity(ctx.shop.id, {
+          actorUserId: ctx.userId,
+          actionType: "supplier.payment",
+          entityType: "supplier_payment",
+          entityId: payment.id,
+          summary: `Paid ₹${payment.amount} to supplier`,
+        });
+      }
+      return NextResponse.json(
+        { payment, idempotentReplay: Boolean(payment.idempotentReplay) },
+        { status: payment.idempotentReplay ? 200 : 201 }
+      );
     }
 
     if (!body.name?.trim()) {

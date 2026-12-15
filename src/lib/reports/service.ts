@@ -105,15 +105,14 @@ export async function getDashboardSummary(shopId: string) {
 
   const todaysPaymentsReceived = Number(
     payments
-      .filter((p) => p.paid_at.slice(0, 10) === today && !p.is_reversal)
-      .reduce((sum, p) => sum + p.amount, 0)
+      .filter((p) => p.paid_at.slice(0, 10) === today)
+      .reduce((sum, p) => sum + (p.is_reversal ? -Number(p.amount) : Number(p.amount)), 0)
       .toFixed(2)
   );
 
   const totalPaymentsReceived = Number(
     payments
-      .filter((p) => !p.is_reversal)
-      .reduce((sum, p) => sum + p.amount, 0)
+      .reduce((sum, p) => sum + (p.is_reversal ? -Number(p.amount) : Number(p.amount)), 0)
       .toFixed(2)
   );
 
