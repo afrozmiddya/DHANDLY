@@ -27,6 +27,7 @@ import {
   execCustomerUpdate,
   execExpenseCreate,
   execInventoryGet,
+  execInvoiceCancel,
   execInvoicePdfLink,
   execOrderCorrect,
   execOrderCreate,
@@ -43,6 +44,7 @@ import {
   execReturnCreate,
   execSupplierDuesGet,
   ExpenseCreateSchema,
+  InvoiceCancelSchema,
   OrderCorrectSchema,
   OrderCreateSchema,
   OrderRepeatSchema,
@@ -334,6 +336,20 @@ const GEMINI_FUNCTION_DECLARATIONS = [
       required: ["customerNameOrId", "productNameOrId", "quantity"],
     },
   },
+  {
+    name: "invoice_cancel",
+    description:
+      "Atomically cancel an invoice/order, restoring product stock, reversing the customer ledger debit, and preserving audit history.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        customerNameOrId: { type: "STRING" },
+        invoiceNumberOrId: { type: "STRING" },
+        orderNumberOrId: { type: "STRING" },
+        reason: { type: "STRING" },
+      },
+    },
+  },
 ];
 
 async function executeNamedTool(
@@ -388,6 +404,8 @@ async function executeNamedTool(
       return execOrderCorrect(ctx, args);
     case "return_create":
       return execReturnCreate(ctx, args);
+    case "invoice_cancel":
+      return execInvoiceCancel(ctx, args);
     default:
       return { tool: name, status: "error", summary: `Unknown tool: ${name}` };
   }
@@ -780,6 +798,12 @@ export async function runBusinessAssistantTurn(params: {
           description: "Atomically record a customer product return against an invoice, restoring stock and crediting the customer.",
           parameters: ReturnCreateSchema,
           execute: async (args) => runTool(() => execReturnCreate(toolCtx, args)),
+        }),
+        invoice_cancel: tool({
+          description:
+            "Atomically cancel an invoice/order, restoring product stock, reversing the customer ledger debit, and preserving audit history.",
+          parameters: InvoiceCancelSchema,
+          execute: async (args) => runTool(() => execInvoiceCancel(toolCtx, args)),
         }),
       },
     });
