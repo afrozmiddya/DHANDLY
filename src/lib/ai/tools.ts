@@ -18,6 +18,7 @@ import {
   updateProduct,
 } from "@/lib/db/repository";
 import {
+  cancelInvoice,
   createProductReturn,
   getInvoiceDetail,
   listCustomerLedger,
@@ -26,6 +27,7 @@ import {
   updateCustomerDetails,
 } from "@/lib/db/erp-repository";
 import {
+  validateCancelAuthorization,
   validateCustomerUpdateAuthorization,
   validateOrderAuthorization,
   validateOrderCorrectionAuthorization,
@@ -65,7 +67,14 @@ async function ensureActiveLease(ctx: ToolExecutionContext): Promise<void> {
 
 function deriveMessageScopedKey(
   ctx: ToolExecutionContext,
-  operation: "order.create" | "order.repeat" | "payment.record" | "order.correct" | "return.create" | "expense.create",
+  operation:
+    | "order.create"
+    | "order.repeat"
+    | "payment.record"
+    | "order.correct"
+    | "return.create"
+    | "expense.create"
+    | "invoice.cancel",
   explicitKey?: string
 ): string | null {
   if (explicitKey && explicitKey.trim()) return explicitKey.trim();
@@ -84,7 +93,9 @@ function deriveMessageScopedKey(
             ? "cor"
             : operation === "expense.create"
               ? "exp"
-              : "ret";
+              : operation === "invoice.cancel"
+                ? "can"
+                : "ret";
   const digest = createHash("sha256")
     .update(`${ctx.shop.id}|${ctx.messageId}|${operation}|${seq}`)
     .digest("hex")
@@ -1359,6 +1370,200 @@ export async function execReturnCreate(
   } catch (err) {
     if (err instanceof DhandlyError) {
       return { tool: "return.create", status: "error", summary: err.message };
+    }
+    throw err;
+  }
+}
+
+export const InvoiceCancelSchema = z.object({
+  customerNameOrId: z.string().optional(),
+  invoiceNumberOrId: z.string().optional(),
+  orderNumberOrId: z.string().optional(),
+  reason: z.string().trim().min(1).default("Cancelled by owner"),
+  idempotencyKey: z.string().optional(),
+});
+
+export async function execInvoiceCancel(
+  ctx: ToolExecutionContext,
+  rawArgs: unknown
+): Promise<ExecutedAction> {
+  const args = InvoiceCancelSchema.parse(rawArgs);
+  const allCustomers = await listCustomers(ctx.shop.id);
+  let customer: (typeof allCustomers)[number] | null = null;
+
+  if (args.customerNameOrId?.trim()) {
+    const resolved = await resolveCustomer(ctx.shop.id, args.customerNameOrId);
+    if (resolved.ambiguous.length > 1) {
+      return {
+        tool: "invoice.cancel",
+        status: "needs_clarification",
+        summary: `Multiple customers match "${args.customerNameOrId}": ${resolved.ambiguous.map((c) => c.name).join(", ")}. Which customer's invoice should be cancelled?`,
+        data: { candidates: resolved.ambiguous },
+      };
+    }
+    if (!resolved.match) {
+      return {
+        tool: "invoice.cancel",
+        status: "error",
+        summary: `Customer "${args.customerNameOrId}" was not found in your shop.`,
+      };
+    }
+    customer = resolved.match;
+  }
+
+  const allInvoices = await listInvoices(ctx.shop.id);
+  const allOrders = await listOrders(ctx.shop.id);
+  let targetInv: (typeof allInvoices)[number] | undefined;
+  let matchedOrderNumber: string | undefined;
+
+  if (args.invoiceNumberOrId?.trim()) {
+    const ref = args.invoiceNumberOrId.trim().toLowerCase();
+    targetInv = allInvoices.find(
+      (i) => i.id.toLowerCase() === ref || i.invoice_number.toLowerCase() === ref
+    );
+    if (!targetInv) {
+      return {
+        tool: "invoice.cancel",
+        status: "error",
+        summary: `Invoice "${args.invoiceNumberOrId}" was not found in your shop.`,
+      };
+    }
+    if (customer && targetInv.customer_id !== customer.id) {
+      return {
+        tool: "invoice.cancel",
+        status: "error",
+        summary: `Invoice ${targetInv.invoice_number} does not belong to ${customer.name}.`,
+      };
+    }
+    if (!customer) {
+      customer = allCustomers.find((c) => c.id === targetInv!.customer_id) || null;
+    }
+  } else if (args.orderNumberOrId?.trim()) {
+    const ref = args.orderNumberOrId.trim().toLowerCase();
+    const ord = allOrders.find(
+      (o) => o.id.toLowerCase() === ref || o.order_number.toLowerCase() === ref
+    );
+    if (!ord) {
+      return {
+        tool: "invoice.cancel",
+        status: "error",
+        summary: `Order "${args.orderNumberOrId}" was not found in your shop.`,
+      };
+    }
+    if (customer && ord.customer_id !== customer.id) {
+      return {
+        tool: "invoice.cancel",
+        status: "error",
+        summary: `Order ${ord.order_number} does not belong to ${customer.name}.`,
+      };
+    }
+    matchedOrderNumber = ord.order_number;
+    targetInv = allInvoices.find((i) => i.order_id === ord.id);
+    if (!targetInv) {
+      return {
+        tool: "invoice.cancel",
+        status: "error",
+        summary: `No invoice found linked to order ${ord.order_number}.`,
+      };
+    }
+    if (!customer) {
+      customer = allCustomers.find((c) => c.id === ord.customer_id) || null;
+    }
+  } else if (customer) {
+    const custInvoices = allInvoices.filter((i) => i.customer_id === customer!.id);
+    const active = custInvoices.filter((i) => i.status !== "cancelled" && i.status !== "void");
+    if (active.length === 0) {
+      if (custInvoices.length > 0) {
+        return {
+          tool: "invoice.cancel",
+          status: "error",
+          summary: `All invoices for ${customer.name} are already cancelled.`,
+        };
+      }
+      return {
+        tool: "invoice.cancel",
+        status: "error",
+        summary: `No active invoice found for ${customer.name} to cancel.`,
+      };
+    }
+    if (active.length > 1) {
+      return {
+        tool: "invoice.cancel",
+        status: "needs_clarification",
+        summary: `${customer.name} has ${active.length} active invoices (${active.slice(0, 5).map((i) => `${i.invoice_number} ₹${i.total_amount}`).join(", ")}). Which invoice number would you like to cancel?`,
+        data: { candidates: active.slice(0, 5) },
+      };
+    }
+    targetInv = active[0];
+  } else {
+    return {
+      tool: "invoice.cancel",
+      status: "needs_clarification",
+      summary: "Please specify the invoice number, order number, or customer name to cancel.",
+    };
+  }
+
+  if (targetInv.status === "cancelled" || targetInv.status === "void") {
+    return {
+      tool: "invoice.cancel",
+      status: "error",
+      summary: `Invoice ${targetInv.invoice_number} is already cancelled.`,
+    };
+  }
+
+  const authCheck = validateCancelAuthorization({
+    userMessage: ctx.userMessage,
+    customer,
+    allCustomers,
+    invoiceNumber: targetInv.invoice_number,
+    orderNumber: matchedOrderNumber,
+  });
+  if (!authCheck.ok) {
+    return {
+      tool: "invoice.cancel",
+      status: "needs_clarification",
+      summary: authCheck.reason || "Cancellation requires explicit invoice or customer confirmation.",
+    };
+  }
+
+  try {
+    await ensureActiveLease(ctx);
+    const cancelIdemKey = deriveMessageScopedKey(ctx, "invoice.cancel", args.idempotencyKey);
+    if (!cancelIdemKey) {
+      return {
+        tool: "invoice.cancel",
+        status: "error",
+        summary: "A persistent messageId or explicit idempotencyKey is required for atomic cancellation.",
+      };
+    }
+
+    const cancelled = await cancelInvoice(
+      ctx.shop.id,
+      targetInv.id,
+      args.reason,
+      ctx.userId,
+      cancelIdemKey
+    );
+
+    if (!cancelled.idempotentReplay) {
+      await logActivity(ctx.shop.id, {
+        actorUserId: ctx.userId,
+        actionType: "invoice.cancel",
+        entityType: "invoice",
+        entityId: cancelled.id,
+        summary: `Cancelled invoice ${cancelled.invoice_number}: ${args.reason}`,
+      });
+    }
+
+    return {
+      tool: "invoice.cancel",
+      status: "success",
+      summary: `Cancelled invoice ${cancelled.invoice_number} (₹${cancelled.total_amount}). Stock and customer ledger have been reversed.`,
+      data: { invoice: cancelled, idempotentReplay: Boolean(cancelled.idempotentReplay) },
+    };
+  } catch (err) {
+    if (err instanceof DhandlyError) {
+      return { tool: "invoice.cancel", status: "error", summary: err.message };
     }
     throw err;
   }
