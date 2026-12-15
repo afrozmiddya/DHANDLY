@@ -176,7 +176,7 @@ describe("DHANDLY Wholesale ERP Upgrade — Financial & Isolation Suite", () => 
     const ds = getOrCreateShopDataset(DEMO_SHOP_ID);
     expect(ds.products.find((p) => p.id === prod.id)?.stock_qty).toBe(15);
 
-    await cancelInvoice(DEMO_SHOP_ID, inv.invoice.id, "Customer cancelled order");
+    await cancelInvoice(DEMO_SHOP_ID, inv.invoice.id, "Customer cancelled order", undefined, "erp-test-cancel-1");
     expect(ds.products.find((p) => p.id === prod.id)?.stock_qty).toBe(20);
 
     await adjustProductStock(DEMO_SHOP_ID, prod.id, { delta: 5, reason: "Physical audit count" });
@@ -205,7 +205,9 @@ describe("DHANDLY Wholesale ERP Upgrade — Financial & Isolation Suite", () => 
 
     await expect(getCustomerProfile(shopBId, shopACustId)).rejects.toThrow("Customer not found");
     await expect(getInvoiceDetail(shopBId, shopAInvId)).rejects.toThrow("Invoice not found");
-    await expect(cancelInvoice(shopBId, shopAInvId, "Malicious cancel")).rejects.toThrow("Invoice not found");
+    await expect(
+      cancelInvoice(shopBId, shopAInvId, "Malicious cancel", undefined, "erp-test-cancel-cross")
+    ).rejects.toThrow("Invoice not found");
     await expect(
       createProductReturn({
         shopId: shopBId,
