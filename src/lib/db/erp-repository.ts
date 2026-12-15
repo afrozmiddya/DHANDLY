@@ -873,68 +873,21 @@ export async function cancelInvoice(
   if (!rpcErr && rpcInv) {
     return rpcInv;
   }
-  if (rpcErr && !isMissingTableErr(rpcErr.message) && !rpcErr.message.includes("cancel_invoice_tx")) {
+  const missingCancelRpc =
+    rpcErr?.code === "PGRST202" ||
+    rpcErr?.message?.includes("cancel_invoice_tx");
+  if (missingCancelRpc) {
+    throw new DhandlyError(
+      "Database migration 0003 (cancel_invoice_tx) is required for atomic invoice cancellation.",
+      "CONFIG_ERROR"
+    );
+  }
+  if (rpcErr) {
     if (rpcErr.message.includes("already cancelled")) throw new DhandlyError(rpcErr.message, "CONFLICT");
     if (rpcErr.message.includes("not found")) throw new DhandlyError(rpcErr.message, "NOT_FOUND");
     throw new Error(rpcErr.message);
   }
-
-  const { data: inv } = await db
-    .from("invoices")
-    .select("*")
-    .eq("id", invoiceId)
-    .eq("shop_id", shopId)
-    .maybeSingle();
-  if (!inv) throw new DhandlyError("Invoice not found", "NOT_FOUND");
-  if (inv.status === "cancelled" || inv.status === "void") {
-    throw new DhandlyError("Invoice is already cancelled.", "CONFLICT");
-  }
-  const wasDraft = inv.status === "draft";
-
-  const { data: updated, error } = await db
-    .from("invoices")
-    .update({ status: "cancelled", cancelled_at: now, cancel_reason: reason, updated_at: now })
-    .eq("id", invoiceId)
-    .eq("shop_id", shopId)
-    .select("*")
-    .single();
-  if (error) throw new Error(error.message);
-
-  if (!wasDraft) {
-    const { data: items } = await db.from("invoice_items").select("*").eq("invoice_id", invoiceId).eq("shop_id", shopId);
-    for (const it of items || []) {
-      if (!it.product_id) continue;
-      const { data: prod } = await db.from("products").select("stock_qty, name").eq("id", it.product_id).eq("shop_id", shopId).maybeSingle();
-      if (prod) {
-        const nextStock = Number((Number(prod.stock_qty) + Number(it.quantity)).toFixed(3));
-        await db.from("products").update({ stock_qty: nextStock, updated_at: now }).eq("id", it.product_id).eq("shop_id", shopId);
-        await db.from("stock_movements").insert({
-          shop_id: shopId,
-          product_id: it.product_id,
-          movement_type: "return",
-          quantity_delta: Number(it.quantity),
-          balance_after: nextStock,
-          reference_type: "invoice_cancellation",
-          reference_id: invoiceId,
-          notes: `Cancelled ${inv.invoice_number}: ${reason}`,
-        });
-      }
-    }
-    await db.from("customer_ledger_entries").insert({
-      shop_id: shopId,
-      customer_id: inv.customer_id,
-      entry_date: now,
-      entry_type: "invoice_cancellation",
-      reference_type: "invoice",
-      reference_id: invoiceId,
-      reference_number: inv.invoice_number,
-      debit: 0,
-      credit: Number(inv.total_amount),
-      description: `Cancelled ${inv.invoice_number}: ${reason}`,
-      created_by: userId ?? null,
-    });
-  }
-  return updated;
+  throw new DhandlyError("Invoice cancellation RPC returned no data.", "CONFIG_ERROR");
 }
 
 // ------------------------------------------------------------------------------

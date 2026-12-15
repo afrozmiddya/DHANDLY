@@ -454,9 +454,17 @@ export async function runBusinessAssistantTurn(params: {
   userId: string;
   message: string;
   conversationId?: string;
+  messageId?: string;
 }): Promise<ChatTurnResponse> {
   const conv = await getOrCreateConversation(params.shop.id, params.userId, params.conversationId);
-  await appendChatMessage(params.shop.id, conv.id, "user", params.message);
+  const userMsg = await appendChatMessage(
+    params.shop.id,
+    conv.id,
+    "user",
+    params.message,
+    undefined,
+    params.messageId
+  );
 
   const matchedCustomer = await detectCustomerFromMessage(params.shop.id, params.message);
   const memory = await retrieveScopedMemory({
@@ -500,6 +508,7 @@ export async function runBusinessAssistantTurn(params: {
     shop: params.shop,
     userId: params.userId,
     conversationId: conv.id,
+    messageId: userMsg.id,
     userMessage: params.message,
     onMemorySaved: () => {
       savedCount += 1;

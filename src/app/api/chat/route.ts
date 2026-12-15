@@ -9,6 +9,7 @@ import { execOrderRepeat } from "@/lib/ai/tools";
 const ChatPostSchema = z.object({
   message: z.string().min(1).max(2000),
   conversationId: z.string().optional(),
+  messageId: z.string().uuid().optional(),
   confirmRepeatOrder: z
     .object({
       customerNameOrId: z.string().min(1),
@@ -69,6 +70,7 @@ export async function POST(req: NextRequest) {
       userId: ctx.userId,
       message: body.message,
       conversationId: body.conversationId,
+      messageId: body.messageId,
     });
 
     return NextResponse.json(response);

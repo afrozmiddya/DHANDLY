@@ -264,13 +264,13 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
     });
 
     const first = await execReturnCreate(
-      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Neha Pal returned 2 kg Basmati Rice" },
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: randomUUID(), userMessage: "Neha Pal returned 2 kg Basmati Rice" },
       { customerNameOrId: "Neha Pal", productNameOrId: "Basmati Rice", quantity: 2 }
     );
     expect(first.status).toBe("success");
 
     const dup = await execReturnCreate(
-      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Neha Pal returned 1 kg Basmati Rice" },
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: randomUUID(), userMessage: "Neha Pal returned 1 kg Basmati Rice" },
       { customerNameOrId: "Neha Pal", productNameOrId: "Basmati Rice", quantity: 1 }
     );
     expect(dup.status).toBe("error");
@@ -378,7 +378,7 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
     ).rejects.toThrow(/not found/i);
 
     const retCross = await execReturnCreate(
-      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Shop B Victim returned 1 kg Saffron" },
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, messageId: randomUUID(), userMessage: "Shop B Victim returned 1 kg Saffron" },
       { customerNameOrId: custB.id, invoiceNumberOrId: ordB.invoiceId, productNameOrId: prodB.id, quantity: 1 }
     );
     expect(retCross.status).toBe("error");
@@ -564,38 +564,57 @@ describe("Phase 1.1 P0 Financial Safety & Authorization Corrections", () => {
     expect(refundMixed.status).toBe("needs_clarification");
   });
 
-  it("Phase 1.3 (1): execReturnCreate is idempotent on retries within same conversation and allows separate returns", async () => {
+  it("Phase 1.4 (1): messageId-based return idempotency covers retries, duplicate tool calls, identical text in new message, and partial returns", async () => {
     const cust = await createCustomer(TEST_SHOP.id, { name: "Idem Returner", phone: "9876500041" });
     const prod = await createProduct(TEST_SHOP.id, { name: "Basmati Rice", unit: "kg", price: 120, stockQty: 50 });
     await createOrderTransaction({
       shopId: TEST_SHOP.id,
       customerId: cust.id,
-      items: [{ productId: prod.id, quantity: 5 }],
+      items: [{ productId: prod.id, quantity: 3 }],
       paymentAmount: 0,
     });
 
-    const ctx1 = {
+    // Missing both messageId and explicit idempotencyKey -> fails closed
+    const missingId = await execReturnCreate(
+      { shop: TEST_SHOP, userId: TEST_SHOP.owner_id, userMessage: "Idem Returner returned 1 kg Basmati Rice" },
+      { customerNameOrId: cust.id, productNameOrId: "Basmati Rice", quantity: 1 }
+    );
+    expect(missingId.status).toBe("error");
+
+    // 1 & 2. Same request retried twice / same tool executed twice within one message (same messageId)
+    const msg1Id = randomUUID();
+    const ctxMsg1 = {
       shop: TEST_SHOP,
       userId: TEST_SHOP.owner_id,
       conversationId: "conv-ret-1",
+      messageId: msg1Id,
       userMessage: "Idem Returner returned 1 kg Basmati Rice",
     };
-
     const [r1, r2] = await Promise.all([
-      execReturnCreate(ctx1, { customerNameOrId: cust.id, productNameOrId: "Basmati Rice", quantity: 1 }),
-      execReturnCreate(ctx1, { customerNameOrId: cust.id, productNameOrId: "Basmati Rice", quantity: 1 }),
+      execReturnCreate(ctxMsg1, { customerNameOrId: cust.id, productNameOrId: "Basmati Rice", quantity: 1 }),
+      execReturnCreate(ctxMsg1, { customerNameOrId: cust.id, productNameOrId: "Basmati Rice", quantity: 1 }),
     ]);
     expect(r1.status).toBe("success");
     expect(r2.status).toBe("success");
     expect(await listReturns(TEST_SHOP.id, cust.id)).toHaveLength(1);
 
-    // Different conversation -> legitimate separate return of 1 more kg succeeds
+    // 3 & 4. Identical text submitted as a NEW message in the same conversation -> legitimate 2nd partial return!
+    const msg2Id = randomUUID();
     const r3 = await execReturnCreate(
-      { ...ctx1, conversationId: "conv-ret-2" },
+      { ...ctxMsg1, messageId: msg2Id },
       { customerNameOrId: cust.id, productNameOrId: "Basmati Rice", quantity: 1 }
     );
     expect(r3.status).toBe("success");
     expect(await listReturns(TEST_SHOP.id, cust.id)).toHaveLength(2);
-    expect((await listProducts(TEST_SHOP.id))[0].stock_qty).toBe(47); // 50 - 5 + 1 + 1
+
+    // 5. Attempting to exceed remaining returnable quantity (only 1 kg left of 3 kg) -> rejected
+    const msg3Id = randomUUID();
+    const rOver = await execReturnCreate(
+      { ...ctxMsg1, messageId: msg3Id, userMessage: "Idem Returner returned 2 kg Basmati Rice" },
+      { customerNameOrId: cust.id, productNameOrId: "Basmati Rice", quantity: 2 }
+    );
+    expect(rOver.status).toBe("error");
+    expect(rOver.summary).toContain("max returnable remaining is 1");
+    expect((await listProducts(TEST_SHOP.id))[0].stock_qty).toBe(49); // 50 - 3 + 1 + 1
   });
 });

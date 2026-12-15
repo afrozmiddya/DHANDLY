@@ -42,6 +42,7 @@ export interface ToolExecutionContext {
   shop: Shop;
   userId: string;
   conversationId?: string;
+  messageId?: string;
   userMessage?: string;
   onMemorySaved?: () => void;
   onMemoryCorrected?: () => void;
@@ -397,6 +398,22 @@ export async function execOrderCreate(
   }
 
   try {
+    const orderIdemKey =
+      args.idempotencyKey ||
+      (ctx.messageId
+        ? `ord-${createHash("sha256")
+            .update(
+              [
+                ctx.shop.id,
+                ctx.messageId,
+                customer.id,
+                ...resolvedItems.map((i) => `${i.productId}:${i.quantity}`),
+                args.paymentAmount,
+              ].join("|")
+            )
+            .digest("hex")
+            .slice(0, 32)}`
+        : undefined);
     const txResult = await createOrderTransaction({
       shopId: ctx.shop.id,
       customerId: customer.id,
@@ -406,7 +423,7 @@ export async function execOrderCreate(
       deliveryDate: args.deliveryDate,
       notes: args.notes,
       source: "chat",
-      idempotencyKey: args.idempotencyKey,
+      idempotencyKey: orderIdemKey,
     });
 
     await logActivity(ctx.shop.id, {
@@ -627,13 +644,22 @@ export async function execPaymentRecord(
     };
   }
 
+  const paymentIdemKey =
+    args.idempotencyKey ||
+    (ctx.messageId
+      ? `pay-${createHash("sha256")
+          .update([ctx.shop.id, ctx.messageId, customer.id, args.amount, args.method].join("|"))
+          .digest("hex")
+          .slice(0, 32)}`
+      : undefined);
+
   const res = await recordPayment({
     shopId: ctx.shop.id,
     customerId: customer.id,
     amount: args.amount,
     method: args.method,
     notes: args.notes,
-    idempotencyKey: args.idempotencyKey,
+    idempotencyKey: paymentIdemKey,
   });
 
   await logActivity(ctx.shop.id, {
@@ -1078,18 +1104,24 @@ export async function execReturnCreate(
 
     const settlementType =
       args.refundMode === "cash_refund" ? "cash" : "advance";
+    if (!args.idempotencyKey && !ctx.messageId) {
+      return {
+        tool: "return.create",
+        status: "error",
+        summary: "A persistent messageId or explicit idempotencyKey is required for atomic product returns.",
+      };
+    }
     const stableIdempotencyKey =
       args.idempotencyKey ||
       `ret-${createHash("sha256")
         .update(
           [
             ctx.shop.id,
-            ctx.conversationId || "no-conv",
+            ctx.messageId,
             targetInv.id,
             prodRes.match.id,
             args.quantity,
             settlementType,
-            (ctx.userMessage || "").trim().toLowerCase(),
           ].join("|")
         )
         .digest("hex")

@@ -1,0 +1,299 @@
+import fs from "node:fs";
+import path from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { Client } from "pg";
+import { calculateInvoice } from "@/lib/finance/calculator";
+
+const TEST_DB_URL = process.env.TEST_DATABASE_URL;
+const describePg = TEST_DB_URL ? describe : describe.skip;
+
+const SHOP_A = "11111111-1111-4111-8111-111111111111";
+const SHOP_B = "22222222-2222-4222-8222-222222222222";
+const OWNER_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const OWNER_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+describePg("Independent-Connection PostgreSQL Concurrency & Financial Reconciliation", () => {
+  let c1: Client;
+  let c2: Client;
+  let c3: Client;
+  let pgVersion = "";
+
+  beforeAll(async () => {
+    c1 = new Client({ connectionString: TEST_DB_URL });
+    c2 = new Client({ connectionString: TEST_DB_URL });
+    c3 = new Client({ connectionString: TEST_DB_URL });
+    await Promise.all([c1.connect(), c2.connect(), c3.connect()]);
+
+    const ver = await c1.query<{ version: string }>("SELECT version()");
+    pgVersion = ver.rows[0].version;
+
+    // Clean disposable schema & bootstrap Supabase auth/roles stub
+    await c1.query(`
+      DROP SCHEMA IF EXISTS public CASCADE;
+      CREATE SCHEMA public;
+      CREATE SCHEMA IF NOT EXISTS auth;
+      CREATE TABLE IF NOT EXISTS auth.users (
+        id uuid PRIMARY KEY,
+        email text,
+        raw_app_meta_data jsonb DEFAULT '{}'::jsonb
+      );
+      CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$
+        SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid;
+      $$;
+      DO $$
+      BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon; END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated; END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role; END IF;
+      END $$;
+      GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+      GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
+    `);
+
+    for (const file of [
+      "0001_dhandly_schema.sql",
+      "0002_admin_and_roles.sql",
+      "0003_wholesale_erp_upgrade.sql",
+      "0004_p0_financial_safety_rpcs.sql",
+    ]) {
+      const sql = fs.readFileSync(path.join(process.cwd(), "supabase/migrations", file), "utf8");
+      await c1.query(sql);
+    }
+
+    await c1.query(`
+      INSERT INTO auth.users (id, email) VALUES
+        ('${OWNER_A}', 'owner-a@example.com'),
+        ('${OWNER_B}', 'owner-b@example.com')
+      ON CONFLICT (id) DO NOTHING;
+
+      INSERT INTO public.shops (id, name, slug, owner_id, geniffy_space_id) VALUES
+        ('${SHOP_A}', 'PG Conc Shop A', 'pg-conc-a', '${OWNER_A}', 'space_a'),
+        ('${SHOP_B}', 'PG Conc Shop B', 'pg-conc-b', '${OWNER_B}', 'space_b');
+
+      INSERT INTO public.shop_members (shop_id, user_id, role) VALUES
+        ('${SHOP_A}', '${OWNER_A}', 'owner'),
+        ('${SHOP_B}', '${OWNER_B}', 'owner');
+    `);
+  }, 30000);
+
+  afterAll(async () => {
+    await Promise.allSettled([c1?.end(), c2?.end(), c3?.end()]);
+  });
+
+  it("1. 3 independent connections sending identical payment idempotencyKey create exactly 1 payment and 1 ledger entry", async () => {
+    expect(pgVersion).toContain("PostgreSQL");
+    const custId = "c5555555-5555-4555-8555-555555555551";
+    const prodId = "d5555555-5555-4555-8555-555555555551";
+    await c1.query(`
+      INSERT INTO public.customers (id, shop_id, name, phone) VALUES ('${custId}', '${SHOP_A}', 'Conc Payer', '9000000101');
+      INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty) VALUES ('${prodId}', '${SHOP_A}', 'Rice', 'kg', 100, 50);
+    `);
+    await c1.query(
+      `SELECT public.create_order_tx('${SHOP_A}', '${custId}', '[{"product_id":"${prodId}","quantity":6}]'::jsonb, 0, 'cash', CURRENT_DATE, NULL, 'chat', 'ord-conc-1')`
+    );
+
+    const sql = `SELECT public.record_payment_tx($1, $2, 250, 'upi', NULL, '3-conn test', $3) AS res`;
+    const [r1, r2, r3] = await Promise.all([
+      c1.query<{ res: { payment: { id: string }; customerOutstanding: number } }>(sql, [SHOP_A, custId, "conc-pay-key-1"]),
+      c2.query<{ res: { payment: { id: string }; customerOutstanding: number } }>(sql, [SHOP_A, custId, "conc-pay-key-1"]),
+      c3.query<{ res: { payment: { id: string }; customerOutstanding: number } }>(sql, [SHOP_A, custId, "conc-pay-key-1"]),
+    ]);
+
+    expect(r1.rows[0].res.payment.id).toBe(r2.rows[0].res.payment.id);
+    expect(r2.rows[0].res.payment.id).toBe(r3.rows[0].res.payment.id);
+    expect(r1.rows[0].res.customerOutstanding).toBe(350);
+
+    const payCount = await c1.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM public.payments WHERE customer_id = $1`, [custId]);
+    const ledgerCount = await c1.query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt FROM public.customer_ledger_entries WHERE customer_id = $1 AND entry_type = 'payment_credit'`,
+      [custId]
+    );
+    const inv = await c1.query<{ paid_amount: string; status: string }>(
+      `SELECT paid_amount::text, status FROM public.invoices WHERE customer_id = $1`,
+      [custId]
+    );
+    expect(payCount.rows[0].cnt).toBe("1");
+    expect(ledgerCount.rows[0].cnt).toBe("1");
+    expect(Number(inv.rows[0].paid_amount)).toBe(250);
+    expect(inv.rows[0].status).toBe("partial");
+  });
+
+  it("2. 3 independent connections testing return idempotency & competing returnable quantity limits", async () => {
+    const custId = "c5555555-5555-4555-8555-555555555552";
+    const prodId = "d5555555-5555-4555-8555-555555555552";
+    await c1.query(`
+      INSERT INTO public.customers (id, shop_id, name, phone) VALUES ('${custId}', '${SHOP_A}', 'Conc Returner', '9000000102');
+      INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty) VALUES ('${prodId}', '${SHOP_A}', 'Oil', 'litre', 200, 30);
+    `);
+    const ordRes = await c1.query<{ res: { invoice_id: string } }>(
+      `SELECT public.create_order_tx('${SHOP_A}', '${custId}', '[{"product_id":"${prodId}","quantity":3}]'::jsonb, 0, 'cash', CURRENT_DATE, NULL, 'chat', 'ord-conc-2') AS res`
+    );
+    const invId = ordRes.rows[0].res.invoice_id;
+
+    // 3a. 3 independent connections with identical idempotency key -> 1 return
+    const sameSql = `SELECT public.create_product_return_tx($1, $2, $3::jsonb, 'advance', true, 'accepted', 'Same key', $4, $5) AS res`;
+    const itemsJson = JSON.stringify([{ productId: prodId, quantity: 1 }]);
+    const [ret1, ret2, ret3] = await Promise.all([
+      c1.query<{ res: { returnRecord: { id: string } } }>(sameSql, [SHOP_A, invId, itemsJson, "conc-ret-same", OWNER_A]),
+      c2.query<{ res: { returnRecord: { id: string } } }>(sameSql, [SHOP_A, invId, itemsJson, "conc-ret-same", OWNER_A]),
+      c3.query<{ res: { returnRecord: { id: string } } }>(sameSql, [SHOP_A, invId, itemsJson, "conc-ret-same", OWNER_A]),
+    ]);
+    expect(ret1.rows[0].res.returnRecord.id).toBe(ret2.rows[0].res.returnRecord.id);
+    expect(ret2.rows[0].res.returnRecord.id).toBe(ret3.rows[0].res.returnRecord.id);
+
+    // 3b. 3 independent connections with different keys each trying to return 2 (only 2 remain!) -> 1 succeeds, 2 fail
+    const raceItems = JSON.stringify([{ productId: prodId, quantity: 2 }]);
+    const settled = await Promise.allSettled([
+      c1.query(sameSql, [SHOP_A, invId, raceItems, "conc-ret-race-1", OWNER_A]),
+      c2.query(sameSql, [SHOP_A, invId, raceItems, "conc-ret-race-2", OWNER_A]),
+      c3.query(sameSql, [SHOP_A, invId, raceItems, "conc-ret-race-3", OWNER_A]),
+    ]);
+    expect(settled.filter((s) => s.status === "fulfilled")).toHaveLength(1);
+    expect(settled.filter((s) => s.status === "rejected")).toHaveLength(2);
+
+    const retQtySum = await c1.query<{ qty: string }>(
+      `SELECT COALESCE(SUM(ri.quantity), 0)::text AS qty FROM public.return_items ri JOIN public.returns r ON r.id = ri.return_id WHERE r.invoice_id = $1`,
+      [invId]
+    );
+    expect(Number(retQtySum.rows[0].qty)).toBe(3); // Never exceeds invoiced qty (3)
+
+    const prodStock = await c1.query<{ stock_qty: string }>(`SELECT stock_qty::text FROM public.products WHERE id = $1`, [prodId]);
+    expect(Number(prodStock.rows[0].stock_qty)).toBe(30); // 30 - 3 + 1 + 2 = 30
+  });
+
+  it("3. Multi-item invoice with different tax rates, item/invoice discounts, charges, advance, multiple corrections & calculator parity", async () => {
+    const custId = "c5555555-5555-4555-8555-555555555553";
+    const prodA = "d5555555-5555-4555-8555-555555555553"; // 5% GST, 10% item disc
+    const prodB = "d5555555-5555-4555-8555-555555555554"; // 18% GST, 5% item disc
+    await c1.query(`
+      INSERT INTO public.customers (id, shop_id, name, phone) VALUES ('${custId}', '${SHOP_A}', 'MultiItem Buyer', '9000000103');
+      INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty) VALUES
+        ('${prodA}', '${SHOP_A}', 'Sugar', 'kg', 100, 100),
+        ('${prodB}', '${SHOP_A}', 'Almonds', 'kg', 500, 100);
+    `);
+
+    const ordRes = await c1.query<{ res: { order_id: string; invoice_id: string } }>(
+      `SELECT public.create_order_tx('${SHOP_A}', '${custId}', '[{"product_id":"${prodA}","quantity":10},{"product_id":"${prodB}","quantity":4}]'::jsonb, 1000, 'cash', CURRENT_DATE, NULL, 'chat', 'ord-multi-1') AS res`
+    );
+    const { order_id: orderId, invoice_id: invoiceId } = ordRes.rows[0].res;
+
+    // Initial expected via calculator.ts:
+    // Item A: 10*100 = 1000, -10% (100) = 900 taxable, +5% GST (45) = 945
+    // Item B: 4*500 = 2000, -5% (100) = 1900 taxable, +18% GST (342) = 2242
+    // Subtotal = 2800, invDisc = 50, tax = 387, charges = 25 => grandTotal = 3162; advance_used = 100, paid = 1000
+    const calc0 = calculateInvoice({
+      items: [
+        { productId: prodA, productName: "Sugar", unit: "kg", quantity: 10, unitPrice: 100, discountPercent: 10, taxRate: 5 },
+        { productId: prodB, productName: "Almonds", unit: "kg", quantity: 4, unitPrice: 500, discountPercent: 5, taxRate: 18 },
+      ],
+      invoiceDiscountAmount: 50,
+      additionalCharges: 25,
+      availableAdvance: 100,
+      useAdvance: true,
+      immediatePayment: 1000,
+    });
+
+    await c1.query(`
+      UPDATE public.invoice_items
+      SET discount_percent = 10, discount_amount = ${calc0.items[0].discountAmount}, tax_rate = 5, tax_amount = ${calc0.items[0].taxAmount}, line_total = ${calc0.items[0].lineTotal}
+      WHERE invoice_id = '${invoiceId}' AND product_id = '${prodA}';
+
+      UPDATE public.invoice_items
+      SET discount_percent = 5, discount_amount = ${calc0.items[1].discountAmount}, tax_rate = 18, tax_amount = ${calc0.items[1].taxAmount}, line_total = ${calc0.items[1].lineTotal}
+      WHERE invoice_id = '${invoiceId}' AND product_id = '${prodB}';
+
+      UPDATE public.invoices
+      SET subtotal = ${calc0.subtotal}, discount_amount = ${calc0.discountAmount}, tax_amount = ${calc0.taxAmount}, additional_charges = ${calc0.additionalCharges}, advance_used = ${calc0.advanceUsed}, total_amount = ${calc0.grandTotal}, status = '${calc0.status}'
+      WHERE id = '${invoiceId}';
+    `);
+
+    // Correction 1: decrease prodA 10 -> 6
+    await c1.query(`SELECT public.correct_order_item_tx($1, $2, $3, 6, 'Decrease Sugar 10->6')`, [SHOP_A, orderId, prodA]);
+    // Correction 2: increase prodB 4 -> 5
+    await c1.query(`SELECT public.correct_order_item_tx($1, $2, $3, 5, 'Increase Almonds 4->5')`, [SHOP_A, orderId, prodB]);
+
+    const expectedAfter2 = calculateInvoice({
+      items: [
+        { productId: prodA, productName: "Sugar", unit: "kg", quantity: 6, unitPrice: 100, discountPercent: 10, taxRate: 5 },
+        { productId: prodB, productName: "Almonds", unit: "kg", quantity: 5, unitPrice: 500, discountPercent: 5, taxRate: 18 },
+      ],
+      invoiceDiscountAmount: 50,
+      additionalCharges: 25,
+      availableAdvance: 100,
+      useAdvance: true,
+      immediatePayment: 1000,
+    });
+
+    const invRow = await c1.query<{ subtotal: string; discount_amount: string; tax_amount: string; additional_charges: string; advance_used: string; total_amount: string; paid_amount: string; status: string }>(
+      `SELECT subtotal::text, discount_amount::text, tax_amount::text, additional_charges::text, advance_used::text, total_amount::text, paid_amount::text, status FROM public.invoices WHERE id = $1`,
+      [invoiceId]
+    );
+    expect(Number(invRow.rows[0].subtotal)).toBe(expectedAfter2.subtotal);
+    expect(Number(invRow.rows[0].discount_amount)).toBe(expectedAfter2.discountAmount);
+    expect(Number(invRow.rows[0].tax_amount)).toBe(expectedAfter2.taxAmount);
+    expect(Number(invRow.rows[0].additional_charges)).toBe(expectedAfter2.additionalCharges);
+    expect(Number(invRow.rows[0].advance_used)).toBe(expectedAfter2.advanceUsed);
+    expect(Number(invRow.rows[0].total_amount)).toBe(expectedAfter2.grandTotal);
+    expect(invRow.rows[0].status).toBe("partial");
+
+    // Stock: Sugar = 100 - 6 = 94, Almonds = 100 - 5 = 95
+    const stockA = await c1.query<{ stock_qty: string }>(`SELECT stock_qty::text FROM public.products WHERE id = $1`, [prodA]);
+    const stockB = await c1.query<{ stock_qty: string }>(`SELECT stock_qty::text FROM public.products WHERE id = $1`, [prodB]);
+    expect(Number(stockA.rows[0].stock_qty)).toBe(94);
+    expect(Number(stockB.rows[0].stock_qty)).toBe(95);
+
+    // Ledger adjustments net to (expectedAfter2.grandTotal - calc0.grandTotal)
+    const adjNet = await c1.query<{ net: string }>(
+      `SELECT COALESCE(SUM(debit - credit), 0)::text AS net FROM public.customer_ledger_entries WHERE reference_id = $1 AND entry_type = 'manual_adjustment'`,
+      [orderId]
+    );
+    expect(Number(adjNet.rows[0].net)).toBe(Number((expectedAfter2.grandTotal - calc0.grandTotal).toFixed(2)));
+
+    // Pay remaining balance -> invoice becomes 'paid'
+    const remaining = Number((expectedAfter2.grandTotal - expectedAfter2.paidAmount - expectedAfter2.advanceUsed).toFixed(2));
+    await c1.query(`SELECT public.record_payment_tx($1, $2, $3, 'cash', $4, 'Settle remaining', 'multi-final-pay')`, [
+      SHOP_A,
+      custId,
+      remaining,
+      invoiceId,
+    ]);
+    const paidInv = await c1.query<{ status: string }>(`SELECT status FROM public.invoices WHERE id = $1`, [invoiceId]);
+    expect(paidInv.rows[0].status).toBe("paid");
+  });
+
+  it("4. Failure mid-transaction rolls back all financial records, stock, and pending idempotency keys", async () => {
+    const custId = "c5555555-5555-4555-8555-555555555554";
+    const prodId = "d5555555-5555-4555-8555-555555555555";
+    await c1.query(`
+      INSERT INTO public.customers (id, shop_id, name, phone) VALUES ('${custId}', '${SHOP_B}', 'Rollback PG', '9000000104');
+      INSERT INTO public.products (id, shop_id, name, unit, price, stock_qty) VALUES ('${prodId}', '${SHOP_B}', 'Tea', 'kg', 300, 10);
+    `);
+    const ord = await c1.query<{ res: { order_id: string; invoice_id: string } }>(
+      `SELECT public.create_order_tx('${SHOP_B}', '${custId}', '[{"product_id":"${prodId}","quantity":4}]'::jsonb, 0, 'cash', CURRENT_DATE, NULL, 'chat', 'ord-rb-1') AS res`
+    );
+    const { order_id: orderId, invoice_id: invoiceId } = ord.rows[0].res;
+
+    // Force failure on return with idempotency key (exceeds invoiced 4 -> asks for 10)
+    await expect(
+      c2.query(
+        `SELECT public.create_product_return_tx($1, $2, $3::jsonb, 'advance', true, 'accepted', 'Fail test', $4, $5)`,
+        [SHOP_B, invoiceId, JSON.stringify([{ productId: prodId, quantity: 10 }]), "rb-ret-key-1", OWNER_B]
+      )
+    ).rejects.toThrow(/max returnable remaining is 4/i);
+
+    // No return, no stock change, and no dangling idempotency key!
+    const retCnt = await c1.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM public.returns WHERE invoice_id = $1`, [invoiceId]);
+    const idemCnt = await c1.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM public.idempotency_keys WHERE key = 'rb-ret-key-1'`);
+    const stock = await c1.query<{ stock_qty: string }>(`SELECT stock_qty::text FROM public.products WHERE id = $1`, [prodId]);
+    expect(retCnt.rows[0].cnt).toBe("0");
+    expect(idemCnt.rows[0].cnt).toBe("0");
+    expect(Number(stock.rows[0].stock_qty)).toBe(6);
+
+    // Force failure on order correction (insufficient stock: 4 -> 20 when only 6 remain)
+    await expect(
+      c3.query(`SELECT public.correct_order_item_tx($1, $2, $3, 20, 'Over stock')`, [SHOP_B, orderId, prodId])
+    ).rejects.toThrow(/Insufficient stock/i);
+    const ordTotal = await c1.query<{ total_amount: string }>(`SELECT total_amount::text FROM public.orders WHERE id = $1`, [orderId]);
+    expect(Number(ordTotal.rows[0].total_amount)).toBe(1200);
+  });
+});

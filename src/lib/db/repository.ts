@@ -1379,12 +1379,19 @@ export async function appendChatMessage(
   conversationId: string,
   role: "user" | "assistant" | "system" | "tool",
   content: string,
-  actionResults?: unknown
+  actionResults?: unknown,
+  messageId?: string
 ): Promise<LocalChatMessage> {
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(shopId);
+    if (messageId) {
+      const existing = ds.chatMessages.find(
+        (m) => m.id === messageId && m.shop_id === shopId && m.conversation_id === conversationId
+      );
+      if (existing) return existing;
+    }
     const msg: LocalChatMessage = {
-      id: randomUUID(),
+      id: messageId || randomUUID(),
       shop_id: shopId,
       conversation_id: conversationId,
       role,
@@ -1397,9 +1404,20 @@ export async function appendChatMessage(
   }
 
   const db = getAdmin();
+  if (messageId) {
+    const { data: existing } = await db
+      .from("chat_messages")
+      .select("*")
+      .eq("id", messageId)
+      .eq("shop_id", shopId)
+      .eq("conversation_id", conversationId)
+      .maybeSingle();
+    if (existing) return existing;
+  }
   const { data, error } = await db
     .from("chat_messages")
     .insert({
+      ...(messageId ? { id: messageId } : {}),
       shop_id: shopId,
       conversation_id: conversationId,
       role,
