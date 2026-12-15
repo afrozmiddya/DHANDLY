@@ -29,6 +29,7 @@ Execute sequentially in Supabase SQL Editor (or `supabase db push` if linked):
 6. `0008_phase2_add_order_item.sql` -> Verify `add_order_item_tx`.
 7. `0009_phase3_financial_hardening.sql` -> Verify `correct_payment_tx` and `uq_customers_shop_lower_name`.
 8. `0010_phase3_mandatory_idempotency.sql` -> Verify `set_opening_balance_tx` and `adjust_stock_tx` reject empty keys.
+9. `0011_schema_readiness_check.sql` -> Verify `SELECT public.check_schema_readiness();` returns `ready: true`.
 
 ## 5. Environment Configuration Sequence (Vercel Production)
 Configure in Vercel Project Settings -> Environment Variables (**Production**):
@@ -55,7 +56,10 @@ Configure in Vercel Project Settings -> Environment Variables (**Production**):
 
 ## 9. Rollback & Forward-Recovery Decisions
 - **App-only regression:** Rollback Vercel deployment to previous production deployment.
-- **Migration failure mid-sequence:** Stop immediately; do not proceed to next migration. Restore pre-migration Supabase snapshot if data/schema is inconsistent, or apply forward-fix SQL.
+- **Migration failure mid-sequence:** Stop immediately; do not proceed to next migration.
+- **Potential Financial Data Loss:** Restoring a database snapshot/PITR **may discard financial transactions (orders, invoices, payments, ledger entries) created after the snapshot timestamp**.
+- **Recovery Point Assessment & Reconciliation:** Before any destructive recovery, verify the backup timestamp, assess whether a **forward-fix SQL patch** is safer than snapshot restoration, and reconcile all post-snapshot transactions if restoration is unavoidable.
+- **Explicit Approval:** Any destructive database restoration requires **explicit release-manager approval**.
 
 ## 10. Incident Response
 - **Sev-1 (Data/Financial integrity):** Immediately disable mutating traffic / roll back Vercel deployment, preserve logs, and initiate Supabase PITR/snapshot recovery.

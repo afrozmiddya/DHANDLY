@@ -27,8 +27,8 @@ Execute a comprehensive, evidence-based production readiness audit and rollout p
 | Component | Purpose | Current Verified State |
 |---|---|---|
 | **GitHub Repo** | Source control & CI (`postgres-integration.yml`) | `fix/p0-remediation-phase-1` @ `cb3bb15fb04429b11a2122e05aecb7a6125f086f` (clean) |
-| **Supabase** | PostgreSQL DB, Auth, RLS, RPCs | `0001` & `0002` reported applied; `0003`–`0010` pending; live DB not directly inspected (`UNVERIFIED`) |
-| **Vercel** | Next.js 15 App Hosting & API Routes | Live URL `https://dhandly.vercel.app/` reported missing Supabase/AI/Redis env vars (`UNVERIFIED`) |
+| **Supabase** | PostgreSQL DB, Auth, RLS, RPCs | `0001`–`0002` reported applied (not independently verified); `0003`–`0011` reported pending, live status `UNVERIFIED` |
+| **Vercel** | Next.js 15 App Hosting & API Routes | `UNVERIFIED — production environment configuration was not independently inspected.` |
 | **Upstash Redis** | Distributed atomic rate limiting (`EVAL` Lua) | Code ready & fail-closed; production Redis instance & env vars `UNVERIFIED` |
 | **Google Gemini / OpenAI** | Conversational AI (`AI_PROVIDER`, `ai@4.3.0`) | Code ready; production keys `UNVERIFIED`; `ai@4.3.0` has known transitive advisories (`QA-008`) |
 | **Geniffy** | Customer-scoped persistent memory (`geniffy@latest`) | Code ready; unpinned `@latest` in `package.json`; production key `UNVERIFIED` |
@@ -79,11 +79,11 @@ Discovered across `.env.example` and `src/` (`process.env.*` scan):
 
 ## 5. Area Readiness Summaries
 
-- **Supabase:** `UNVERIFIED` in live production. `0001`–`0002` reported applied; `0003`–`0010` pending. **Critical finding:** `src/app/api/health/route.ts` only queries `shops.select("id").limit(1)` — it does NOT verify `0003`–`0010` tables or RPCs.
-- **Vercel:** `UNVERIFIED`. Account-level env vars and deployment settings cannot be inspected in this audit.
-- **Upstash Redis:** **Code PASS / Prod UNVERIFIED**. `src/lib/rate-limit.ts` uses atomic Lua `EVAL`, fails closed in `NODE_ENV=production` on missing credentials or Redis errors, and disables in-memory fallback in production.
-- **AI & Geniffy:** **Code PARTIAL / Prod UNVERIFIED**. `ai@4.3.0` has known transitive advisories (`QA-008`), and `geniffy@latest` is unpinned in `package.json`. Offline `npm audit` was blocked (`403 Forbidden` in sandbox).
-- **Security & Accounts:** Demo account credentials (`QA-007`) must be rotated before launch. `DHANDLY_ALLOW_LOCAL_DEMO` must be `false`.
+- **Supabase:** `UNVERIFIED` in live production. `0001`–`0002` reported applied (not independently verified); `0003`–`0011` reported pending, live status unverified. `/api/health` now uses `check_schema_readiness()` (`0011`) to verify tables, views, columns, and RPCs.
+- **Vercel:** `UNVERIFIED — production environment configuration was not independently inspected.`
+- **Upstash Redis:** **Code PASS / Prod UNVERIFIED**. `src/lib/rate-limit.ts` uses atomic Lua `EVAL`, fails closed in `NODE_ENV=production`, and `/api/health` checks `/ping` connectivity.
+- **AI & Geniffy:** **Code PARTIAL / Prod UNVERIFIED**. `geniffy` is now pinned to `0.8.0`. `ai@4.3.0` has known transitive advisories (`QA-008`); offline `npm audit` failed (`403 Forbidden` in sandbox) and must be run online (`npm audit --omit=dev`).
+- **Security & Accounts:** Demo account credential rotation is required before production launch (`QA-007`); actual credential exposure or current validity was not independently verified. `DHANDLY_ALLOW_LOCAL_DEMO` must be `false`.
 - **Backup & Recovery:** **Proposed RPO: <= 1 hour (PITR) or pre-migration snapshot; Proposed RTO: <= 30 minutes** (not measured). Pre-migration Supabase backup/snapshot is mandatory before `0003`–`0010`.
 
 ---
