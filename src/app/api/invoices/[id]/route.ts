@@ -7,6 +7,7 @@ import { logActivity } from "@/lib/db/repository";
 
 const CancelInvoiceSchema = z.object({
   reason: z.string().min(1).max(300),
+  idempotencyKey: z.string().min(1).optional(),
 });
 
 export async function GET(
@@ -31,15 +32,21 @@ export async function POST(
     const ctx = await requireShopContext();
     const { id } = await context.params;
     const body = CancelInvoiceSchema.parse(await req.json());
-    const invoice = await cancelInvoice(ctx.shop.id, id, body.reason, ctx.userId);
-    await logActivity(ctx.shop.id, {
-      actorUserId: ctx.userId,
-      actionType: "invoice.cancel",
-      entityType: "invoice",
-      entityId: id,
-      summary: `Cancelled invoice ${invoice.invoice_number}: ${body.reason}`,
-    });
-    return NextResponse.json({ invoice });
+    const idempotencyKey =
+      body.idempotencyKey?.trim() ||
+      req.headers.get("x-idempotency-key")?.trim() ||
+      `api-cancel-${id}`;
+    const invoice = await cancelInvoice(ctx.shop.id, id, body.reason, ctx.userId, idempotencyKey);
+    if (!invoice.idempotentReplay) {
+      await logActivity(ctx.shop.id, {
+        actorUserId: ctx.userId,
+        actionType: "invoice.cancel",
+        entityType: "invoice",
+        entityId: id,
+        summary: `Cancelled invoice ${invoice.invoice_number}: ${body.reason}`,
+      });
+    }
+    return NextResponse.json({ invoice, idempotentReplay: Boolean(invoice.idempotentReplay) });
   } catch (err) {
     return handleApiError(err);
   }
