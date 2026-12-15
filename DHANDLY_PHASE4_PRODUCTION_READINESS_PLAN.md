@@ -2,7 +2,7 @@
 
 **Repository:** `https://github.com/afrozmiddya/DHANDLY.git`  
 **Branch:** `fix/p0-remediation-phase-1`  
-**Verified Commit:** `cb3bb15fb04429b11a2122e05aecb7a6125f086f`  
+**Verified Commit:** `098b04d0eac4ce4ae91fb245fbbe6d1db38e3d49`  
 **Open PR:** PR #1 (`fix/p0-remediation-phase-1` -> `main`, **DO NOT MERGE** during audit)  
 **Date:** 2026-12-16  
 **Stage:** Phase 4 — Audit & Rollout Planning (No production mutations executed)
@@ -26,12 +26,12 @@ Execute a comprehensive, evidence-based production readiness audit and rollout p
 
 | Component | Purpose | Current Verified State |
 |---|---|---|
-| **GitHub Repo** | Source control & CI (`postgres-integration.yml`) | `fix/p0-remediation-phase-1` @ `cb3bb15fb04429b11a2122e05aecb7a6125f086f` (clean) |
-| **Supabase** | PostgreSQL DB, Auth, RLS, RPCs | `0001`–`0002` reported applied (not independently verified); `0003`–`0011` reported pending, live status `UNVERIFIED` |
+| **GitHub Repo** | Source control & CI (`postgres-integration.yml`) | `fix/p0-remediation-phase-1` @ `098b04d0eac4ce4ae91fb245fbbe6d1db38e3d49` (clean) |
+| **Supabase** | PostgreSQL DB, Auth, RLS, RPCs | `0001`–`0002` reported applied (not independently verified); `0003`–`0015` reported pending, live status `UNVERIFIED` |
 | **Vercel** | Next.js 15 App Hosting & API Routes | `UNVERIFIED — production environment configuration was not independently inspected.` |
 | **Upstash Redis** | Distributed atomic rate limiting (`EVAL` Lua) | Code ready & fail-closed; production Redis instance & env vars `UNVERIFIED` |
 | **Google Gemini / OpenAI** | Conversational AI (`AI_PROVIDER`, `ai@4.3.0`) | Code ready; production keys `UNVERIFIED`; `ai@4.3.0` has known transitive advisories (`QA-008`) |
-| **Geniffy** | Customer-scoped persistent memory (`geniffy@latest`) | Code ready; unpinned `@latest` in `package.json`; production key `UNVERIFIED` |
+| **Geniffy** | Customer-scoped persistent memory (`geniffy@0.8.0`) | Code ready; pinned to `0.8.0` in `package.json` & `package-lock.json`; production key `UNVERIFIED` |
 
 ---
 

@@ -1,7 +1,7 @@
 # DHANDLY — Phase Roadmap
 
 **Repository:** `https://github.com/afrozmiddya/DHANDLY.git`  
-**Active Feature Branch:** `fix/p0-remediation-phase-1` (`cb3bb15`)  
+**Active Feature Branch:** `fix/p0-remediation-phase-1` (`098b04d0eac4ce4ae91fb245fbbe6d1db38e3d49`)  
 **Main Branch:** `main` (`2b25b64`)  
 **Live Deployment:** `https://dhandly.vercel.app/`  
 **Last Updated:** 2026-12-16
@@ -15,7 +15,7 @@
 | **Phase 1** | Foundational financial integrity, atomic PostgreSQL RPCs, idempotency + `payload_hash`, lease fencing, current-message tool authorization, and Geniffy customer scoping | **Implemented on branch** | Verified locally (`p0-financial-safety.test.ts` 21/21, `postgres-integration.test.ts` 6/6 on PGlite `0001`–`0008`); **reported** passing in CI PostgreSQL 16.16 (`Run #49477182629`, `Run #49569922156`), **not re-run against local TCP Postgres during this audit** (`postgres-concurrency.test.ts` 15 skipped without `TEST_DATABASE_URL`) | **Not deployed** (Vercel lacks Supabase env vars; production Supabase missing migrations `0003`–`0008`) |
 | **Phase 2** | Conversational workflows (`customer_update`, `invoice_cancel`, `order_add_item`, `payment_correct`), multi-turn pronoun resolution, chat history continuity, and transient Gemini retries | **Partially Complete on branch** | Core 10-turn live Gemini + Geniffy E2E passed on synthetic local store (`efa5306`), Vitest `59 passed \| 17 skipped`, `typecheck`, `lint`, `build` pass. **However, audit found critical gaps** (Supabase path for `payment_correct` unimplemented as atomic RPC, double payment-correction over-reversal, Geniffy leak when `matchedCustomer` is null, `confirmRepeatOrder` dropping `additionalItems`, and unclosed Phase 2 items `P2-F06`–`P2-F09`) | **Not deployed** |
 | **Phase 3** | Adversarial financial & conversational hardening, atomic Supabase RPCs for all remaining ERP/payment-correction mutations, strict memory/context isolation, RBAC & API hardening, and full multi-connection DB + E2E verification | **Complete (Code & CI Verified)** | Vitest `72 passed \| 19 skipped` (`postgres-integration.test.ts` 9/9 on PGlite `0001`–`0010`, `phase3-security-integrity.test.ts` 10/10), `tsc --noEmit`, `npm run lint`, and `npm run build` pass (`postgres-concurrency.test.ts` 17 skipped locally without `TEST_DATABASE_URL`, runs on CI push) | **Pending Phase 4 rollout** |
-| **Phase 4** | Production readiness audit, rollout planning, database migration rollout (`0003`–`0010`), Vercel environment configuration, secret/password rotation, live browser + production smoke verification, and dependency/observability upgrades | **Audit & Planning Complete (Rollout Pending)** | `DHANDLY_PHASE4_PRODUCTION_READINESS_PLAN.md`, `DHANDLY_PHASE4_PRODUCTION_READINESS_QA.md`, `DHANDLY_PHASE4_ROLLOUT_RUNBOOK.md`, `DHANDLY_PHASE4_IMPLEMENTATION_NOTES.md` | **NO-GO until explicit approval & gates pass** |
+| **Phase 4** | Production readiness audit, rollout planning, database migration rollout (`0003`–`0015`), Vercel environment configuration, secret/password rotation, live browser + production smoke verification, and dependency/observability upgrades | **Audit & Code Hardening Complete (Rollout Pending)** | `DHANDLY_PHASE4_PRODUCTION_READINESS_PLAN.md`, `DHANDLY_PHASE4_PRODUCTION_READINESS_QA.md`, `DHANDLY_PHASE4_ROLLOUT_RUNBOOK.md`, `DHANDLY_PHASE4_IMPLEMENTATION_NOTES.md`, `0011`–`0015` PGlite & `/api/health` tests | **NO-GO until explicit approval & gates pass** |
 
 ---
 
@@ -63,7 +63,7 @@
 
 - **Current Status:** Audit and planning complete; **production rollout NOT executed** (NO-GO until gates pass).
 - **Justified Scope & Blockers:**
-  1. Apply Supabase migrations `0003` through `0010` in strict sequential order to production Supabase (`redykwktwjmqduumqyjb.supabase.co`) after backup/snapshot verification.
+  1. Apply Supabase migrations `0003` through `0015` in strict sequential order to production Supabase (`redykwktwjmqduumqyjb.supabase.co`) after backup/snapshot verification.
   2. Configure `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `GEMINI_API_KEY`, `GENIFFY_API_KEY`, `NEXT_PUBLIC_APP_URL`, and `DHANDLY_ALLOW_LOCAL_DEMO=false` on Vercel (`QA-001`).
   3. Rotate temporary demo account credentials (`QA-007`).
   4. Merge approved feature branch into `main`, deploy to Vercel, and run post-deploy synthetic smoke verification.

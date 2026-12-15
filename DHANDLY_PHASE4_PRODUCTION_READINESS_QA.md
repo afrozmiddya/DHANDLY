@@ -1,7 +1,7 @@
 # DHANDLY — Phase 4 Production Readiness QA Report
 
 **Repository:** `https://github.com/afrozmiddya/DHANDLY.git`  
-**Branch:** `fix/p0-remediation-phase-1` (`cb3bb15fb04429b11a2122e05aecb7a6125f086f`)  
+**Branch:** `fix/p0-remediation-phase-1` (`098b04d0eac4ce4ae91fb245fbbe6d1db38e3d49`)  
 **Date:** 2026-12-16  
 **Audit Type:** Read-Only Production Readiness Audit
 
@@ -14,7 +14,7 @@
 | Git & Branch State | **PASS** | `git status` clean; `HEAD` = `cb3bb15fb04429b11a2122e05aecb7a6125f086f`; PR #1 not merged |
 | Local Unit & PGlite Suite | **PASS** | `npm test`: 9 files passed (72 tests), 2 skipped (19 tests: `postgres-concurrency.test.ts` 17, `live-ai-geniffy.test.ts` 2) |
 | TypeScript Check | **PASS** | `npm run typecheck` (`tsc --noEmit`) exited 0 |
-| Migrations `0001`–`0010` (Code/PGlite) | **PASS** | All 10 migrations present; `0004`–`0010` `SECURITY DEFINER` + `SET search_path = public` verified |
+| Migrations `0001`–`0015` (Code/PGlite) | **PASS** | All 15 migrations present; `0011`–`0015` `check_schema_readiness()` + 12 negative & overload tests pass in PGlite |
 | Production Supabase State | **UNVERIFIED** | No read-only connection to live Supabase; `0001`–`0002` reported applied, `0003`–`0010` pending |
 | `/api/health` Schema Readiness | **PASS** | `src/app/api/health/route.ts` + `0011_schema_readiness_check.sql` verified via `tests/health-route.test.ts` & PGlite |
 | Vercel Production Config | **UNVERIFIED** | `UNVERIFIED — production environment configuration was not independently inspected.` |

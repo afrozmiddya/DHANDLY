@@ -40,3 +40,10 @@
 
 ## `0010_phase3_mandatory_idempotency.sql` (Verified on PGlite; Pending Production Migration)
 - **Mandatory DB-Level Idempotency:** Replaces `set_opening_balance_tx` and `adjust_stock_tx` to reject `NULL`, empty, or whitespace-only `p_idempotency_key` values at the PostgreSQL boundary, enforcing `idempotency_keys` claim + SHA-256 `payload_hash` conflict protection and `service_role`-only grants.
+
+## `0011_schema_readiness_check.sql` through `0015_enforce_no_rpc_overloads.sql` (Verified on PGlite; Pending Production Migration)
+- **`0011_schema_readiness_check.sql`:** Adds read-only `public.check_schema_readiness()` (`SECURITY DEFINER`, `service_role`-only) for `/api/health` to verify 19 tables, `customer_balances_v`, 6 critical columns, and 17 RPCs in a single round trip without mutating data.
+- **`0012_harden_schema_readiness_signatures.sql`:** Hardens `check_schema_readiness()` to verify RPC argument/return signatures and `service_role`-only grants.
+- **`0013_harden_schema_readiness_catalog_oids.sql`:** Upgrades `check_schema_readiness()` to `SET search_path = pg_catalog, public` with `pg_catalog.*` qualification and ordered `pg_proc.proargtypes` OID + `prorettype` checks.
+- **`0014_harden_public_acl_check.sql`:** Replaces `PUBLIC` check with explicit `pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner)))` (`grantee = 0`, `EXECUTE`) alongside `anon`, `authenticated`, and `service_role`.
+- **`0015_enforce_no_rpc_overloads.sql`:** Enforces `v_total_name_count = 1 AND v_match_count = 1` for all 17 critical RPCs in `public`, rejecting any unexpected same-name overload.
