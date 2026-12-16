@@ -4,6 +4,12 @@
 
 DHANDLY is an AI-powered, chat-first Business Operating System and Digital Khata built for neighbourhood retailers, wholesalers, and distributors (**Buildathon 2026 — Problem Statement 02: Digital Khata for Neighbourhood Retail**).
 
+- **Live Application:** https://dhandly.vercel.app/
+- **GitHub Repository:** https://github.com/afrozmiddya/DHANDLY.git
+- **Presentation Deck:** [docs/slides.pdf](docs/slides.pdf)
+- **Architecture Diagram:** [docs/architecture.png](docs/architecture.png)
+- **Demo Recording Package:** [docs/DEMO_RECORDING_PACKAGE.md](docs/DEMO_RECORDING_PACKAGE.md)
+
 ---
 
 ## 1. Product Overview
@@ -108,3 +114,21 @@ npm run build
 
 - Requires valid `SUPABASE_*`, `GENIFFY_API_KEY`, and `GEMINI_API_KEY` (or `OPENAI_API_KEY`) environment variables for live cloud persistence, memory, and LLM tool calling.
 - Voice input, WhatsApp Business API webhooks, and multi-branch management are planned for the post-Buildathon SaaS expansion phase.
+
+---
+
+## 9. Key Geniffy & AI Source Files
+
+- **Geniffy Scoped Memory Engine:** [`src/lib/geniffy/memory.ts`](src/lib/geniffy/memory.ts) (`retrieveScopedMemory`, `saveCustomerMemory`, `correctCustomerPaymentMemory`, `filterScopedMemories`)
+- **AI Orchestration & Pre-Action Retrieval:** [`src/lib/ai/engine.ts`](src/lib/ai/engine.ts)
+- **Zod-Validated Business Tools:** [`src/lib/ai/tools.ts`](src/lib/ai/tools.ts) (`order.repeat`, `reminder.draft`, `report.daily_deliveries`, `report.daily_collections`)
+
+---
+
+## 10. Pre-Existing Work Disclosure & Known Limitations
+
+- **Pre-Existing Work:** DHANDLY's initial Next.js application, Supabase schema, and core ERP modules existed prior to the Buildathon 2026 event period. During the event period, the team hardened financial RPCs, idempotency, RBAC, and Geniffy shop-scoped / customer-separated memory integration.
+- **Known Limitations / Unverified Production Checks:**
+  - Live `https://dhandly.vercel.app/` health, production Supabase migrations (`0013`–`0015`), and live Geniffy/Gemini/Upstash connectivity require live credentials and network access.
+  - Multi-connection PostgreSQL concurrency tests (`tests/postgres-concurrency.test.ts`, 17 tests) require `TEST_DATABASE_URL` and are skipped locally without a live PostgreSQL instance.
+  - Live AI + Geniffy end-to-end tests (`tests/live-ai-geniffy.test.ts`, 2 tests) require `LIVE_VERIFY=true`.
