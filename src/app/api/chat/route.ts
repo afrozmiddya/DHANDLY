@@ -166,6 +166,10 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    const langCookie = req.cookies.get("dhandly_lang")?.value;
+    const rawLang = (body as { language?: string }).language || langCookie;
+    const language = rawLang === "bn" || rawLang === "hi" ? rawLang : "en";
+
     const response = await runBusinessAssistantTurn({
       shop: ctx.shop,
       userId: ctx.userId,
@@ -173,6 +177,7 @@ export async function POST(req: NextRequest) {
       message: body.message,
       conversationId: body.conversationId,
       messageId: body.messageId,
+      language,
     });
 
     return NextResponse.json(response);

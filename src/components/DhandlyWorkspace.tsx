@@ -23,6 +23,8 @@ import {
   X,
 } from "lucide-react";
 import { DhandlyLogo } from "@/components/DhandlyLogo";
+import { LanguageProvider, useLanguage } from "@/lib/i18n/context";
+import { LANGUAGE_LABELS, type SupportedLanguage } from "@/lib/i18n/translations";
 import { ChatAssistant } from "@/components/ChatAssistant";
 import {
   ProInvoicesModule,
@@ -96,6 +98,15 @@ function formatInr(val: number) {
 }
 
 export function DhandlyWorkspace() {
+  return (
+    <LanguageProvider>
+      <DhandlyWorkspaceInner />
+    </LanguageProvider>
+  );
+}
+
+function DhandlyWorkspaceInner() {
+  const { language, setLanguage, t } = useLanguage();
   const [section, setSection] = useState<SectionKey>("overview");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [data, setData] = useState<DashboardData | null>(null);
@@ -195,6 +206,23 @@ export function DhandlyWorkspace() {
               </span>
             </div>
           </div>
+          <div className="mb-2">
+            <label htmlFor="dhandly-lang-select" className="sr-only">
+              {t.common.selectLanguage}
+            </label>
+            <select
+              id="dhandly-lang-select"
+              value={language}
+              onChange={(e) => setLanguage(e.target.value as SupportedLanguage)}
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
+            >
+              {(Object.keys(LANGUAGE_LABELS) as SupportedLanguage[]).map((code) => (
+                <option key={code} value={code}>
+                  {LANGUAGE_LABELS[code]}
+                </option>
+              ))}
+            </select>
+          </div>
           <button
             type="button"
             onClick={async () => {
@@ -204,7 +232,7 @@ export function DhandlyWorkspace() {
             className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
           >
             <LogOut className="h-3.5 w-3.5" />
-            Sign Out
+            {t.nav.logout}
           </button>
         </div>
       </aside>

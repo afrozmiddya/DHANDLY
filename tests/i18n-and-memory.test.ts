@@ -1,0 +1,113 @@
+import { describe, expect, it } from "vitest";
+import { getTranslation, TRANSLATIONS, type SupportedLanguage } from "@/lib/i18n/translations";
+import { formatCurrency, formatDate, formatNumber } from "@/lib/i18n/format";
+import { filterScopedMemories, retrieveScopedMemory } from "@/lib/geniffy/memory";
+
+describe("Phase 2: Local Language Support (en, bn, hi)", () => {
+  const langs: SupportedLanguage[] = ["en", "bn", "hi"];
+
+  it("provides complete non-empty translations for en, bn, and hi", () => {
+    for (const lang of langs) {
+      const t = getTranslation(lang);
+      expect(t.nav.overview.length).toBeGreaterThan(0);
+      expect(t.nav.assistant.length).toBeGreaterThan(0);
+      expect(t.dashboard.todaysSales.length).toBeGreaterThan(0);
+      expect(t.assistant.confirmAction.length).toBeGreaterThan(0);
+      expect(t.settings.languageTitle.length).toBeGreaterThan(0);
+    }
+    expect(TRANSLATIONS.bn.nav.customers).toBe("গ্রাহক");
+    expect(TRANSLATIONS.hi.nav.customers).toBe("ग्राहक");
+  });
+
+  it("formats currency, numbers, and dates per locale without altering numeric values", () => {
+    expect(formatCurrency(450, "en")).toContain("450");
+    expect(formatCurrency(450, "bn")).toBeTruthy();
+    expect(formatCurrency(450, "hi")).toBeTruthy();
+    expect(formatNumber(1234.5, "en")).toBe("1,234.5");
+    expect(formatDate("2026-12-16T00:00:00Z", "en")).toContain("2026");
+  });
+});
+
+describe("Phase 3: Customer Memory Isolation & Edge Cases (Mocked)", () => {
+  it("strips other customer tags and strips all customer tags when targetCustomerId is unset", () => {
+    const raw = [
+      "[customer:c1] Customer: Priya Sen | Prefers morning delivery",
+      "[customer:c2] Customer: Priya Das | Owes ₹200",
+      "General shop note: Closed on Sunday",
+    ].join("\n");
+
+    const forC1 = filterScopedMemories(raw, "c1");
+    expect(forC1).toContain("Priya Sen");
+    expect(forC1).not.toContain("Priya Das");
+    expect(forC1).toContain("Closed on Sunday");
+
+    const noTarget = filterScopedMemories(raw, undefined);
+    expect(noTarget).not.toContain("Priya Sen");
+    expect(noTarget).not.toContain("Priya Das");
+    expect(noTarget).toContain("Closed on Sunday");
+  });
+
+  it("handles Geniffy API failures gracefully without throwing", async () => {
+    process.env.GENIFFY_API_KEY = "test-key";
+    const failingFactory = () => ({
+      space: () => ({
+        briefing: async () => {
+          throw new Error("Geniffy timeout");
+        },
+        memories: {
+          add: async () => ({ id: "1" }),
+          correct: async () => ({ id: 1, corrected: true }),
+        },
+      }),
+    });
+
+    const res = await retrieveScopedMemory(
+      { shopId: "s1", spaceId: "space_s1", customerId: "c1", customerName: "Priya Sen", query: "rice" },
+      failingFactory
+    );
+    expect(res.used).toBe(true);
+    expect(res.briefingText).toBe("");
+  });
+});
+
+describe("Phase 3: Customer Memory Hardening (Mocked)", () => {
+  it("isolates Shop A and Shop B spaces and Customer A vs Customer B within Shop A", async () => {
+    process.env.GENIFFY_API_KEY = "test-key";
+    const store = new Map<string, string[]>();
+
+    const mockFactory = () => ({
+      space: (spaceId: string) => ({
+        briefing: async (opts?: { project?: string }) => {
+          const lines = store.get(spaceId) || [];
+          return lines.filter((l) => !opts?.project || l.includes(opts.project.replace("customer_", ""))).join("\n");
+        },
+        memories: {
+          add: async (input: { text: string }) => {
+            const existing = store.get(spaceId) || [];
+            existing.push(input.text);
+            store.set(spaceId, existing);
+            return { id: String(existing.length) };
+          },
+          correct: async () => ({ id: 1, corrected: true }),
+        },
+      }),
+    });
+
+    const shopASpace = mockFactory().space("shop_A");
+    await shopASpace.memories.add({ text: "[customer:custA] Customer: Priya Sen | Prefers morning" });
+    await shopASpace.memories.add({ text: "[customer:custB] Customer: Priya Das | Owes ₹200" });
+
+    const recallA = await retrieveScopedMemory(
+      { shopId: "shopA", spaceId: "shop_A", customerId: "custA", customerName: "Priya Sen", query: "delivery" },
+      mockFactory
+    );
+    expect(recallA.briefingText).toContain("Priya Sen");
+    expect(recallA.briefingText).not.toContain("Priya Das");
+
+    const recallShopB = await retrieveScopedMemory(
+      { shopId: "shopB", spaceId: "shop_B", customerId: "custA", customerName: "Priya Sen", query: "delivery" },
+      mockFactory
+    );
+    expect(recallShopB.briefingText).toBe("");
+  });
+});
