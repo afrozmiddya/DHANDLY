@@ -21,6 +21,7 @@ export function handleApiError(err: unknown) {
       INSUFFICIENT_STOCK: 409,
       CONFLICT: 409,
       CONFIG_ERROR: 503,
+      SERVICE_UNAVAILABLE: 503,
     };
     return NextResponse.json({ error: err.message, code: err.code }, { status: statusMap[err.code] });
   }

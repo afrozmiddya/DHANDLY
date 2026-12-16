@@ -737,6 +737,7 @@ async function runGeminiToolLoop(params: {
         res = await fetch(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: AbortSignal.timeout(25000),
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: params.systemPrompt }] },
             contents,
@@ -750,16 +751,30 @@ async function runGeminiToolLoop(params: {
         if (res.ok && !json.error) break;
         const transient = res.status === 429 || res.status === 503 || res.status === 500;
         if (!transient || attempt === 2) {
+          if (transient) {
+            throw new DhandlyError(
+              "AI assistant is temporarily busy. Please try again in a moment.",
+              "SERVICE_UNAVAILABLE"
+            );
+          }
           throw new Error(json.error?.message || `Gemini API error (${res.status})`);
         }
+        const retryAfterSec = Number(res.headers.get("retry-after"));
+        const jitter = Math.floor(Math.random() * 250);
+        const delayMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(retryAfterSec * 1000, 5000)
+          : 800 * Math.pow(2, attempt) + jitter;
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
       } catch (err) {
+        if (err instanceof DhandlyError) throw err;
         const isHttpError =
           err instanceof Error && err.message.startsWith("Gemini API error");
         if (isHttpError || attempt === 2) {
           throw err;
         }
       }
-      await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+      await new Promise((r) => setTimeout(r, 800 * Math.pow(2, attempt) + Math.floor(Math.random() * 250)));
     }
 
     const modelContent = json.candidates?.[0]?.content;

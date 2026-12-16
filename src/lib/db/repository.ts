@@ -38,7 +38,8 @@ export class DhandlyError extends Error {
       | "VALIDATION"
       | "INSUFFICIENT_STOCK"
       | "CONFLICT"
-      | "CONFIG_ERROR" = "VALIDATION"
+      | "CONFIG_ERROR"
+      | "SERVICE_UNAVAILABLE" = "VALIDATION"
   ) {
     super(message);
     this.name = "DhandlyError";
