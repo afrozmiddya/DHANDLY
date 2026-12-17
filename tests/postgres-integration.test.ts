@@ -609,4 +609,33 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
     expect(restored.rows[0].r.ready).toBe(true);
     expect(restored.rows[0].r.missingRpcs).toEqual([]);
   });
+
+  it("11. 0016-0017: detects missing shop_members.preferred_language and passes once 0016 is applied", async () => {
+    const m17 = fs.readFileSync(
+      path.join(process.cwd(), "supabase/migrations/0017_schema_readiness_language_check.sql"),
+      "utf8"
+    );
+    await pg.exec(m17);
+
+    // Before 0016: readiness MUST report shop_members.preferred_language missing
+    const before16 = await pg.query<{
+      r: { ready: boolean; missingColumns: string[] };
+    }>(`SELECT public.check_schema_readiness() AS r`);
+    expect(before16.rows[0].r.ready).toBe(false);
+    expect(before16.rows[0].r.missingColumns).toContain("shop_members.preferred_language");
+
+    // Apply 0016 (idempotently twice) -> readiness becomes true
+    const m16 = fs.readFileSync(
+      path.join(process.cwd(), "supabase/migrations/0016_user_language_preference.sql"),
+      "utf8"
+    );
+    await pg.exec(m16);
+    await pg.exec(m16);
+
+    const after16 = await pg.query<{
+      r: { ready: boolean; missingColumns: string[] };
+    }>(`SELECT public.check_schema_readiness() AS r`);
+    expect(after16.rows[0].r.ready).toBe(true);
+    expect(after16.rows[0].r.missingColumns).toEqual([]);
+  });
 });

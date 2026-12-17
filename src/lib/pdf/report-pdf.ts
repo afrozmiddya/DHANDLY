@@ -75,8 +75,7 @@ export async function generateCustomerLedgerPdfBytes(params: {
       .join(" ")
   );
   if (hasUnicode) {
-    const htmlBytes = await renderHtmlToPdfBytes(html);
-    if (htmlBytes) return htmlBytes;
+    return await renderHtmlToPdfBytes(html);
   }
 
   const pdf = await PDFDocument.create();
@@ -211,8 +210,7 @@ export async function generateSummaryReportPdfBytes(params: {
       .join(" ")
   );
   if (hasUnicode) {
-    const htmlBytes = await renderHtmlToPdfBytes(html);
-    if (htmlBytes) return htmlBytes;
+    return await renderHtmlToPdfBytes(html);
   }
 
   const pdf = await PDFDocument.create();

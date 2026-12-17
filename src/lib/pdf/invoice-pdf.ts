@@ -288,10 +288,7 @@ export async function generateInvoicePdfBytes(params: {
     .join(" ");
 
   if (hasNonWinAnsiChars(allText)) {
-    const htmlBytes = await renderHtmlToPdfBytes(buildInvoiceHtml(params));
-    if (htmlBytes) {
-      return htmlBytes;
-    }
+    return await renderHtmlToPdfBytes(buildInvoiceHtml(params));
   }
   const pdf = await PDFDocument.create();
   const page = pdf.addPage([595.28, 841.89]); // A4 in points

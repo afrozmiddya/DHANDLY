@@ -4,6 +4,9 @@ import { handleApiError } from "@/lib/api-response";
 import { getDashboardSummary } from "@/lib/reports/service";
 import { generateSummaryReportPdfBytes } from "@/lib/pdf/report-pdf";
 
+export const runtime = "nodejs";
+export const maxDuration = 30;
+
 export async function GET(req: NextRequest) {
   try {
     const ctx = await requireShopContext();

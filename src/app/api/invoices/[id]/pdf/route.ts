@@ -4,6 +4,9 @@ import { handleApiError } from "@/lib/api-response";
 import { getInvoiceDetail } from "@/lib/db/erp-repository";
 import { generateInvoicePdfBytes } from "@/lib/pdf/invoice-pdf";
 
+export const runtime = "nodejs";
+export const maxDuration = 30;
+
 export async function GET(
   _req: NextRequest,
   context: { params: Promise<{ id: string }> }

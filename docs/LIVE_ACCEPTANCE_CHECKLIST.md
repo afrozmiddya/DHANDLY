@@ -17,10 +17,10 @@ Run these checks **outside** a network-restricted sandbox with valid credentials
 - [x] Verify repeat-order workflow across 2 separate browser sessions retrieves Geniffy context while reading prices, stock, and historical items from PostgreSQL. *(Verified across 2 separate sessions in `tests/live-ai-geniffy.test.ts`)*
 - [x] Verify `correctCustomerPaymentMemory` updates stale payment memory after a payment or payment correction. *(Passed live in `tests/live-ai-geniffy.test.ts` 3/3 on 2026-12-17)*
 
-## 3. PostgreSQL Migrations (`0001`–`0016`) & Concurrency
+## 3. PostgreSQL Migrations (`0001`–`0017`) & Concurrency
 - [ ] Run `TEST_DATABASE_URL=<disposable-postgres-url> npx vitest run tests/postgres-concurrency.test.ts` and confirm **17/17** pass (`0` skipped). *(BLOCKED: No local PostgreSQL/Docker or disposable `TEST_DATABASE_URL` available)*
-- [ ] Verify production Supabase migration history includes `0001` through `0016`. *(PARTIAL/DEFECT: `check_schema_readiness()` returned `ready: true` for `0001`–`0015`, but `shop_members.preferred_language` from `0016` does NOT exist in production Supabase because `0015` does not list `preferred_language` in `check_schema_readiness`)*
-- [x] Execute `SELECT public.check_schema_readiness();` in Supabase SQL Editor and confirm `ready: true`. *(Verified via read-only RPC call: `ready: true`, `missingRpcs: []`, `missingViews: []`, `missingTables: []`, `missingColumns: []`)*
+- [ ] Verify production Supabase migration history includes `0001` through `0017`. *(PARTIAL/DEFECT: `0001`–`0015` verified via `check_schema_readiness()`; `0016` (`shop_members.preferred_language`) and `0017` (updated `check_schema_readiness()`) are NOT yet applied in production Supabase)*
+- [x] Execute `SELECT public.check_schema_readiness();` in Supabase SQL Editor *(Currently returns `ready: true` for `0001`–`0015`; once `0017` is applied, it will also enforce `0016`'s `shop_members.preferred_language`)*
 
 ## 4. Upstash Redis & Production Health Endpoint
 - [x] Verify `GET https://dhandly.vercel.app/api/health` returns `200 OK` *(Returned `200 OK`, but response lacks `dbConnected`, `schemaReady`, `redisReady` — confirming Vercel production is running an older commit)*

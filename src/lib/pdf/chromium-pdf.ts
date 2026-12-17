@@ -4,8 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import chromium from "@sparticuz/chromium";
+import puppeteer from "puppeteer-core";
+import { DhandlyError } from "@/lib/db/repository";
 
 const execFileAsync = promisify(execFile);
+
+let cachedFontCss: string | null = null;
 
 function toFileUrl(filePath: string): string {
   const resolved = path.resolve(filePath).replace(/\\/g, "/");
@@ -33,11 +38,18 @@ export function findChromiumExecutable(): string | null {
   if (localAppData) {
     const pwDir = path.join(localAppData, "ms-playwright");
     if (fs.existsSync(pwDir)) {
-      const dirs = fs.readdirSync(pwDir).filter((d) => d.startsWith("chromium-") || d.startsWith("chromium_headless_shell-"));
+      const dirs = fs
+        .readdirSync(pwDir)
+        .filter((d) => d.startsWith("chromium-") || d.startsWith("chromium_headless_shell-"));
       for (const dir of dirs) {
         const winExe = path.join(pwDir, dir, "chrome-win64", "chrome.exe");
         if (fs.existsSync(winExe)) return winExe;
-        const headlessExe = path.join(pwDir, dir, "chrome-headless-shell-win64", "chrome-headless-shell.exe");
+        const headlessExe = path.join(
+          pwDir,
+          dir,
+          "chrome-headless-shell-win64",
+          "chrome-headless-shell.exe"
+        );
         if (fs.existsSync(headlessExe)) return headlessExe;
       }
     }
@@ -56,56 +68,123 @@ export function escapeHtml(input: string | number | null | undefined): string {
 }
 
 export function buildNotoFontFaceCss(): string {
+  if (cachedFontCss !== null) return cachedFontCss;
+
   const fontsDir = path.join(process.cwd(), "public", "fonts");
-  const latin = path.join(fontsDir, "NotoSans-Regular.ttf");
-  const bengali = path.join(fontsDir, "NotoSansBengali-Regular.ttf");
-  const devanagari = path.join(fontsDir, "NotoSansDevanagari-Regular.ttf");
+  const specs: Array<{ family: string; file: string }> = [
+    { family: "Noto Sans", file: "NotoSans-Regular.ttf" },
+    { family: "Noto Sans Bengali", file: "NotoSansBengali-Regular.ttf" },
+    { family: "Noto Sans Devanagari", file: "NotoSansDevanagari-Regular.ttf" },
+  ];
 
   const rules: string[] = [];
-  if (fs.existsSync(latin)) {
-    rules.push(`@font-face { font-family: 'Noto Sans'; src: url('${toFileUrl(latin)}') format('truetype'); font-weight: 400; font-style: normal; }`);
+  for (const spec of specs) {
+    const fullPath = path.join(fontsDir, spec.file);
+    if (!fs.existsSync(fullPath)) continue;
+    const b64 = fs.readFileSync(fullPath).toString("base64");
+    rules.push(
+      `@font-face { font-family: '${spec.family}'; src: url('data:font/ttf;base64,${b64}') format('truetype'); font-weight: 400; font-style: normal; }`
+    );
   }
-  if (fs.existsSync(bengali)) {
-    rules.push(`@font-face { font-family: 'Noto Sans Bengali'; src: url('${toFileUrl(bengali)}') format('truetype'); font-weight: 400; font-style: normal; }`);
-  }
-  if (fs.existsSync(devanagari)) {
-    rules.push(`@font-face { font-family: 'Noto Sans Devanagari'; src: url('${toFileUrl(devanagari)}') format('truetype'); font-weight: 400; font-style: normal; }`);
-  }
-  return rules.join("\n");
+  cachedFontCss = rules.join("\n");
+  return cachedFontCss;
 }
 
-export async function renderHtmlToPdfBytes(html: string): Promise<Uint8Array | null> {
-  const exe = findChromiumExecutable();
-  if (!exe) return null;
+async function resolveLaunchOptions(): Promise<{
+  executablePath: string;
+  args: string[];
+}> {
+  const localExe = findChromiumExecutable();
+  if (localExe) {
+    return {
+      executablePath: localExe,
+      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-gpu"],
+    };
+  }
 
-  const id = randomUUID();
-  const tmpDir = os.tmpdir();
-  const htmlPath = path.join(tmpDir, `dhandly-pdf-${id}.html`);
-  const pdfPath = path.join(tmpDir, `dhandly-pdf-${id}.pdf`);
+  if (process.platform === "linux" || process.env.VERCEL === "1") {
+    const sparticuzExe = await chromium.executablePath();
+    if (sparticuzExe) {
+      return {
+        executablePath: sparticuzExe,
+        args: [...chromium.args, "--no-sandbox", "--disable-setuid-sandbox"],
+      };
+    }
+  }
 
+  throw new DhandlyError(
+    "Unicode PDF rendering is unavailable because no Chromium executable was found.",
+    "SERVICE_UNAVAILABLE"
+  );
+}
+
+export async function renderHtmlToPdfBytes(html: string): Promise<Uint8Array> {
+  const { executablePath, args } = await resolveLaunchOptions();
+
+  let browser: Awaited<ReturnType<typeof puppeteer.launch>> | null = null;
   try {
-    fs.writeFileSync(htmlPath, html, "utf8");
-    await execFileAsync(
-      exe,
-      [
-        "--headless=new",
-        "--disable-gpu",
-        "--no-sandbox",
-        "--allow-file-access-from-files",
-        "--no-pdf-header-footer",
-        `--print-to-pdf=${pdfPath}`,
-        toFileUrl(htmlPath),
-      ],
-      { timeout: 25000 }
+    browser = await puppeteer.launch({
+      executablePath,
+      args,
+      headless: true,
+    });
+    const page = await browser.newPage();
+    await page.setContent(html, { waitUntil: "load" });
+    await page.evaluate(() => document.fonts.ready);
+    const pdfBuffer = await page.pdf({
+      format: "A4",
+      printBackground: true,
+      margin: { top: "12mm", right: "12mm", bottom: "12mm", left: "12mm" },
+    });
+    return new Uint8Array(pdfBuffer);
+  } catch (puppeteerErr) {
+    // Fallback to direct headless CLI only if local Chrome/Edge rejected puppeteer pipe
+    const localExe = findChromiumExecutable();
+    if (localExe) {
+      const id = randomUUID();
+      const tmpDir = os.tmpdir();
+      const htmlPath = path.join(tmpDir, `dhandly-pdf-${id}.html`);
+      const pdfPath = path.join(tmpDir, `dhandly-pdf-${id}.pdf`);
+      try {
+        fs.writeFileSync(htmlPath, html, "utf8");
+        await execFileAsync(
+          localExe,
+          [
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--no-pdf-header-footer",
+            `--print-to-pdf=${pdfPath}`,
+            toFileUrl(htmlPath),
+          ],
+          { timeout: 25000 }
+        );
+        if (fs.existsSync(pdfPath)) {
+          return new Uint8Array(fs.readFileSync(pdfPath));
+        }
+      } catch {
+        // Fall through to structured operational error below
+      } finally {
+        try {
+          if (fs.existsSync(htmlPath)) fs.unlinkSync(htmlPath);
+        } catch {}
+        try {
+          if (fs.existsSync(pdfPath)) fs.unlinkSync(pdfPath);
+        } catch {}
+      }
+    }
+
+    const msg = puppeteerErr instanceof Error ? puppeteerErr.message : String(puppeteerErr);
+    console.error(
+      `[UnicodePDF] Failed to render PDF (platform=${process.platform}, vercel=${Boolean(process.env.VERCEL)}): ${msg}`
     );
-    if (!fs.existsSync(pdfPath)) return null;
-    return new Uint8Array(fs.readFileSync(pdfPath));
+    throw new DhandlyError(
+      "Unicode PDF generation failed because the headless Chromium engine could not render this document.",
+      "SERVICE_UNAVAILABLE"
+    );
   } finally {
-    try {
-      if (fs.existsSync(htmlPath)) fs.unlinkSync(htmlPath);
-    } catch {}
-    try {
-      if (fs.existsSync(pdfPath)) fs.unlinkSync(pdfPath);
-    } catch {}
+    if (browser) {
+      await browser.close().catch(() => {});
+    }
   }
 }
