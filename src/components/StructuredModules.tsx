@@ -12,6 +12,7 @@ import {
   Send,
 } from "lucide-react";
 import { CustomerProfileView } from "@/components/ErpModules";
+import { useLanguage } from "@/lib/i18n/context";
 import type {
   BusinessSettings,
   CustomerWithBalance,
@@ -53,6 +54,7 @@ export function CustomersModule({
   onNotify: (msg: string, type?: "success" | "error") => void;
   onRefresh: () => void;
 }) {
+  const { t } = useLanguage();
   const [customers, setCustomers] = useState<CustomerWithBalance[]>([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -189,7 +191,7 @@ export function CustomersModule({
           type="text"
           value={name}
           onChange={(e) => setName(e.target.value)}
-          placeholder="Customer name *"
+          placeholder={`${t.modules.customerName} *`}
           required
           className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs focus:border-teal-600 focus:outline-none"
         />
@@ -213,7 +215,7 @@ export function CustomersModule({
           className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-800 disabled:opacity-50"
         >
           <Plus className="h-3.5 w-3.5" />
-          Add Customer
+          {t.modules.addCustomer}
         </button>
       </form>
 
@@ -293,6 +295,7 @@ export function ProductsModule({
   onNotify: (msg: string, type?: "success" | "error") => void;
   onRefresh: () => void;
 }) {
+  const { t } = useLanguage();
   const [products, setProducts] = useState<Product[]>([]);
   const [name, setName] = useState("");
   const [unit, setUnit] = useState("kg");
@@ -364,7 +367,7 @@ export function ProductsModule({
           type="text"
           value={name}
           onChange={(e) => setName(e.target.value)}
-          placeholder="Product name *"
+          placeholder={`${t.modules.productName} *`}
           required
           className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
         />
@@ -397,7 +400,7 @@ export function ProductsModule({
           className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-800"
         >
           <Plus className="h-3.5 w-3.5" />
-          Add Product
+          {t.modules.addProduct}
         </button>
       </form>
 
@@ -572,6 +575,7 @@ export function PaymentsModule({
   onRefresh: () => void;
 }) {
   const [payments, setPayments] = useState<Payment[]>([]);
+  const { t } = useLanguage();
   const [customers, setCustomers] = useState<CustomerWithBalance[]>([]);
   const [customerId, setCustomerId] = useState("");
   const [amount, setAmount] = useState("");
@@ -675,7 +679,7 @@ export function PaymentsModule({
           disabled={submitting}
           className="rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-800 disabled:opacity-50"
         >
-          {submitting ? "Recording..." : "Record Payment"}
+          {submitting ? t.common.loading : t.modules.recordPayment}
         </button>
       </form>
 

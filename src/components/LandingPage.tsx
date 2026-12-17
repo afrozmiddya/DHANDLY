@@ -24,6 +24,8 @@ import {
   X,
 } from "lucide-react";
 import { DhandlyLogo } from "@/components/DhandlyLogo";
+import { LanguageProvider, useLanguage } from "@/lib/i18n/context";
+import { LANGUAGE_LABELS, type SupportedLanguage } from "@/lib/i18n/translations";
 
 const PROBLEMS = [
   {
@@ -111,6 +113,15 @@ const FAQS = [
 ];
 
 export function LandingPage() {
+  return (
+    <LanguageProvider>
+      <LandingPageInner />
+    </LanguageProvider>
+  );
+}
+
+function LandingPageInner() {
+  const { language, setLanguage, t } = useLanguage();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [openFaq, setOpenFaq] = useState<number | null>(0);
 
@@ -125,34 +136,46 @@ export function LandingPage() {
 
           <nav className="hidden lg:flex items-center gap-7 text-sm font-medium text-slate-600">
             <a href="#problem" className="hover:text-slate-900 transition-colors">
-              Why DHANDLY
+              {t.landing.whyDhandly}
             </a>
             <a href="#features" className="hover:text-slate-900 transition-colors">
-              Features
+              {t.landing.features}
             </a>
             <a href="#how-it-works" className="hover:text-slate-900 transition-colors">
-              How It Works
+              {t.landing.howItWorks}
             </a>
             <a href="#preview" className="hover:text-slate-900 transition-colors">
-              Product Preview
+              {t.landing.preview}
             </a>
             <a href="#faq" className="hover:text-slate-900 transition-colors">
-              FAQ
+              {t.landing.faq}
             </a>
           </nav>
 
           <div className="hidden lg:flex items-center gap-3">
+            <select
+              aria-label={t.common.selectLanguage}
+              value={language}
+              onChange={(e) => setLanguage(e.target.value as SupportedLanguage)}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
+            >
+              {(Object.keys(LANGUAGE_LABELS) as SupportedLanguage[]).map((code) => (
+                <option key={code} value={code}>
+                  {LANGUAGE_LABELS[code]}
+                </option>
+              ))}
+            </select>
             <Link
               href="/login"
               className="rounded-lg px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 transition-colors"
             >
-              Sign In
+              {t.landing.signIn}
             </Link>
             <Link
               href="/login"
               className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-4 py-2 text-sm font-medium text-white shadow-xs hover:bg-teal-800 transition-colors"
             >
-              Open Workspace
+              {t.landing.openWorkspace}
               <ArrowRight className="h-4 w-4" />
             </Link>
           </div>

@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
+import { useLanguage } from "@/lib/i18n/context";
 import {
   ArrowLeft,
   Download,
@@ -38,6 +39,7 @@ export function CustomerProfileView({
   onNotify: (msg: string, type?: "success" | "error") => void;
   onRefresh: () => void;
 }) {
+  const { t } = useLanguage();
   const [tab, setTab] = useState<"overview" | "invoices" | "payments" | "returns" | "ledger" | "activity">("overview");
   const [profile, setProfile] = useState<{
     customer: CustomerWithBalance;
@@ -110,7 +112,7 @@ export function CustomerProfileView({
     URL.revokeObjectURL(url);
   }
 
-  if (!profile) return <div className="text-xs text-slate-500 p-4">Loading customer profile...</div>;
+  if (!profile) return <div className="text-xs text-slate-500 p-4">{t.common.loading}</div>;
 
   const { customer } = profile;
 
@@ -730,6 +732,7 @@ export function ReturnsModule({
   onNotify: (msg: string, type?: "success" | "error") => void;
   onRefresh: () => void;
 }) {
+  const { t } = useLanguage();
   const [returns, setReturns] = useState<ProductReturn[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [invoiceId, setInvoiceId] = useState("");
@@ -794,7 +797,7 @@ export function ReturnsModule({
   return (
     <div className="space-y-4">
       <div>
-        <h2 className="text-lg font-semibold text-slate-900">Product Returns &amp; Refunds</h2>
+        <h2 className="text-lg font-semibold text-slate-900">{t.modules.returnsTitle}</h2>
         <p className="text-xs text-slate-500">
           Validated against original invoice quantities with conditional stock restoration and ledger credit.
         </p>
@@ -865,6 +868,7 @@ export function SuppliersPurchasesModule({
   onNotify: (msg: string, type?: "success" | "error") => void;
   onRefresh: () => void;
 }) {
+  const { t } = useLanguage();
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
@@ -942,7 +946,7 @@ export function SuppliersPurchasesModule({
   return (
     <div className="space-y-6">
       <div>
-        <h2 className="text-lg font-semibold text-slate-900">Suppliers &amp; Purchases</h2>
+        <h2 className="text-lg font-semibold text-slate-900">{t.modules.suppliersTitle}</h2>
         <p className="text-xs text-slate-500">
           Record wholesale stock purchases separately from operational expenses with automatic stock &amp; supplier ledger updates.
         </p>

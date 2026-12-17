@@ -57,6 +57,35 @@ export interface TranslationDictionary {
     languageDescription: string;
     savedNotice: string;
   };
+  modules: {
+    addCustomer: string;
+    customerName: string;
+    phone: string;
+    address: string;
+    addProduct: string;
+    productName: string;
+    price: string;
+    stock: string;
+    createOrder: string;
+    recordPayment: string;
+    recordExpense: string;
+    downloadPdf: string;
+    ledgerTitle: string;
+    invoicesTitle: string;
+    returnsTitle: string;
+    suppliersTitle: string;
+    dailyDeliveries: string;
+    dailyCollections: string;
+  };
+  landing: {
+    whyDhandly: string;
+    features: string;
+    howItWorks: string;
+    preview: string;
+    faq: string;
+    signIn: string;
+    openWorkspace: string;
+  };
 }
 
 export const TRANSLATIONS: Record<SupportedLanguage, TranslationDictionary> = {
@@ -111,6 +140,35 @@ export const TRANSLATIONS: Record<SupportedLanguage, TranslationDictionary> = {
       languageDescription: "Choose your preferred language for the interface and AI assistant.",
       savedNotice: "Language preference saved.",
     },
+    modules: {
+      addCustomer: "Add Customer",
+      customerName: "Customer Name",
+      phone: "Phone",
+      address: "Address",
+      addProduct: "Add Product",
+      productName: "Product Name",
+      price: "Price",
+      stock: "Stock",
+      createOrder: "Create Order",
+      recordPayment: "Record Payment",
+      recordExpense: "Record Expense",
+      downloadPdf: "Download PDF",
+      ledgerTitle: "Customer Ledger",
+      invoicesTitle: "Invoices",
+      returnsTitle: "Returns & Adjustments",
+      suppliersTitle: "Suppliers & Purchases",
+      dailyDeliveries: "Pending Deliveries",
+      dailyCollections: "Due Collections",
+    },
+    landing: {
+      whyDhandly: "Why DHANDLY",
+      features: "Features",
+      howItWorks: "How It Works",
+      preview: "Product Preview",
+      faq: "FAQ",
+      signIn: "Sign In",
+      openWorkspace: "Open Workspace",
+    },
   },
   bn: {
     nav: {
@@ -163,6 +221,35 @@ export const TRANSLATIONS: Record<SupportedLanguage, TranslationDictionary> = {
       languageDescription: "ইন্টারফেস এবং এআই সহকারীর জন্য আপনার পছন্দের ভাষা বেছে নিন।",
       savedNotice: "ভাষার পছন্দ সংরক্ষিত হয়েছে।",
     },
+    modules: {
+      addCustomer: "গ্রাহক যোগ করুন",
+      customerName: "গ্রাহকের নাম",
+      phone: "ফোন",
+      address: "ঠিকানা",
+      addProduct: "পণ্য যোগ করুন",
+      productName: "পণ্যের নাম",
+      price: "মূল্য",
+      stock: "স্টক",
+      createOrder: "অর্ডার তৈরি করুন",
+      recordPayment: "পেমেন্ট রেকর্ড করুন",
+      recordExpense: "খরচ রেকর্ড করুন",
+      downloadPdf: "পিডিএফ ডাউনলোড",
+      ledgerTitle: "গ্রাহক লেজার",
+      invoicesTitle: "ইনভয়েস",
+      returnsTitle: "রিটার্ন ও সমন্বয়",
+      suppliersTitle: "সরবরাহকারী ও ক্রয়",
+      dailyDeliveries: "বাকি ডেলিভারি",
+      dailyCollections: "বাকি আদায়",
+    },
+    landing: {
+      whyDhandly: "কেন DHANDLY",
+      features: "বৈশিষ্ট্য",
+      howItWorks: "কিভাবে কাজ করে",
+      preview: "প্রোডাক্ট প্রিভিউ",
+      faq: "প্রশ্নোত্তর",
+      signIn: "সাইন ইন",
+      openWorkspace: "ওয়ার্কস্পেস খুলুন",
+    },
   },
   hi: {
     nav: {
@@ -214,6 +301,35 @@ export const TRANSLATIONS: Record<SupportedLanguage, TranslationDictionary> = {
       languageTitle: "उपयोगकर्ता भाषा प्राथमिकता",
       languageDescription: "इंटरफ़ेस और एआई सहायक के लिए अपनी पसंदीदा भाषा चुनें।",
       savedNotice: "भाषा प्राथमिकता सहेजी गई।",
+    },
+    modules: {
+      addCustomer: "ग्राहक जोड़ें",
+      customerName: "ग्राहक का नाम",
+      phone: "फ़ोन",
+      address: "पता",
+      addProduct: "उत्पाद जोड़ें",
+      productName: "उत्पाद का नाम",
+      price: "कीमत",
+      stock: "स्टॉक",
+      createOrder: "ऑर्डर बनाएं",
+      recordPayment: "भुगतान दर्ज करें",
+      recordExpense: "खर्च दर्ज करें",
+      downloadPdf: "पीडीएफ डाउनलोड करें",
+      ledgerTitle: "ग्राहक खाता बही",
+      invoicesTitle: "इनवॉइस",
+      returnsTitle: "रिटर्न और समायोजन",
+      suppliersTitle: "आपूर्तिकर्ता और खरीद",
+      dailyDeliveries: "बाकी डिलीवरी",
+      dailyCollections: "बाकी वसूली",
+    },
+    landing: {
+      whyDhandly: "DHANDLY क्यों",
+      features: "विशेषताएं",
+      howItWorks: "यह कैसे काम करता है",
+      preview: "प्रोडक्ट प्रीव्यू",
+      faq: "सामान्य प्रश्न",
+      signIn: "साइन इन",
+      openWorkspace: "वर्कस्पेस खोलें",
     },
   },
 };

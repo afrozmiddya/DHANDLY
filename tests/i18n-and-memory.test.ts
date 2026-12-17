@@ -7,16 +7,31 @@ describe("Phase 2: Local Language Support (en, bn, hi)", () => {
   const langs: SupportedLanguage[] = ["en", "bn", "hi"];
 
   it("provides complete non-empty translations for en, bn, and hi", () => {
+    const collectLeafPaths = (obj: Record<string, unknown>, prefix = ""): string[] => {
+      const paths: string[] = [];
+      for (const [k, v] of Object.entries(obj)) {
+        const next = prefix ? `${prefix}.${k}` : k;
+        if (v && typeof v === "object") {
+          paths.push(...collectLeafPaths(v as Record<string, unknown>, next));
+        } else {
+          expect(typeof v).toBe("string");
+          expect(String(v).trim().length).toBeGreaterThan(0);
+          paths.push(next);
+        }
+      }
+      return paths.sort();
+    };
+
+    const enPaths = collectLeafPaths(TRANSLATIONS.en as unknown as Record<string, unknown>);
     for (const lang of langs) {
       const t = getTranslation(lang);
-      expect(t.nav.overview.length).toBeGreaterThan(0);
-      expect(t.nav.assistant.length).toBeGreaterThan(0);
-      expect(t.dashboard.todaysSales.length).toBeGreaterThan(0);
-      expect(t.assistant.confirmAction.length).toBeGreaterThan(0);
-      expect(t.settings.languageTitle.length).toBeGreaterThan(0);
+      const langPaths = collectLeafPaths(t as unknown as Record<string, unknown>);
+      expect(langPaths).toEqual(enPaths);
     }
     expect(TRANSLATIONS.bn.nav.customers).toBe("গ্রাহক");
     expect(TRANSLATIONS.hi.nav.customers).toBe("ग्राहक");
+    expect(TRANSLATIONS.bn.modules.addCustomer).toBe("গ্রাহক যোগ করুন");
+    expect(TRANSLATIONS.hi.modules.addCustomer).toBe("ग्राहक जोड़ें");
   });
 
   it("formats currency, numbers, and dates per locale without altering numeric values", () => {
