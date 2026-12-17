@@ -1766,3 +1766,382 @@ export async function updateExpenseDetails(
   });
   return { ...data, amount: Number(data.amount) };
 }
+
+
+// ------------------------------------------------------------------------------
+// 7. Operational Updates: Delivery Status, Collection Reminders, Suppliers, Purchase Returns
+// ------------------------------------------------------------------------------
+
+export async function updateOrderDeliveryStatus(
+  shopId: string,
+  orderId: string,
+  input: {
+    deliveryStatus: "pending" | "scheduled" | "delivered" | "pickup";
+    deliveryDate?: string | null;
+    userId?: string;
+  }
+) {
+  const now = new Date().toISOString();
+  const nextStatus = input.deliveryStatus === "delivered" ? "delivered" : undefined;
+
+  if (shouldUseLocal()) {
+    const ds = getOrCreateShopDataset(shopId);
+    const order = ds.orders.find((o) => o.id === orderId);
+    if (!order) throw new DhandlyError("Order not found.", "NOT_FOUND");
+    if (order.status === "cancelled") {
+      throw new DhandlyError("Cannot update delivery status on a cancelled order.", "CONFLICT");
+    }
+    order.delivery_status = input.deliveryStatus;
+    if (input.deliveryDate !== undefined) order.delivery_date = input.deliveryDate;
+    if (nextStatus) order.status = nextStatus;
+    order.updated_at = now;
+    await logActivity(shopId, {
+      actorUserId: input.userId,
+      actionType: "order.delivery_update",
+      entityType: "order",
+      entityId: order.id,
+      summary: `Updated delivery status for ${order.order_number} to ${input.deliveryStatus}`,
+    });
+    return order;
+  }
+
+  const db = getAdmin();
+  const { data: existing, error: fetchErr } = await db
+    .from("orders")
+    .select("*")
+    .eq("id", orderId)
+    .eq("shop_id", shopId)
+    .maybeSingle();
+  if (fetchErr || !existing) throw new DhandlyError("Order not found.", "NOT_FOUND");
+  if (existing.status === "cancelled") {
+    throw new DhandlyError("Cannot update delivery status on a cancelled order.", "CONFLICT");
+  }
+
+  const patch: Record<string, unknown> = {
+    delivery_status: input.deliveryStatus,
+    updated_at: now,
+  };
+  if (input.deliveryDate !== undefined) patch.delivery_date = input.deliveryDate;
+  if (nextStatus) patch.status = nextStatus;
+
+  const { data, error } = await db
+    .from("orders")
+    .update(patch)
+    .eq("id", orderId)
+    .eq("shop_id", shopId)
+    .select("*")
+    .single();
+  if (error) throw new Error(error.message);
+  await logActivity(shopId, {
+    actorUserId: input.userId,
+    actionType: "order.delivery_update",
+    entityType: "order",
+    entityId: orderId,
+    summary: `Updated delivery status for ${data.order_number} to ${input.deliveryStatus}`,
+  });
+  return data;
+}
+
+export async function updateReminderStatus(
+  shopId: string,
+  reminderId: string,
+  status: "draft" | "sent" | "resolved" | "dismissed",
+  userId?: string
+) {
+  const now = new Date().toISOString();
+  if (shouldUseLocal()) {
+    const ds = getOrCreateShopDataset(shopId);
+    const rem = ds.reminders.find((r) => r.id === reminderId);
+    if (!rem) throw new DhandlyError("Reminder not found.", "NOT_FOUND");
+    rem.status = status;
+    rem.updated_at = now;
+    await logActivity(shopId, {
+      actorUserId: userId,
+      actionType: "reminder.status_update",
+      entityType: "reminder",
+      entityId: rem.id,
+      summary: `Updated reminder status to ${status}`,
+    });
+    return rem;
+  }
+
+  const db = getAdmin();
+  const { data, error } = await db
+    .from("reminders")
+    .update({ status, updated_at: now })
+    .eq("id", reminderId)
+    .eq("shop_id", shopId)
+    .select("*")
+    .maybeSingle();
+  if (error || !data) throw new DhandlyError(error?.message || "Reminder not found", "NOT_FOUND");
+  await logActivity(shopId, {
+    actorUserId: userId,
+    actionType: "reminder.status_update",
+    entityType: "reminder",
+    entityId: reminderId,
+    summary: `Updated reminder status to ${status}`,
+  });
+  return data;
+}
+
+export async function updateSupplierDetails(
+  shopId: string,
+  supplierId: string,
+  patch: Partial<{
+    name: string;
+    phone: string | null;
+    email: string | null;
+    address: string | null;
+    gstin: string | null;
+    notes: string | null;
+    is_active: boolean;
+  }>,
+  userId?: string
+): Promise<Supplier> {
+  const now = new Date().toISOString();
+  if (shouldUseLocal()) {
+    const ds = getOrCreateShopDataset(shopId);
+    const sup = ds.suppliers.find((s) => s.id === supplierId);
+    if (!sup) throw new DhandlyError("Supplier not found.", "NOT_FOUND");
+    Object.assign(sup, patch, { updated_at: now });
+    await logActivity(shopId, {
+      actorUserId: userId,
+      actionType: "supplier.update",
+      entityType: "supplier",
+      entityId: supplierId,
+      summary: `Updated supplier ${sup.name}`,
+    });
+    return sup;
+  }
+
+  const db = getAdmin();
+  const { data, error } = await db
+    .from("suppliers")
+    .update({ ...patch, updated_at: now })
+    .eq("id", supplierId)
+    .eq("shop_id", shopId)
+    .select("*")
+    .maybeSingle();
+  if (error || !data) throw new DhandlyError(error?.message || "Supplier not found", "NOT_FOUND");
+  await logActivity(shopId, {
+    actorUserId: userId,
+    actionType: "supplier.update",
+    entityType: "supplier",
+    entityId: supplierId,
+    summary: `Updated supplier ${data.name}`,
+  });
+  return data;
+}
+
+export async function returnPurchaseItems(
+  shopId: string,
+  input: {
+    purchaseId: string;
+    items: Array<{ productId: string; quantity: number }>;
+    reason?: string;
+    idempotencyKey: string;
+    userId?: string;
+  }
+): Promise<{
+  purchaseId: string;
+  returnAmount: number;
+  adjustedTotal: number;
+  idempotentReplay?: boolean;
+}> {
+  if (input.items.length === 0) {
+    throw new DhandlyError("At least one item is required for purchase return.", "VALIDATION");
+  }
+  if (!input.idempotencyKey.trim()) {
+    throw new DhandlyError("idempotencyKey is required for purchase return.", "VALIDATION");
+  }
+  const now = new Date().toISOString();
+  const payloadHash = computePayloadHash({
+    shopId,
+    purchaseId: input.purchaseId,
+    items: input.items,
+  });
+
+  if (shouldUseLocal()) {
+    const ds = getOrCreateShopDataset(shopId);
+    const replayed = checkLocalIdempotency<{
+      purchaseId: string;
+      returnAmount: number;
+      adjustedTotal: number;
+      idempotentReplay?: boolean;
+    }>(ds, input.idempotencyKey.trim(), "purchase.return", payloadHash);
+    if (replayed) return replayed;
+
+    const pur = ds.purchases.find((p) => p.id === input.purchaseId);
+    if (!pur) throw new DhandlyError("Purchase not found.", "NOT_FOUND");
+    const purItems = ds.purchaseItems.filter((pi) => pi.purchase_id === pur.id);
+
+    let returnPaise = 0;
+    for (const reqItem of input.items) {
+      if (reqItem.quantity <= 0) throw new DhandlyError("Return quantity must be positive.", "VALIDATION");
+      const pItem = purItems.find((pi) => pi.product_id === reqItem.productId);
+      if (!pItem) throw new DhandlyError("Product not found on this purchase.", "VALIDATION");
+      if (reqItem.quantity > pItem.quantity) {
+        throw new DhandlyError("Return quantity exceeds purchased quantity.", "VALIDATION");
+      }
+      const prod = ds.products.find((p) => p.id === reqItem.productId);
+      if (!prod || prod.stock_qty < reqItem.quantity) {
+        throw new DhandlyError("Insufficient stock to return purchased items.", "INSUFFICIENT_STOCK");
+      }
+      const lineReturn = Math.round(toPaise(pItem.unit_cost) * reqItem.quantity);
+      returnPaise += lineReturn;
+      pItem.quantity = Number((pItem.quantity - reqItem.quantity).toFixed(3));
+      pItem.line_total = fromPaise(Math.round(toPaise(pItem.unit_cost) * pItem.quantity));
+      prod.stock_qty = Number((prod.stock_qty - reqItem.quantity).toFixed(3));
+      prod.updated_at = now;
+      ds.stockMovements.unshift({
+        id: randomUUID(),
+        shop_id: shopId,
+        product_id: prod.id,
+        product_name: prod.name,
+        movement_type: "return",
+        quantity_delta: -reqItem.quantity,
+        balance_after: prod.stock_qty,
+        reference_type: "purchase_return",
+        reference_id: pur.id,
+        notes: input.reason || `Purchase return on ${pur.purchase_number}`,
+        created_at: now,
+      });
+    }
+
+    const returnAmount = fromPaise(returnPaise);
+    pur.total_amount = Math.max(0, Number((pur.total_amount - returnAmount).toFixed(2)));
+
+    ds.supplierLedger.unshift({
+      id: randomUUID(),
+      shop_id: shopId,
+      supplier_id: pur.supplier_id,
+      entry_type: "manual_adjustment",
+      reference_number: pur.purchase_number,
+      debit: returnAmount,
+      credit: 0,
+      description: `Purchase return on ${pur.purchase_number}${input.reason ? `: ${input.reason}` : ""}`,
+      entry_date: now.slice(0, 10),
+      created_at: now,
+    });
+
+    await logActivity(shopId, {
+      actorUserId: input.userId,
+      actionType: "purchase.return",
+      entityType: "purchase",
+      entityId: pur.id,
+      summary: `Returned ₹${returnAmount} on purchase ${pur.purchase_number}`,
+    });
+
+    const out = { purchaseId: pur.id, returnAmount, adjustedTotal: pur.total_amount };
+    saveLocalIdempotency(ds, input.idempotencyKey.trim(), "purchase.return", payloadHash, out);
+    return out;
+  }
+
+  const db = getAdmin();
+  const { data: existingIdem } = await db
+    .from("idempotency_keys")
+    .select("response")
+    .eq("shop_id", shopId)
+    .eq("key", input.idempotencyKey.trim())
+    .eq("operation", "purchase.return")
+    .maybeSingle();
+  if (existingIdem?.response) {
+    return { ...(existingIdem.response as { purchaseId: string; returnAmount: number; adjustedTotal: number }), idempotentReplay: true };
+  }
+
+  const { data: pur, error: pErr } = await db
+    .from("purchases")
+    .select("*")
+    .eq("id", input.purchaseId)
+    .eq("shop_id", shopId)
+    .maybeSingle();
+  if (pErr || !pur) throw new DhandlyError("Purchase not found.", "NOT_FOUND");
+
+  const { data: purItems } = await db
+    .from("purchase_items")
+    .select("*")
+    .eq("purchase_id", pur.id)
+    .eq("shop_id", shopId);
+
+  let returnPaise = 0;
+  for (const reqItem of input.items) {
+    if (reqItem.quantity <= 0) throw new DhandlyError("Return quantity must be positive.", "VALIDATION");
+    const pItem = (purItems || []).find((pi) => pi.product_id === reqItem.productId);
+    if (!pItem) throw new DhandlyError("Product not found on this purchase.", "VALIDATION");
+    if (reqItem.quantity > Number(pItem.quantity)) {
+      throw new DhandlyError("Return quantity exceeds purchased quantity.", "VALIDATION");
+    }
+    const { data: prod } = await db
+      .from("products")
+      .select("id, stock_qty")
+      .eq("id", reqItem.productId)
+      .eq("shop_id", shopId)
+      .maybeSingle();
+    if (!prod || Number(prod.stock_qty) < reqItem.quantity) {
+      throw new DhandlyError("Insufficient stock to return purchased items.", "INSUFFICIENT_STOCK");
+    }
+
+    const lineReturn = Math.round(toPaise(Number(pItem.unit_cost)) * reqItem.quantity);
+    returnPaise += lineReturn;
+    const nextQty = Number((Number(pItem.quantity) - reqItem.quantity).toFixed(3));
+    await db
+      .from("purchase_items")
+      .update({
+        quantity: nextQty,
+        line_total: fromPaise(Math.round(toPaise(Number(pItem.unit_cost)) * nextQty)),
+      })
+      .eq("id", pItem.id)
+      .eq("shop_id", shopId);
+    await db
+      .from("products")
+      .update({ stock_qty: Number((Number(prod.stock_qty) - reqItem.quantity).toFixed(3)), updated_at: now })
+      .eq("id", prod.id)
+      .eq("shop_id", shopId);
+    await db.from("stock_movements").insert({
+      shop_id: shopId,
+      product_id: prod.id,
+      movement_type: "return",
+      quantity_delta: -reqItem.quantity,
+      reference_type: "purchase_return",
+      reference_id: pur.id,
+      reason: input.reason || `Purchase return on ${pur.purchase_number}`,
+    });
+  }
+
+  const returnAmount = fromPaise(returnPaise);
+  const adjustedTotal = Math.max(0, Number((Number(pur.total_amount) - returnAmount).toFixed(2)));
+  await db
+    .from("purchases")
+    .update({ total_amount: adjustedTotal })
+    .eq("id", pur.id)
+    .eq("shop_id", shopId);
+
+  await db.from("supplier_ledger_entries").insert({
+    shop_id: shopId,
+    supplier_id: pur.supplier_id,
+    entry_type: "manual_adjustment",
+    reference_type: "purchase_return",
+    reference_id: pur.id,
+    debit_amount: returnAmount,
+    credit_amount: 0,
+    description: `Purchase return on ${pur.purchase_number}${input.reason ? `: ${input.reason}` : ""}`,
+    entry_date: now.slice(0, 10),
+  });
+
+  await logActivity(shopId, {
+    actorUserId: input.userId,
+    actionType: "purchase.return",
+    entityType: "purchase",
+    entityId: pur.id,
+    summary: `Returned ₹${returnAmount} on purchase ${pur.purchase_number}`,
+  });
+
+  const out = { purchaseId: pur.id, returnAmount, adjustedTotal };
+  await db.from("idempotency_keys").insert({
+    shop_id: shopId,
+    key: input.idempotencyKey.trim(),
+    operation: "purchase.return",
+    response: out,
+  });
+  return out;
+}

@@ -708,6 +708,62 @@ export function buildGeminiContents(
   return contents;
 }
 
+export function redactProviderSecrets(text: string): string {
+  return text
+    .replace(/([?&]key=)[^&\s]+/gi, "$1[REDACTED]")
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_GEMINI_KEY]")
+    .replace(/sk-[0-9A-Za-z_-]{20,}/g, "[REDACTED_OPENAI_KEY]");
+}
+
+export function classifyGeminiFailure(params: {
+  status?: number;
+  upstreamMessage?: string;
+  err?: unknown;
+}): DhandlyError {
+  const status = params.status;
+  const msg = (params.upstreamMessage || "").toLowerCase();
+
+  if (status === 401 || status === 403) {
+    return new DhandlyError(
+      "AI provider authentication or permission failed. Please check Gemini API configuration.",
+      "CONFIG_ERROR"
+    );
+  }
+  if (status === 429 || msg.includes("quota") || msg.includes("resource_exhausted")) {
+    return new DhandlyError(
+      "AI assistant rate limit or quota reached. Please try again shortly.",
+      "SERVICE_UNAVAILABLE"
+    );
+  }
+  if (status === 500 || status === 502 || status === 503 || status === 504) {
+    return new DhandlyError(
+      "AI assistant is temporarily busy. Please try again in a moment.",
+      "SERVICE_UNAVAILABLE"
+    );
+  }
+  if (
+    params.err instanceof Error &&
+    (params.err.name === "TimeoutError" ||
+      params.err.name === "AbortError" ||
+      /fetch failed|network|econnreset|etimedout|enotfound/i.test(params.err.message))
+  ) {
+    return new DhandlyError(
+      "AI provider request timed out or could not be reached. Please try again.",
+      "SERVICE_UNAVAILABLE"
+    );
+  }
+  if (status === 404) {
+    return new DhandlyError(
+      "Configured AI model is unavailable. Please verify AI_MODEL configuration.",
+      "CONFIG_ERROR"
+    );
+  }
+  return new DhandlyError(
+    "AI assistant encountered an unexpected provider response. Please try again.",
+    "SERVICE_UNAVAILABLE"
+  );
+}
+
 async function runGeminiToolLoop(params: {
   apiKey: string;
   model: string;
@@ -744,20 +800,24 @@ async function runGeminiToolLoop(params: {
             tools: [{ functionDeclarations: GEMINI_FUNCTION_DECLARATIONS }],
           }),
         });
-        json = (await res.json()) as {
-          error?: { message?: string };
-          candidates?: Array<{ content?: GeminiContent }>;
-        };
+        try {
+          json = (await res.json()) as {
+            error?: { message?: string };
+            candidates?: Array<{ content?: GeminiContent }>;
+          };
+        } catch {
+          json = {};
+        }
         if (res.ok && !json.error) break;
-        const transient = res.status === 429 || res.status === 503 || res.status === 500;
+        const transient = res.status === 429 || res.status === 503 || res.status === 500 || res.status === 502 || res.status === 504;
         if (!transient || attempt === 2) {
-          if (transient) {
-            throw new DhandlyError(
-              "AI assistant is temporarily busy. Please try again in a moment.",
-              "SERVICE_UNAVAILABLE"
-            );
-          }
-          throw new Error(json.error?.message || `Gemini API error (${res.status})`);
+          console.error(
+            `[GeminiProvider] model=${params.model} status=${res.status} msg=${redactProviderSecrets(json.error?.message || "HTTP error")}`
+          );
+          throw classifyGeminiFailure({
+            status: res.status,
+            upstreamMessage: json.error?.message,
+          });
         }
         const retryAfterSec = Number(res.headers.get("retry-after"));
         const jitter = Math.floor(Math.random() * 250);
@@ -768,10 +828,10 @@ async function runGeminiToolLoop(params: {
         continue;
       } catch (err) {
         if (err instanceof DhandlyError) throw err;
-        const isHttpError =
-          err instanceof Error && err.message.startsWith("Gemini API error");
-        if (isHttpError || attempt === 2) {
-          throw err;
+        if (attempt === 2) {
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          console.error(`[GeminiProvider] model=${params.model} network_or_timeout=${redactProviderSecrets(rawMsg)}`);
+          throw classifyGeminiFailure({ err });
         }
       }
       await new Promise((r) => setTimeout(r, 800 * Math.pow(2, attempt) + Math.floor(Math.random() * 250)));

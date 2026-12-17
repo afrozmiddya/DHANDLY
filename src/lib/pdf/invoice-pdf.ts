@@ -1,5 +1,75 @@
-import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
+import fs from "node:fs";
+import path from "node:path";
+import fontkit from "@pdf-lib/fontkit";
+import { PDFDocument, type PDFFont, StandardFonts, rgb } from "pdf-lib";
 import type { BusinessSettings, CustomerWithBalance, Invoice, InvoiceItem, Shop } from "@/lib/types";
+
+export interface PdfFontSet {
+  regular: PDFFont;
+  bold: PDFFont;
+  bengali?: PDFFont;
+  devanagari?: PDFFont;
+  unicodeReady: boolean;
+}
+
+function tryReadFont(filename: string): Uint8Array | null {
+  const candidates = [
+    path.join(process.cwd(), "public", "fonts", filename),
+    path.join(process.cwd(), "src", "lib", "pdf", "fonts", filename),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) {
+      return fs.readFileSync(p);
+    }
+  }
+  return null;
+}
+
+export async function loadPdfFonts(pdf: PDFDocument): Promise<PdfFontSet> {
+  pdf.registerFontkit(fontkit);
+  const regular = await pdf.embedFont(StandardFonts.Helvetica);
+  const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
+
+  const latinBytes = tryReadFont("NotoSans-Regular.ttf");
+  const bnBytes = tryReadFont("NotoSansBengali-Regular.ttf");
+  const hiBytes = tryReadFont("NotoSansDevanagari-Regular.ttf");
+
+  const unicodeLatin = latinBytes ? await pdf.embedFont(latinBytes) : regular;
+  const bengali = bnBytes ? await pdf.embedFont(bnBytes) : undefined;
+  const devanagari = hiBytes ? await pdf.embedFont(hiBytes) : undefined;
+
+  return {
+    regular: unicodeLatin,
+    bold,
+    bengali,
+    devanagari,
+    unicodeReady: Boolean(bengali && devanagari),
+  };
+}
+
+export function pickSafeFontAndText(
+  text: string,
+  fonts: PdfFontSet,
+  preferBold = false
+): { font: PDFFont; text: string } {
+  const hasBengali = /[\u0980-\u09FF]/.test(text);
+  const hasDevanagari = /[\u0900-\u097F]/.test(text);
+
+  if (hasBengali && fonts.bengali) {
+    return { font: fonts.bengali, text };
+  }
+  if (hasDevanagari && fonts.devanagari) {
+    return { font: fonts.devanagari, text };
+  }
+  if (!hasBengali && !hasDevanagari) {
+    // Strip any other non-WinAnsi chars only if using StandardFonts
+    const safe = text.replace(/[^\x20-\x7E\xA0-\xFF]/g, "?");
+    return { font: preferBold ? fonts.bold : fonts.regular, text: safe };
+  }
+  // Fallback when Noto TTF fonts are not yet placed in public/fonts/: avoid WinAnsi encoding crash
+  const fallbackSafe = text.replace(/[^\x20-\x7E\xA0-\xFF]/g, "?");
+  return { font: preferBold ? fonts.bold : fonts.regular, text: fallbackSafe };
+}
 
 function fmtMoney(amount: number, currency = "INR"): string {
   const prefix = currency === "INR" ? "Rs. " : `${currency} `;
@@ -16,8 +86,9 @@ export async function generateInvoicePdfBytes(params: {
   const { shop, settings, customer, invoice, items } = params;
   const pdf = await PDFDocument.create();
   const page = pdf.addPage([595.28, 841.89]); // A4 in points
-  const fontRegular = await pdf.embedFont(StandardFonts.Helvetica);
-  const fontBold = await pdf.embedFont(StandardFonts.HelveticaBold);
+  const fonts = await loadPdfFonts(pdf);
+  const fontRegular = fonts.regular;
+  const fontBold = fonts.bold;
 
   const navy = rgb(0.063, 0.165, 0.263); // #102A43
   const teal = rgb(0.059, 0.616, 0.541); // #0F9D8A
@@ -79,11 +150,16 @@ export async function generateInvoicePdfBytes(params: {
   page.drawText("INVOICE DETAILS:", { x: 350, y, size: 8.5, font: fontBold, color: slate });
   y -= 15;
 
-  page.drawText(customer.business_name ? `${customer.name} (${customer.business_name})` : customer.name, {
+  const custNamePick = pickSafeFontAndText(
+    customer.business_name ? `${customer.name} (${customer.business_name})` : customer.name,
+    fonts,
+    true
+  );
+  page.drawText(custNamePick.text, {
     x: margin,
     y,
     size: 10.5,
-    font: fontBold,
+    font: custNamePick.font,
     color: navy,
   });
   page.drawText(`Invoice No: ${invoice.invoice_number}`, {
@@ -175,7 +251,8 @@ export async function generateInvoicePdfBytes(params: {
       y -= 28;
     }
     currentPage.drawText(String(index + 1), { x: cols.sl, y, size: 9, font: fontRegular, color: slate });
-    currentPage.drawText(item.description.slice(0, 38), { x: cols.item, y, size: 9, font: fontBold, color: navy });
+    const descPick = pickSafeFontAndText(item.description.slice(0, 38), fonts, true);
+    currentPage.drawText(descPick.text, { x: cols.item, y, size: 9, font: descPick.font, color: navy });
     currentPage.drawText(`${item.quantity} ${item.unit}`, { x: cols.qty, y, size: 9, font: fontRegular, color: slate });
     currentPage.drawText(item.unit_price.toFixed(2), { x: cols.rate, y, size: 9, font: fontRegular, color: slate });
     currentPage.drawText(`${(item.discount_percent ?? 0).toFixed(1)}%`, { x: cols.disc, y, size: 9, font: fontRegular, color: slate });

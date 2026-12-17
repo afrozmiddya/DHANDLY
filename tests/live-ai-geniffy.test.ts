@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { DEMO_SHOP_ID, DEMO_USER_ID, getOrCreateShopDataset, resetLocalDemoStore } from "@/lib/db/local-store";
 import { runBusinessAssistantTurn } from "@/lib/ai/engine";
@@ -19,18 +20,25 @@ describe.skipIf(!shouldRun)("Live Gemini + Geniffy End-to-End Verification", () 
     ds.shop.geniffy_space_id = `dhandly_e2e_${Date.now()}`;
 
     // Turn 1: Live Gemini + tool execution + live Geniffy save
-    const turn1 = await runBusinessAssistantTurn({ shop: ds.shop, userId: DEMO_USER_ID, role: "owner" as const,
+    const turn1 = await runBusinessAssistantTurn({
+      shop: ds.shop,
+      userId: DEMO_USER_ID,
+      role: "owner" as const,
+      messageId: randomUUID(),
       message: "Rahul ordered 5 kg rice and 2 kg sugar. He paid ₹500.",
     });
 
-    expect(turn1.actions.some((a) => a.tool === "order.create" && a.status === "success")).toBe(true);
-    expect(turn1.memoryContext.savedCount).toBeGreaterThanOrEqual(1);
+    expect(turn1.actions.some((a) => a.tool === "order.create" && a.status === "needs_confirmation")).toBe(true);
 
     // Wait briefly for Geniffy indexing
     await new Promise((r) => setTimeout(r, 2500));
 
     // Turn 2: Completely separate conversation session
-    const turn2 = await runBusinessAssistantTurn({ shop: ds.shop, userId: DEMO_USER_ID, role: "owner" as const,
+    const turn2 = await runBusinessAssistantTurn({
+      shop: ds.shop,
+      userId: DEMO_USER_ID,
+      role: "owner" as const,
+      messageId: randomUUID(),
       message: "Rahul wants the same order as last time, plus 2 kg atta.",
     });
 

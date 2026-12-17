@@ -12,6 +12,7 @@ import {
   User,
 } from "lucide-react";
 import type { ChatTurnResponse, ExecutedAction } from "@/lib/types";
+import { useLanguage } from "@/lib/i18n/context";
 
 interface UiMessage {
   id: string;
@@ -43,6 +44,7 @@ export function ChatAssistant({
   onDataChanged: () => void;
   onNotify: (msg: string, type?: "success" | "error") => void;
 }) {
+  const { t } = useLanguage();
   const [messages, setMessages] = useState<UiMessage[]>([]);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [conversationId, setConversationId] = useState<string | undefined>(undefined);
@@ -57,18 +59,16 @@ export function ChatAssistant({
     const rawMsgs = raw.filter(
       (m) => m.role === "user" || m.role === "assistant"
     ) as Array<{ id: string; role: "user" | "assistant"; content: string; action_results?: ExecutedAction[] }>;
-    const confirmedRepeatIdx = rawMsgs.findLastIndex(
+    const confirmedIdx = rawMsgs.findLastIndex(
       (m) =>
         Array.isArray(m.action_results) &&
-        m.action_results.some((a) => a.tool === "order.repeat" && a.status === "success")
+        m.action_results.some((a) => a.status === "success")
     );
     setMessages(
       rawMsgs.map((m, idx) => {
         const actions = Array.isArray(m.action_results) ? m.action_results : undefined;
-        const pendingRepeat = actions?.find(
-          (a) => a.tool === "order.repeat" && a.status === "needs_confirmation"
-        );
-        const pendingToken = (pendingRepeat?.data as { confirmationToken?: string } | undefined)
+        const pendingAct = actions?.find((a) => a.status === "needs_confirmation");
+        const pendingToken = (pendingAct?.data as { confirmationToken?: string } | undefined)
           ?.confirmationToken;
         return {
           id: m.id,
@@ -76,12 +76,12 @@ export function ChatAssistant({
           content: m.content,
           actions,
           pendingConfirmation:
-            pendingRepeat && pendingToken && idx > confirmedRepeatIdx
+            pendingAct && pendingToken && idx > confirmedIdx
               ? {
                   token: pendingToken,
-                  actionName: pendingRepeat.tool,
-                  description: pendingRepeat.summary,
-                  payload: pendingRepeat.data || {},
+                  actionName: pendingAct.tool,
+                  description: pendingAct.summary,
+                  payload: pendingAct.data || {},
                 }
               : undefined,
         };
@@ -454,7 +454,7 @@ export function ChatAssistant({
                     onClick={() => handleConfirmDecision(msg.pendingConfirmation!, "cancel")}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                   >
-                    Cancel
+                    {t.common.cancel}
                   </button>
                 </div>
               )}
@@ -471,7 +471,7 @@ export function ChatAssistant({
         {loading && (
           <div className="flex items-center gap-2 text-xs text-slate-500">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-700" />
-            Retrieving Geniffy context &amp; executing business action...
+            {t.assistant.thinking}
           </div>
         )}
         <div ref={bottomRef} />

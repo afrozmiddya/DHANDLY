@@ -1,10 +1,26 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireShopContext, requireShopRole } from "@/lib/auth/context";
-import { handleApiError } from "@/lib/api-response";
-import { createSupplier, listSuppliers, recordSupplierPayment } from "@/lib/db/erp-repository";
+import { handleApiError, parseJsonBodyWithLimit } from "@/lib/api-response";
+import {
+  createSupplier,
+  listSuppliers,
+  recordSupplierPayment,
+  updateSupplierDetails,
+} from "@/lib/db/erp-repository";
 import { DhandlyError, logActivity } from "@/lib/db/repository";
 import { enforceApiRateLimit } from "@/lib/rate-limit";
+
+const UpdateSupplierSchema = z.object({
+  supplierId: z.string().min(1),
+  name: z.string().trim().min(1).optional(),
+  phone: z.string().nullable().optional(),
+  email: z.string().nullable().optional(),
+  address: z.string().nullable().optional(),
+  gstin: z.string().nullable().optional(),
+  notes: z.string().nullable().optional(),
+  is_active: z.boolean().optional(),
+});
 
 const CreateSupplierSchema = z.object({
   action: z.enum(["create", "payment"]).default("create"),
@@ -91,6 +107,22 @@ export async function POST(req: NextRequest) {
       summary: `Added supplier ${supplier.name}`,
     });
     return NextResponse.json({ supplier }, { status: 201 });
+  } catch (err) {
+    return handleApiError(err);
+  }
+}
+
+export async function PATCH(req: NextRequest) {
+  try {
+    const ctx = await requireShopContext();
+    requireShopRole(ctx, ["owner", "manager"]);
+    const limited = await enforceApiRateLimit("mutation", ctx.shop.id, ctx.userId);
+    if (limited) return limited;
+
+    const body = UpdateSupplierSchema.parse(await parseJsonBodyWithLimit(req));
+    const { supplierId, ...patch } = body;
+    const supplier = await updateSupplierDetails(ctx.shop.id, supplierId, patch, ctx.userId);
+    return NextResponse.json({ supplier });
   } catch (err) {
     return handleApiError(err);
   }

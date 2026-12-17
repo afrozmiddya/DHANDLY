@@ -13,7 +13,21 @@ import {
   listSuppliers,
 } from "@/lib/db/erp-repository";
 
-export async function getDashboardSummary(shopId: string) {
+function inDateRange(dateValue: string | null | undefined, fromDate?: string, toDate?: string): boolean {
+  if (!fromDate && !toDate) return true;
+  const d = (dateValue || "").slice(0, 10);
+  if (!d) return false;
+  if (fromDate && d < fromDate) return false;
+  if (toDate && d > toDate) return false;
+  return true;
+}
+
+export async function getDashboardSummary(
+  shopId: string,
+  opts?: { fromDate?: string; toDate?: string }
+) {
+  const fromDate = opts?.fromDate?.trim() || undefined;
+  const toDate = opts?.toDate?.trim() || undefined;
   const [customers, products, orders, invoices, payments, expenses, returns, purchases, suppliers, activityLogs] =
     await Promise.all([
       listCustomersWithAdvances(shopId),
@@ -30,9 +44,20 @@ export async function getDashboardSummary(shopId: string) {
 
   const today = new Date().toISOString().slice(0, 10);
 
-  const activeInvoices = invoices.filter((i) => i.status !== "cancelled" && i.status !== "void" && i.status !== "draft");
+  const activeInvoices = invoices.filter(
+    (i) =>
+      i.status !== "cancelled" &&
+      i.status !== "void" &&
+      i.status !== "draft" &&
+      inDateRange(i.invoice_date || i.created_at, fromDate, toDate)
+  );
   const todaysInvoices = activeInvoices.filter((i) => (i.invoice_date || i.created_at).slice(0, 10) === today);
-  const todaysOrders = orders.filter((o) => o.created_at.slice(0, 10) === today && o.status !== "cancelled");
+  const todaysOrders = orders.filter(
+    (o) =>
+      o.created_at.slice(0, 10) === today &&
+      o.status !== "cancelled" &&
+      inDateRange(o.created_at, fromDate, toDate)
+  );
 
   const todaysSales = Number(
     (todaysInvoices.length > 0
@@ -55,13 +80,16 @@ export async function getDashboardSummary(shopId: string) {
 
   const totalReturns = Number(
     returns
-      .filter((r) => r.status === "accepted")
+      .filter((r) => r.status === "accepted" && inDateRange(r.created_at, fromDate, toDate))
       .reduce((sum, r) => sum + r.total_amount, 0)
       .toFixed(2)
   );
 
   const totalPurchases = Number(
-    purchases.reduce((sum, p) => sum + p.total_amount, 0).toFixed(2)
+    purchases
+      .filter((p) => inDateRange(p.purchase_date || p.created_at, fromDate, toDate))
+      .reduce((sum, p) => sum + p.total_amount, 0)
+      .toFixed(2)
   );
 
   const totalSupplierDues = Number(
@@ -112,19 +140,21 @@ export async function getDashboardSummary(shopId: string) {
 
   const totalPaymentsReceived = Number(
     payments
+      .filter((p) => inDateRange(p.paid_at, fromDate, toDate))
       .reduce((sum, p) => sum + (p.is_reversal ? -Number(p.amount) : Number(p.amount)), 0)
       .toFixed(2)
   );
 
   const totalExpenses = Number(
     expenses
-      .filter((e) => e.status !== "reversed")
+      .filter((e) => e.status !== "reversed" && inDateRange(e.expense_date || e.created_at, fromDate, toDate))
       .reduce((sum, e) => sum + e.amount, 0)
       .toFixed(2)
   );
 
   return {
     today,
+    dateRange: fromDate || toDate ? { fromDate: fromDate || null, toDate: toDate || null } : null,
     kpis: {
       todaysSales,
       todaysOrderCount: Math.max(todaysOrders.length, todaysInvoices.length),
