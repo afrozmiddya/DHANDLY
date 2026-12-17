@@ -76,6 +76,14 @@ export interface TranslationDictionary {
     suppliersTitle: string;
     dailyDeliveries: string;
     dailyCollections: string;
+    customersTitle: string;
+    productsTitle: string;
+    ordersTitle: string;
+    paymentsTitle: string;
+    inventoryTitle: string;
+    expensesTitle: string;
+    dailyOpsTitle: string;
+    reportsTitle: string;
   };
   landing: {
     whyDhandly: string;
@@ -159,6 +167,14 @@ export const TRANSLATIONS: Record<SupportedLanguage, TranslationDictionary> = {
       suppliersTitle: "Suppliers & Purchases",
       dailyDeliveries: "Pending Deliveries",
       dailyCollections: "Due Collections",
+      customersTitle: "Customers & Khata Balances",
+      productsTitle: "Products & Catalogue",
+      ordersTitle: "Orders",
+      paymentsTitle: "Payments & Digital Khata",
+      inventoryTitle: "Inventory Movement Ledger",
+      expensesTitle: "Expenses",
+      dailyOpsTitle: "Daily Deliveries & Collections",
+      reportsTitle: "Business Reports",
     },
     landing: {
       whyDhandly: "Why DHANDLY",
@@ -240,6 +256,14 @@ export const TRANSLATIONS: Record<SupportedLanguage, TranslationDictionary> = {
       suppliersTitle: "সরবরাহকারী ও ক্রয়",
       dailyDeliveries: "বাকি ডেলিভারি",
       dailyCollections: "বাকি আদায়",
+      customersTitle: "গ্রাহক ও খাতা ব্যালেন্স",
+      productsTitle: "পণ্য ও ক্যাটালগ",
+      ordersTitle: "অর্ডার",
+      paymentsTitle: "পেমেন্ট ও ডিজিটাল খাতা",
+      inventoryTitle: "স্টক মুভমেন্ট লেজার",
+      expensesTitle: "খরচ",
+      dailyOpsTitle: "দৈনিক ডেলিভারি ও আদায়",
+      reportsTitle: "ব্যবসায়িক রিপোর্ট",
     },
     landing: {
       whyDhandly: "কেন DHANDLY",
@@ -321,6 +345,14 @@ export const TRANSLATIONS: Record<SupportedLanguage, TranslationDictionary> = {
       suppliersTitle: "आपूर्तिकर्ता और खरीद",
       dailyDeliveries: "बाकी डिलीवरी",
       dailyCollections: "बाकी वसूली",
+      customersTitle: "ग्राहक और खाता बकाया",
+      productsTitle: "उत्पाद और कैटलॉग",
+      ordersTitle: "ऑर्डर",
+      paymentsTitle: "भुगतान और डिजिटल खाता",
+      inventoryTitle: "स्टॉक मूवमेंट लेजर",
+      expensesTitle: "खर्च",
+      dailyOpsTitle: "दैनिक डिलीवरी और वसूली",
+      reportsTitle: "व्यापार रिपोर्ट",
     },
     landing: {
       whyDhandly: "DHANDLY क्यों",

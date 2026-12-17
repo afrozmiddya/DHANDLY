@@ -25,7 +25,53 @@ function tryReadFont(filename: string): Uint8Array | null {
   return null;
 }
 
+function ensureFontkitRegeneratorRuntime(): void {
+  const g = globalThis as unknown as { regeneratorRuntime?: unknown };
+  if (g.regeneratorRuntime) return;
+  g.regeneratorRuntime = {
+    mark<T>(fn: T): T {
+      return fn;
+    },
+    wrap(
+      innerFn: (ctx: {
+        prev: number;
+        next: number;
+        done: boolean;
+        stop: () => undefined;
+        abrupt: (type: string, val?: unknown) => unknown;
+      }) => unknown
+    ) {
+      const ctx = {
+        prev: 0,
+        next: 0,
+        done: false,
+        stop() {
+          ctx.done = true;
+          return undefined;
+        },
+        abrupt(_type: string, val?: unknown) {
+          ctx.done = true;
+          return val;
+        },
+      };
+      return {
+        next(): IteratorResult<unknown> {
+          if (ctx.done) return { value: undefined, done: true };
+          ctx.prev = ctx.next;
+          const value = innerFn(ctx);
+          if (ctx.done) return { value: undefined, done: true };
+          return { value, done: false };
+        },
+        [Symbol.iterator]() {
+          return this;
+        },
+      };
+    },
+  };
+}
+
 export async function loadPdfFonts(pdf: PDFDocument): Promise<PdfFontSet> {
+  ensureFontkitRegeneratorRuntime();
   pdf.registerFontkit(fontkit);
   const regular = await pdf.embedFont(StandardFonts.Helvetica);
   const bold = await pdf.embedFont(StandardFonts.HelveticaBold);

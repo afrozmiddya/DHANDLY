@@ -49,7 +49,9 @@ import { GET as membersGet, POST as membersPost } from "@/app/api/members/route"
 import { GET as dashboardGet } from "@/app/api/dashboard/route";
 import { GET as customerPdfGet } from "@/app/api/customers/[id]/pdf/route";
 import { GET as reportPdfGet } from "@/app/api/reports/pdf/route";
-import { generateInvoicePdfBytes } from "@/lib/pdf/invoice-pdf";
+import { PDFDocument } from "pdf-lib";
+import { generateInvoicePdfBytes, loadPdfFonts, pickSafeFontAndText } from "@/lib/pdf/invoice-pdf";
+import { listStockMovements } from "@/lib/db/repository";
 
 describe("Workstream C & D: Operational Workflows, Report PDFs, and Body Limits", () => {
   beforeEach(() => {
@@ -151,6 +153,10 @@ describe("Workstream C & D: Operational Workflows, Report PDFs, and Body Limits"
     );
     expect(retRes.status).toBe(200);
     expect((await listProducts(DEMO_SHOP_ID)).find((p) => p.id === oil.id)?.stock_qty).toBe(8);
+    const movements = await listStockMovements(DEMO_SHOP_ID);
+    expect(movements.some((m) => m.reference_id === pur.id && m.movement_type === "return" && m.quantity_delta === -2)).toBe(true);
+    const dsAfter = getOrCreateShopDataset(DEMO_SHOP_ID);
+    expect(dsAfter.supplierLedger.some((l) => l.supplier_id === sup.id && l.debit === 260 && l.entry_type === "manual_adjustment")).toBe(true);
 
     // Replay with same idempotencyKey does not deduct twice
     const replayRes = await purchasesPatch(
@@ -212,7 +218,17 @@ describe("Workstream C & D: Operational Workflows, Report PDFs, and Body Limits"
     );
     expect(duesPdfRes.status).toBe(200);
 
-    // Invoice PDF does not crash on Bengali/Hindi text even without external TTFs
+    // Invoice PDF embeds Noto Sans Bengali & Devanagari fonts cleanly
+    const testPdf = await PDFDocument.create();
+    const loadedFonts = await loadPdfFonts(testPdf);
+    expect(loadedFonts.unicodeReady).toBe(true);
+    const bnPick = pickSafeFontAndText("বাসমতী চাল", loadedFonts);
+    expect(bnPick.text).toBe("বাসমতী চাল");
+    expect(bnPick.font).toBe(loadedFonts.bengali);
+    const hiPick = pickSafeFontAndText("बासमती चावल", loadedFonts);
+    expect(hiPick.text).toBe("बासमती चावल");
+    expect(hiPick.font).toBe(loadedFonts.devanagari);
+
     const ds = getOrCreateShopDataset(DEMO_SHOP_ID);
     const pdfBytes = await generateInvoicePdfBytes({
       shop: ds.shop,
@@ -260,5 +276,13 @@ describe("Workstream C & D: Operational Workflows, Report PDFs, and Body Limits"
       })
     );
     expect(tooLargeRes.status).toBe(413);
+
+    // Cross-shop isolation on new endpoints
+    const shopBCust = await createCustomer("99999999-9999-4999-8999-999999999999", { name: "Shop B Cust" });
+    const crossPdfRes = await customerPdfGet(
+      new NextRequest(`http://localhost:3000/api/customers/${shopBCust.id}/pdf`),
+      { params: Promise.resolve({ id: shopBCust.id }) }
+    );
+    expect(crossPdfRes.status).toBe(404);
   });
 });

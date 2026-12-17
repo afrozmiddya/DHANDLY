@@ -154,7 +154,7 @@ export function CustomersModule({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold text-slate-900">Customers &amp; Khata Balances</h2>
+          <h2 className="text-lg font-semibold text-slate-900">{t.modules.customersTitle}</h2>
           <p className="text-xs text-slate-500">
             Authoritative balances, advances &amp; opening balances from PostgreSQL.
           </p>
@@ -277,7 +277,7 @@ export function CustomersModule({
             {customers.length === 0 && (
               <tr>
                 <td colSpan={7} className="px-4 py-8 text-center text-slate-400">
-                  No customers found.
+                  {t.common.noData}
                 </td>
               </tr>
             )}
@@ -355,7 +355,7 @@ export function ProductsModule({
   return (
     <div className="space-y-4">
       <div>
-        <h2 className="text-lg font-semibold text-slate-900">Products &amp; Catalogue</h2>
+        <h2 className="text-lg font-semibold text-slate-900">{t.modules.productsTitle}</h2>
         <p className="text-xs text-slate-500">Authoritative prices and real-time stock levels.</p>
       </div>
 
@@ -456,6 +456,7 @@ export function ProductsModule({
 }
 
 export function OrdersModule() {
+  const { t } = useLanguage();
   const [orders, setOrders] = useState<Order[]>([]);
   useEffect(() => {
     fetch("/api/orders")
@@ -466,7 +467,7 @@ export function OrdersModule() {
   return (
     <div className="space-y-4">
       <div>
-        <h2 className="text-lg font-semibold text-slate-900">Orders</h2>
+        <h2 className="text-lg font-semibold text-slate-900">{t.modules.ordersTitle}</h2>
         <p className="text-xs text-slate-500">All confirmed orders created via chat or manual entry.</p>
       </div>
       <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
@@ -508,6 +509,7 @@ export function OrdersModule() {
 }
 
 export function InvoicesModule() {
+  const { t } = useLanguage();
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   useEffect(() => {
     fetch("/api/invoices")
@@ -518,7 +520,7 @@ export function InvoicesModule() {
   return (
     <div className="space-y-4">
       <div>
-        <h2 className="text-lg font-semibold text-slate-900">Invoices</h2>
+        <h2 className="text-lg font-semibold text-slate-900">{t.modules.invoicesTitle}</h2>
         <p className="text-xs text-slate-500">Auto-generated invoices with live paid/unpaid reconciliation.</p>
       </div>
       <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
@@ -634,7 +636,7 @@ export function PaymentsModule({
   return (
     <div className="space-y-4">
       <div>
-        <h2 className="text-lg font-semibold text-slate-900">Payments &amp; Digital Khata</h2>
+        <h2 className="text-lg font-semibold text-slate-900">{t.modules.paymentsTitle}</h2>
         <p className="text-xs text-slate-500">
           Record cash/UPI payments, settle open invoices FIFO, and update Geniffy memory.
         </p>
@@ -712,6 +714,7 @@ export function PaymentsModule({
 }
 
 export function InventoryModule() {
+  const { t } = useLanguage();
   const [movements, setMovements] = useState<StockMovement[]>([]);
   useEffect(() => {
     fetch("/api/inventory")
@@ -722,7 +725,7 @@ export function InventoryModule() {
   return (
     <div className="space-y-4">
       <div>
-        <h2 className="text-lg font-semibold text-slate-900">Inventory Movement Ledger</h2>
+        <h2 className="text-lg font-semibold text-slate-900">{t.modules.inventoryTitle}</h2>
         <p className="text-xs text-slate-500">Immutable ledger of all stock purchases, sales, and adjustments.</p>
       </div>
       <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
@@ -766,6 +769,7 @@ export function ExpensesModule({
   onNotify: (msg: string, type?: "success" | "error") => void;
   onRefresh: () => void;
 }) {
+  const { t } = useLanguage();
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [category, setCategory] = useState("transport");
   const [description, setDescription] = useState("");
@@ -803,7 +807,7 @@ export function ExpensesModule({
   return (
     <div className="space-y-4">
       <div>
-        <h2 className="text-lg font-semibold text-slate-900">Expenses</h2>
+        <h2 className="text-lg font-semibold text-slate-900">{t.modules.expensesTitle}</h2>
         <p className="text-xs text-slate-500">Track shop operating costs alongside daily sales.</p>
       </div>
       <form
@@ -884,6 +888,7 @@ export function DailyOpsModule({
   }>;
   onNotify: (msg: string, type?: "success" | "error") => void;
 }) {
+  const { t } = useLanguage();
   const [reminders, setReminders] = useState<Reminder[]>([]);
 
   useEffect(() => {
@@ -908,7 +913,7 @@ export function DailyOpsModule({
   return (
     <div className="space-y-6">
       <div>
-        <h2 className="text-lg font-semibold text-slate-900">Daily Deliveries &amp; Collections</h2>
+        <h2 className="text-lg font-semibold text-slate-900">{t.modules.dailyOpsTitle}</h2>
         <p className="text-xs text-slate-500">
           Actionable daily dispatch queue and outstanding khata collection list.
         </p>
@@ -1005,19 +1010,20 @@ export function ReportsModule({
     totalInvoices: number;
   };
 }) {
+  const { t } = useLanguage();
   const cards = [
-    { label: "Today's Sales", value: formatInr(kpis.todaysSales), sub: `${kpis.todaysOrderCount} orders` },
-    { label: "Collected Today", value: formatInr(kpis.todaysPaymentsReceived), sub: "Cash & UPI" },
-    { label: "Total Outstanding", value: formatInr(kpis.totalOutstanding), sub: `${kpis.customersWithDuesCount} customers` },
-    { label: "Total Expenses", value: formatInr(kpis.totalExpenses), sub: "Recorded shop costs" },
-    { label: "Total Invoices", value: String(kpis.totalInvoices), sub: "Generated bills" },
-    { label: "Low-Stock Alerts", value: String(kpis.lowStockCount), sub: "Items below threshold" },
+    { label: t.dashboard.todaysSales, value: formatInr(kpis.todaysSales), sub: `${kpis.todaysOrderCount}` },
+    { label: t.dashboard.todaysCollections, value: formatInr(kpis.todaysPaymentsReceived), sub: "Cash & UPI" },
+    { label: t.dashboard.totalOutstanding, value: formatInr(kpis.totalOutstanding), sub: `${kpis.customersWithDuesCount}` },
+    { label: t.modules.expensesTitle, value: formatInr(kpis.totalExpenses), sub: "" },
+    { label: t.modules.invoicesTitle, value: String(kpis.totalInvoices), sub: "" },
+    { label: t.dashboard.lowStock, value: String(kpis.lowStockCount), sub: "" },
   ];
 
   return (
     <div className="space-y-4">
       <div>
-        <h2 className="text-lg font-semibold text-slate-900">Business Reports</h2>
+        <h2 className="text-lg font-semibold text-slate-900">{t.modules.reportsTitle}</h2>
         <p className="text-xs text-slate-500">Real-time financial &amp; operational metrics computed from PostgreSQL.</p>
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">

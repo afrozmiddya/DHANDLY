@@ -315,7 +315,7 @@ export function CustomerProfileView({
                 </tr>
               ))}
               {profile.returns.length === 0 && (
-                <tr><td colSpan={4} className="px-4 py-6 text-center text-slate-400">No returns recorded.</td></tr>
+                <tr><td colSpan={4} className="px-4 py-6 text-center text-slate-400">{t.common.noData}</td></tr>
               )}
             </tbody>
           </table>
@@ -372,7 +372,7 @@ export function CustomerProfileView({
               <div className="text-[10px] text-slate-400">{a.created_at.slice(0, 19)}</div>
             </div>
           ))}
-          {profile.activity.length === 0 && <div className="text-slate-400">No activity logs yet.</div>}
+          {profile.activity.length === 0 && <div className="text-slate-400">{t.common.noData}</div>}
         </div>
       )}
     </div>
@@ -386,6 +386,7 @@ export function ProInvoicesModule({
   onNotify: (msg: string, type?: "success" | "error") => void;
   onRefresh: () => void;
 }) {
+  const { t } = useLanguage();
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [customers, setCustomers] = useState<CustomerWithBalance[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
@@ -481,7 +482,7 @@ export function ProInvoicesModule({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold text-slate-900">Invoices &amp; Billing</h2>
+          <h2 className="text-lg font-semibold text-slate-900">{t.modules.invoicesTitle}</h2>
           <p className="text-xs text-slate-500">
             Server-calculated invoices with genuine A4 PDF downloads, advance allocation &amp; cancellation reversals.
           </p>
@@ -852,7 +853,7 @@ export function ReturnsModule({
               </tr>
             ))}
             {returns.length === 0 && (
-              <tr><td colSpan={5} className="px-4 py-6 text-center text-slate-400">No returns recorded yet.</td></tr>
+              <tr><td colSpan={5} className="px-4 py-6 text-center text-slate-400">{t.common.noData}</td></tr>
             )}
           </tbody>
         </table>
@@ -994,7 +995,7 @@ export function SuppliersPurchasesModule({
                   <td className="px-4 py-2 text-right tabular-nums font-semibold text-amber-700">{fmtInr(s.outstanding_balance ?? 0)}</td>
                 </tr>
               ))}
-              {suppliers.length === 0 && <tr><td colSpan={3} className="px-4 py-6 text-center text-slate-400">No suppliers yet.</td></tr>}
+              {suppliers.length === 0 && <tr><td colSpan={3} className="px-4 py-6 text-center text-slate-400">{t.common.noData}</td></tr>}
             </tbody>
           </table>
         </div>
@@ -1015,7 +1016,7 @@ export function SuppliersPurchasesModule({
                   <td className="px-4 py-2 text-right tabular-nums font-semibold">{fmtInr(p.total_amount)}</td>
                 </tr>
               ))}
-              {purchases.length === 0 && <tr><td colSpan={3} className="px-4 py-6 text-center text-slate-400">No purchases yet.</td></tr>}
+              {purchases.length === 0 && <tr><td colSpan={3} className="px-4 py-6 text-center text-slate-400">{t.common.noData}</td></tr>}
             </tbody>
           </table>
         </div>
