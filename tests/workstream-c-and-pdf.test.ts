@@ -50,6 +50,7 @@ import { GET as dashboardGet } from "@/app/api/dashboard/route";
 import { GET as customerPdfGet } from "@/app/api/customers/[id]/pdf/route";
 import { GET as reportPdfGet } from "@/app/api/reports/pdf/route";
 import { generateInvoicePdfBytes } from "@/lib/pdf/invoice-pdf";
+import { renderHtmlToPdfBytes } from "@/lib/pdf/chromium-pdf";
 import { listStockMovements } from "@/lib/db/repository";
 
 describe("Workstream C & D: Operational Workflows, Report PDFs, and Body Limits", () => {
@@ -294,6 +295,11 @@ describe("Workstream C & D: Operational Workflows, Report PDFs, and Body Limits"
       })
     );
     expect(tooLargeRes.status).toBe(413);
+
+    // Missing Chromium throws SERVICE_UNAVAILABLE (503) rather than silent broken Unicode output
+    await expect(
+      renderHtmlToPdfBytes("<html><body>রাহুল</body></html>", { executableFinder: () => null })
+    ).rejects.toThrow(/Chromium executable was found/);
 
     // Cross-shop isolation on new endpoints
     const shopBCust = await createCustomer("99999999-9999-4999-8999-999999999999", { name: "Shop B Cust" });

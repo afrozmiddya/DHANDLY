@@ -24,8 +24,8 @@
 ## 2. Vercel PDF Runtime, Migration 0016/0017 & Production Readiness Notes
 - **Vercel Serverless Unicode PDF Runtime:**
   - `src/lib/pdf/chromium-pdf.ts` now uses `puppeteer-core` + `@sparticuz/chromium` on Linux/Vercel (`process.platform === "linux" || process.env.VERCEL === "1"`) and local Chrome/Edge/Playwright Chromium on Windows, embedding `public/fonts/NotoSans*.ttf` as base64 `data:font/ttf;base64,...` `@font-face` rules.
-  - `next.config.ts` declares `serverExternalPackages: ["@sparticuz/chromium", "puppeteer-core"]` and `outputFileTracingIncludes` for all 3 PDF routes (`/api/invoices/[id]/pdf`, `/api/customers/[id]/pdf`, `/api/reports/pdf`), each configured with `runtime = "nodejs"` and `maxDuration = 30`.
-  - If Chromium is unavailable, `renderHtmlToPdfBytes` throws `DhandlyError(..., "SERVICE_UNAVAILABLE")` (HTTP 503) rather than silently producing broken Indic glyphs.
+  - `next.config.ts` declares `serverExternalPackages: ["@sparticuz/chromium", "puppeteer-core"]` and `outputFileTracingIncludes` for all 3 PDF routes (`/api/invoices/[id]/pdf`, `/api/customers/[id]/pdf`, `/api/reports/pdf`), each configured with `runtime = "nodejs"` and `maxDuration = 30`. Next.js build output tracing (`.nft.json`) verified **505** traced files per PDF route including **6** NotoSans font entries and **20** `@sparticuz/chromium` entries.
+  - If Chromium is unavailable, `renderHtmlToPdfBytes` throws `DhandlyError(..., "SERVICE_UNAVAILABLE")` (HTTP 503) rather than silently producing broken Indic glyphs (verified by unit test in `tests/workstream-c-and-pdf.test.ts`). Note: Linux/Vercel runtime execution itself remains unverified until deployed to Vercel.
 - **Migration `0016` & `0017`:**
   - `0016_user_language_preference.sql` is safe, additive, and idempotent (`ADD COLUMN IF NOT EXISTS preferred_language text NOT NULL DEFAULT 'en' CHECK (...)`).
   - `0017_schema_readiness_language_check.sql` updates `public.check_schema_readiness()` so it detects missing `shop_members.preferred_language` (verified in PGlite `tests/postgres-integration.test.ts` test 11).

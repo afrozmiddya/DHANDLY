@@ -90,11 +90,13 @@ export function buildNotoFontFaceCss(): string {
   return cachedFontCss;
 }
 
-async function resolveLaunchOptions(): Promise<{
+async function resolveLaunchOptions(
+  executableFinder: () => string | null = findChromiumExecutable
+): Promise<{
   executablePath: string;
   args: string[];
 }> {
-  const localExe = findChromiumExecutable();
+  const localExe = executableFinder();
   if (localExe) {
     return {
       executablePath: localExe,
@@ -118,8 +120,11 @@ async function resolveLaunchOptions(): Promise<{
   );
 }
 
-export async function renderHtmlToPdfBytes(html: string): Promise<Uint8Array> {
-  const { executablePath, args } = await resolveLaunchOptions();
+export async function renderHtmlToPdfBytes(
+  html: string,
+  opts?: { executableFinder?: () => string | null }
+): Promise<Uint8Array> {
+  const { executablePath, args } = await resolveLaunchOptions(opts?.executableFinder);
 
   let browser: Awaited<ReturnType<typeof puppeteer.launch>> | null = null;
   try {
