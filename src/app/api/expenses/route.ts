@@ -43,6 +43,7 @@ export async function GET() {
 export async function POST(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
+    requireShopRole(ctx, ["owner", "manager"]);
     const limited = await enforceApiRateLimit("mutation", ctx.shop.id, ctx.userId);
     if (limited) return limited;
 

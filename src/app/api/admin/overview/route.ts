@@ -6,6 +6,32 @@ import { getEnv, getIntegrationStatus } from "@/lib/env";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import { listAllLocalActivityLogs, listAllLocalShops } from "@/lib/db/local-store";
 
+interface SanitizedAdminLog {
+  id: string;
+  shop_id: string;
+  action_type: string;
+  entity_type: string;
+  summary: string;
+  created_at: string;
+}
+
+function sanitizeAdminActivityLog(log: {
+  id: string;
+  shop_id: string;
+  action_type: string;
+  entity_type: string;
+  created_at: string;
+}): SanitizedAdminLog {
+  return {
+    id: log.id,
+    shop_id: log.shop_id,
+    action_type: log.action_type,
+    entity_type: log.entity_type,
+    summary: `Operational event: ${log.action_type} (${log.entity_type})`,
+    created_at: log.created_at,
+  };
+}
+
 export async function GET() {
   try {
     const adminCtx = await requireAdminContext();
@@ -24,14 +50,7 @@ export async function GET() {
     let totalCustomers = 0;
     let totalOrders = 0;
     let totalInvoices = 0;
-    let activityLogs: Array<{
-      id: string;
-      shop_id: string;
-      action_type: string;
-      entity_type: string;
-      summary: string;
-      created_at: string;
-    }> = [];
+    let activityLogs: SanitizedAdminLog[] = [];
 
     if (adminClient) {
       try {
@@ -51,7 +70,11 @@ export async function GET() {
             adminClient.from("customers").select("*", { count: "exact", head: true }),
             adminClient.from("orders").select("*", { count: "exact", head: true }),
             adminClient.from("invoices").select("*", { count: "exact", head: true }),
-            adminClient.from("activity_logs").select("*").order("created_at", { ascending: false }).limit(30),
+            adminClient
+              .from("activity_logs")
+              .select("id, shop_id, action_type, entity_type, created_at")
+              .order("created_at", { ascending: false })
+              .limit(30),
           ]);
 
           activeShops = activeRes.count ?? totalShops;
@@ -59,7 +82,7 @@ export async function GET() {
           totalCustomers = custRes.count ?? 0;
           totalOrders = ordRes.count ?? 0;
           totalInvoices = invRes.count ?? 0;
-          activityLogs = logsRes.data || [];
+          activityLogs = (logsRes.data || []).map(sanitizeAdminActivityLog);
         } else {
           dbError = shopsErr.message;
         }
@@ -76,7 +99,7 @@ export async function GET() {
       totalCustomers = localShops.reduce((acc, s) => acc + s.customerCount, 0);
       totalOrders = localShops.reduce((acc, s) => acc + s.orderCount, 0);
       totalInvoices = localShops.reduce((acc, s) => acc + s.invoiceCount, 0);
-      activityLogs = listAllLocalActivityLogs(30);
+      activityLogs = listAllLocalActivityLogs(30).map(sanitizeAdminActivityLog);
     }
 
     // 2. Live Geniffy Health Check

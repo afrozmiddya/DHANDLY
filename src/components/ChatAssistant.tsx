@@ -211,36 +211,26 @@ export function ChatAssistant({
     }
   }
 
-  async function handleConfirmRepeat(pending: NonNullable<ChatTurnResponse["pendingConfirmation"]>) {
+  async function handleConfirmDecision(
+    pending: NonNullable<ChatTurnResponse["pendingConfirmation"]>,
+    decision: "confirm" | "cancel"
+  ) {
     setConfirmingToken(pending.token);
     try {
-      const payload = pending.payload as {
-        customerName?: string;
-        customerId?: string;
-        additionalItems?: Array<{ productNameOrId: string; quantity: number }>;
-        paymentAmount?: number;
-        paymentMethod?: "cash" | "upi" | "bank_transfer" | "card" | "other";
-        items?: Array<{ productId: string; quantity: number }>;
-      };
-      const idemKey = `repeat-confirm-${pending.token}`;
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          message: "Confirm repeat order",
+          message: decision === "confirm" ? `Confirm ${pending.actionName}` : `Cancel ${pending.actionName}`,
           conversationId,
-          confirmRepeatOrder: {
-            customerNameOrId: payload.customerId || payload.customerName || "",
-            additionalItems: Array.isArray(payload.additionalItems) ? payload.additionalItems : [],
-            paymentAmount: typeof payload.paymentAmount === "number" ? payload.paymentAmount : 0,
-            paymentMethod: payload.paymentMethod || "cash",
+          confirmAction: {
             confirmationToken: pending.token,
-            idempotencyKey: idemKey,
+            decision,
           },
         }),
       });
-      const data = (await res.json()) as ChatTurnResponse & { error?: string };
-      if (!res.ok) throw new Error(data.error || "Failed to confirm order");
+      const data = (await res.json()) as ChatTurnResponse & { error?: string; cancelled?: boolean };
+      if (!res.ok) throw new Error(data.error || `Failed to ${decision} action`);
 
       setMessages((prev) => [
         ...prev.map((m) =>
@@ -249,16 +239,32 @@ export function ChatAssistant({
             : m
         ),
         {
-          id: `conf-${Date.now()}`,
+          id: `${decision}-${Date.now()}`,
           role: "assistant",
           content: data.reply,
           actions: data.actions,
         },
       ]);
-      onDataChanged();
-      onNotify(data.reply, "success");
+      if (decision === "confirm" && data.actions?.some((a) => a.status === "success")) {
+        onDataChanged();
+        onNotify(data.reply, "success");
+      } else if (decision === "cancel" || data.cancelled) {
+        onNotify(data.reply, "success");
+      } else if (data.actions?.some((a) => a.status === "error")) {
+        onNotify(data.reply, "error");
+      }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "Confirmation failed", "error");
+      const msg = err instanceof Error ? err.message : "Confirmation failed";
+      if (msg.toLowerCase().includes("expired") || msg.toLowerCase().includes("already")) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.pendingConfirmation?.token === pending.token
+              ? { ...m, pendingConfirmation: undefined }
+              : m
+          )
+        );
+      }
+      onNotify(msg, "error");
     } finally {
       setConfirmingToken(null);
     }
@@ -426,13 +432,13 @@ export function ChatAssistant({
                 </div>
               )}
 
-              {/* Confirmation Button */}
+              {/* Confirmation Controls */}
               {msg.pendingConfirmation && (
-                <div className="pt-1">
+                <div className="pt-1 flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     disabled={confirmingToken === msg.pendingConfirmation.token}
-                    onClick={() => handleConfirmRepeat(msg.pendingConfirmation!)}
+                    onClick={() => handleConfirmDecision(msg.pendingConfirmation!, "confirm")}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-800 disabled:opacity-50"
                   >
                     {confirmingToken === msg.pendingConfirmation.token ? (
@@ -440,7 +446,15 @@ export function ChatAssistant({
                     ) : (
                       <CheckCircle2 className="h-3.5 w-3.5" />
                     )}
-                    Confirm &amp; Place Order
+                    Confirm Action
+                  </button>
+                  <button
+                    type="button"
+                    disabled={confirmingToken === msg.pendingConfirmation.token}
+                    onClick={() => handleConfirmDecision(msg.pendingConfirmation!, "cancel")}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    Cancel
                   </button>
                 </div>
               )}

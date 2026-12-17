@@ -3,6 +3,7 @@ import { z } from "zod";
 import { requireShopContext } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
+import { enforceApiRateLimit } from "@/lib/rate-limit";
 
 const LanguageSchema = z.object({
   language: z.enum(["en", "bn", "hi"]),
@@ -41,6 +42,8 @@ export async function GET() {
 export async function PATCH(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
+    const limited = await enforceApiRateLimit("mutation", ctx.shop.id, ctx.userId);
+    if (limited) return limited;
     const body = LanguageSchema.parse(await req.json());
     const admin = createSupabaseAdminClient();
     if (!admin) {

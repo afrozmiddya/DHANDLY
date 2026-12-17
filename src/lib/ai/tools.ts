@@ -59,6 +59,7 @@ export interface ToolExecutionContext {
   userMessage?: string;
   priorMessages?: PriorContextMessage[];
   operationCounters?: Record<string, number>;
+  requireConfirmation?: boolean;
   onMemorySaved?: () => void;
   onMemoryCorrected?: () => void;
 }
@@ -551,7 +552,15 @@ export async function execOrderCreate(
     };
   }
 
-  const resolvedItems: Array<{ productId: string; quantity: number; name: string }> = [];
+  const resolvedItems: Array<{
+    productId: string;
+    quantity: number;
+    name: string;
+    unit: string;
+    unitPrice: number;
+    stockQty: number;
+    lineTotal: number;
+  }> = [];
   for (const item of args.items) {
     const prodRes = await resolveProduct(ctx.shop.id, item.productNameOrId);
     if (prodRes.ambiguous.length > 1) {
@@ -573,6 +582,10 @@ export async function execOrderCreate(
       productId: prodRes.match.id,
       quantity: item.quantity,
       name: prodRes.match.name,
+      unit: prodRes.match.unit,
+      unitPrice: prodRes.match.price,
+      stockQty: prodRes.match.stock_qty,
+      lineTotal: Number((item.quantity * prodRes.match.price).toFixed(2)),
     });
   }
 
@@ -646,6 +659,49 @@ export async function execOrderCreate(
         data: { candidates: similar },
       };
     }
+  }
+
+  if (ctx.requireConfirmation) {
+    const insufficient = resolvedItems.find((i) => i.stockQty < i.quantity);
+    if (insufficient) {
+      return {
+        tool: "order.create",
+        status: "error",
+        summary: `Insufficient stock for ${insufficient.name}: available ${insufficient.stockQty} ${insufficient.unit}, requested ${insufficient.quantity}.`,
+      };
+    }
+    const draftTotal = Number(resolvedItems.reduce((s, i) => s + i.lineTotal, 0).toFixed(2));
+    const customerLabel = customer?.name || args.customerNameOrId.trim();
+    const itemsLabel = resolvedItems
+      .map((i) => `${i.quantity} ${i.unit} ${i.name} (₹${i.lineTotal})`)
+      .join(", ");
+    const payLabel =
+      args.paymentAmount > 0
+        ? ` Immediate payment: ₹${args.paymentAmount} (${args.paymentMethod}).`
+        : "";
+    return {
+      tool: "order.create",
+      status: "needs_confirmation",
+      summary: `Proposed order for ${customerLabel}: ${itemsLabel}. Estimated subtotal: ₹${draftTotal}.${payLabel} Confirm to create order?`,
+      data: {
+        actionName: "order.create",
+        customerId: customer?.id,
+        customerName: customerLabel,
+        items: resolvedItems,
+        draftTotal,
+        paymentAmount: args.paymentAmount,
+        paymentMethod: args.paymentMethod,
+        validatedArgs: {
+          customerNameOrId: customer?.id || args.customerNameOrId.trim(),
+          createCustomerIfMissing: !customer,
+          items: resolvedItems.map((i) => ({ productNameOrId: i.productId, quantity: i.quantity })),
+          paymentAmount: args.paymentAmount,
+          paymentMethod: args.paymentMethod,
+          deliveryDate: args.deliveryDate,
+          notes: args.notes,
+        },
+      },
+    };
   }
 
   try {
@@ -916,6 +972,28 @@ export async function execPaymentRecord(
     };
   }
 
+  if (ctx.requireConfirmation) {
+    return {
+      tool: "payment.record",
+      status: "needs_confirmation",
+      summary: `Proposed payment: Record ₹${args.amount} (${args.method}) from ${customer.name} (current outstanding: ₹${customer.outstanding_balance}). Confirm to record payment?`,
+      data: {
+        actionName: "payment.record",
+        customerId: customer.id,
+        customerName: customer.name,
+        amount: args.amount,
+        method: args.method,
+        currentOutstanding: customer.outstanding_balance,
+        validatedArgs: {
+          customerNameOrId: customer.id,
+          amount: args.amount,
+          method: args.method,
+          notes: args.notes,
+        },
+      },
+    };
+  }
+
   const paymentIdemKey = deriveMessageScopedKey(ctx, "payment.record", args.idempotencyKey);
   if (!paymentIdemKey) {
     return {
@@ -1085,6 +1163,28 @@ export async function execPaymentCorrect(
     };
   }
   const targetPayment = targetEntry.orig;
+
+  if (ctx.requireConfirmation) {
+    return {
+      tool: "payment.correct",
+      status: "needs_confirmation",
+      summary: `Proposed payment correction for ${customer.name}: Adjust payment from ₹${targetEntry.effectiveAmount} to ₹${args.newAmount} (${targetPayment.method}). Confirm to apply audit-safe adjustment?`,
+      data: {
+        actionName: "payment.correct",
+        customerId: customer.id,
+        customerName: customer.name,
+        paymentId: targetPayment.id,
+        previousAmount: targetEntry.effectiveAmount,
+        newAmount: args.newAmount,
+        validatedArgs: {
+          customerNameOrId: customer.id,
+          paymentId: targetPayment.id,
+          newAmount: args.newAmount,
+          reason: args.reason,
+        },
+      },
+    };
+  }
 
   try {
     await ensureActiveLease(ctx);
@@ -1485,6 +1585,33 @@ export async function execOrderCorrect(
     };
   }
 
+  if (ctx.requireConfirmation) {
+    const oldItem = (targetOrder.items || []).find((it) => it.product_id === prodRes.match!.id);
+    const oldQty = oldItem?.quantity ?? 0;
+    return {
+      tool: "order.correct",
+      status: "needs_confirmation",
+      summary: `Proposed order correction on ${targetOrder.order_number} for ${customer.name}: Change ${prodRes.match.name} quantity from ${oldQty} to ${args.newQuantity} ${prodRes.match.unit}. Confirm to update order, stock, and ledger?`,
+      data: {
+        actionName: "order.correct",
+        customerId: customer.id,
+        customerName: customer.name,
+        orderId: targetOrder.id,
+        orderNumber: targetOrder.order_number,
+        productName: prodRes.match.name,
+        previousQuantity: oldQty,
+        newQuantity: args.newQuantity,
+        validatedArgs: {
+          customerNameOrId: customer.id,
+          orderNumberOrId: targetOrder.id,
+          productNameOrId: prodRes.match.id,
+          newQuantity: args.newQuantity,
+          reason: args.reason,
+        },
+      },
+    };
+  }
+
   try {
     await ensureActiveLease(ctx);
     const corrIdemKey = deriveMessageScopedKey(ctx, "order.correct", args.idempotencyKey);
@@ -1638,6 +1765,35 @@ export async function execReturnCreate(
 
     const settlementType =
       args.refundMode === "cash_refund" ? "cash" : "advance";
+
+    if (ctx.requireConfirmation) {
+      const estRefund = Number((args.quantity * invItem.unit_price).toFixed(2));
+      return {
+        tool: "return.create",
+        status: "needs_confirmation",
+        summary: `Proposed return for ${customer.name} on ${targetInv.invoice_number}: ${args.quantity} ${prodRes.match.unit} ${prodRes.match.name} (est. ₹${estRefund}, mode: ${settlementType}). Confirm to process return?`,
+        data: {
+          actionName: "return.create",
+          customerId: customer.id,
+          customerName: customer.name,
+          invoiceId: targetInv.id,
+          invoiceNumber: targetInv.invoice_number,
+          productName: prodRes.match.name,
+          quantity: args.quantity,
+          estimatedRefund: estRefund,
+          refundMode: args.refundMode,
+          validatedArgs: {
+            customerNameOrId: customer.id,
+            invoiceNumberOrId: targetInv.id,
+            productNameOrId: prodRes.match.id,
+            quantity: args.quantity,
+            refundMode: args.refundMode,
+            reason: args.reason,
+          },
+        },
+      };
+    }
+
     await ensureActiveLease(ctx);
     const stableIdempotencyKey = deriveMessageScopedKey(ctx, "return.create", args.idempotencyKey);
     if (!stableIdempotencyKey) {
@@ -1814,6 +1970,28 @@ export async function execInvoiceCancel(
       tool: "invoice.cancel",
       status: "needs_clarification",
       summary: authCheck.reason || "Cancellation requires explicit invoice or customer confirmation.",
+    };
+  }
+
+  if (ctx.requireConfirmation) {
+    return {
+      tool: "invoice.cancel",
+      status: "needs_confirmation",
+      summary: `Proposed cancellation: Cancel invoice ${targetInv.invoice_number} (₹${targetInv.total_amount}) for ${customer?.name || "customer"}, restoring stock and reversing ledger debit. Confirm to cancel?`,
+      data: {
+        actionName: "invoice.cancel",
+        customerId: customer?.id,
+        customerName: customer?.name,
+        invoiceId: targetInv.id,
+        invoiceNumber: targetInv.invoice_number,
+        totalAmount: targetInv.total_amount,
+        validatedArgs: {
+          customerNameOrId: customer?.id,
+          invoiceNumberOrId: targetInv.id,
+          orderNumberOrId: args.orderNumberOrId,
+          reason: args.reason,
+        },
+      },
     };
   }
 
@@ -2023,6 +2201,40 @@ export async function execOrderAddItem(
       tool: "order.add_item",
       status: "needs_clarification",
       summary: authCheck.reason || "Adding items requires explicit customer/invoice, product, and quantity confirmation.",
+    };
+  }
+
+  if (ctx.requireConfirmation) {
+    if (prodRes.match.stock_qty < args.quantity) {
+      return {
+        tool: "order.add_item",
+        status: "error",
+        summary: `Insufficient stock for ${prodRes.match.name}: available ${prodRes.match.stock_qty} ${prodRes.match.unit}, requested ${args.quantity}.`,
+      };
+    }
+    const estAdd = Number((args.quantity * prodRes.match.price).toFixed(2));
+    return {
+      tool: "order.add_item",
+      status: "needs_confirmation",
+      summary: `Proposed addition to ${targetInv?.invoice_number || targetOrder?.order_number} for ${customer?.name || "customer"}: Add ${args.quantity} ${prodRes.match.unit} ${prodRes.match.name} (₹${estAdd}). Confirm to update order?`,
+      data: {
+        actionName: "order.add_item",
+        customerId: customer?.id,
+        customerName: customer?.name,
+        invoiceNumber: targetInv?.invoice_number,
+        orderNumber: targetOrder?.order_number,
+        productName: prodRes.match.name,
+        quantity: args.quantity,
+        estimatedAmount: estAdd,
+        validatedArgs: {
+          customerNameOrId: customer?.id,
+          orderNumberOrId: targetOrder?.id,
+          invoiceNumberOrId: targetInv?.id,
+          productNameOrId: prodRes.match.id,
+          quantity: args.quantity,
+          reason: args.reason,
+        },
+      },
     };
   }
 

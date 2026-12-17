@@ -4,14 +4,36 @@ import { requireShopContext } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
 import { appendChatMessage, DhandlyError, listChatMessages } from "@/lib/db/repository";
 import { runBusinessAssistantTurn } from "@/lib/ai/engine";
-import { execOrderRepeat } from "@/lib/ai/tools";
+import {
+  claimPendingConfirmation,
+  finalizePendingConfirmation,
+  getPendingConfirmation,
+} from "@/lib/ai/confirmations";
+import {
+  execInvoiceCancel,
+  execOrderAddItem,
+  execOrderCorrect,
+  execOrderCreate,
+  execOrderRepeat,
+  execPaymentCorrect,
+  execPaymentRecord,
+  execReturnCreate,
+  type ToolExecutionContext,
+} from "@/lib/ai/tools";
 import { enforceApiRateLimit } from "@/lib/rate-limit";
+import type { ExecutedAction } from "@/lib/types";
 
 const ChatPostSchema = z
   .object({
     message: z.string().min(1).max(2000),
     conversationId: z.string().optional(),
     messageId: z.string().uuid().optional(),
+    confirmAction: z
+      .object({
+        confirmationToken: z.string().min(1),
+        decision: z.enum(["confirm", "cancel"]).default("confirm"),
+      })
+      .optional(),
     confirmRepeatOrder: z
       .object({
         customerNameOrId: z.string().min(1),
@@ -29,7 +51,7 @@ const ChatPostSchema = z
       .optional(),
   })
   .superRefine((data, ctx) => {
-    if (!data.confirmRepeatOrder && !data.messageId) {
+    if (!data.confirmRepeatOrder && !data.confirmAction && !data.messageId) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ["messageId"],
@@ -37,6 +59,39 @@ const ChatPostSchema = z
       });
     }
   });
+
+async function executeConfirmedPendingAction(
+  toolCtx: ToolExecutionContext,
+  actionName: string,
+  validatedArgs: Record<string, unknown>,
+  token: string
+): Promise<ExecutedAction> {
+  const idempotencyKey = `confirm-exec-${token}`;
+  switch (actionName) {
+    case "order.create":
+      return execOrderCreate(toolCtx, { ...validatedArgs, idempotencyKey });
+    case "order.repeat":
+      return execOrderRepeat(toolCtx, {
+        ...(validatedArgs as { customerNameOrId: string }),
+        idempotencyKey,
+        confirmExecute: true,
+      });
+    case "order.correct":
+      return execOrderCorrect(toolCtx, { ...validatedArgs, idempotencyKey });
+    case "order.add_item":
+      return execOrderAddItem(toolCtx, { ...validatedArgs, idempotencyKey });
+    case "payment.record":
+      return execPaymentRecord(toolCtx, { ...validatedArgs, idempotencyKey });
+    case "payment.correct":
+      return execPaymentCorrect(toolCtx, { ...validatedArgs, idempotencyKey });
+    case "invoice.cancel":
+      return execInvoiceCancel(toolCtx, { ...validatedArgs, idempotencyKey });
+    case "return.create":
+      return execReturnCreate(toolCtx, { ...validatedArgs, idempotencyKey });
+    default:
+      throw new DhandlyError(`Unsupported confirmed action: ${actionName}`, "VALIDATION");
+  }
+}
 
 export async function GET(req: NextRequest) {
   try {
@@ -57,6 +112,98 @@ export async function POST(req: NextRequest) {
 
     const body = ChatPostSchema.parse(await req.json());
 
+    if (body.confirmAction) {
+      const token = body.confirmAction.confirmationToken.trim();
+      const claimed = await claimPendingConfirmation({
+        shopId: ctx.shop.id,
+        userId: ctx.userId,
+        conversationId: body.conversationId,
+        token,
+      });
+
+      if (body.confirmAction.decision === "cancel") {
+        await finalizePendingConfirmation({ shopId: ctx.shop.id, token, status: "cancelled" });
+        const cancelMsg = `Cancelled pending action (${claimed.actionName}). No business records were changed.`;
+        await appendChatMessage(ctx.shop.id, claimed.conversationId, "assistant", cancelMsg);
+        return NextResponse.json({
+          conversationId: claimed.conversationId,
+          reply: cancelMsg,
+          actions: [],
+          cancelled: true,
+          memoryContext: {
+            used: false,
+            provider: "geniffy",
+            spaceId: ctx.shop.geniffy_space_id,
+            savedCount: 0,
+            correctedCount: 0,
+          },
+        });
+      }
+
+      let savedCount = 0;
+      let correctedCount = 0;
+      const toolCtx: ToolExecutionContext = {
+        shop: ctx.shop,
+        userId: ctx.userId,
+        role: ctx.role,
+        conversationId: claimed.conversationId,
+        userMessage: claimed.originalUserMessage,
+        requireConfirmation: false,
+        onMemorySaved: () => {
+          savedCount += 1;
+        },
+        onMemoryCorrected: () => {
+          correctedCount += 1;
+        },
+      };
+
+      let action: ExecutedAction;
+      try {
+        action = await executeConfirmedPendingAction(
+          toolCtx,
+          claimed.actionName,
+          claimed.validatedArgs,
+          token
+        );
+      } catch (err) {
+        await finalizePendingConfirmation({ shopId: ctx.shop.id, token, status: "failed" });
+        throw err;
+      }
+
+      await finalizePendingConfirmation({
+        shopId: ctx.shop.id,
+        token,
+        status: action.status === "success" ? "confirmed" : "failed",
+      });
+
+      if (action.status === "error" && action.summary.startsWith("Permission denied")) {
+        throw new DhandlyError(action.summary, "FORBIDDEN");
+      }
+
+      if (!action.data?.idempotentReplay) {
+        await appendChatMessage(
+          ctx.shop.id,
+          claimed.conversationId,
+          "assistant",
+          action.summary,
+          [action]
+        );
+      }
+
+      return NextResponse.json({
+        conversationId: claimed.conversationId,
+        reply: action.summary,
+        actions: [action],
+        memoryContext: {
+          used: true,
+          provider: "geniffy",
+          spaceId: ctx.shop.geniffy_space_id,
+          savedCount,
+          correctedCount,
+        },
+      });
+    }
+
     if (body.confirmRepeatOrder) {
       const token = body.confirmRepeatOrder.confirmationToken?.trim();
       if (!body.conversationId || !token) {
@@ -64,6 +211,70 @@ export async function POST(req: NextRequest) {
           "conversationId and confirmationToken are required for repeat-order confirmation",
           "VALIDATION"
         );
+      }
+
+      const storedPending = await getPendingConfirmation(ctx.shop.id, token);
+      if (storedPending) {
+        const claimed = await claimPendingConfirmation({
+          shopId: ctx.shop.id,
+          userId: ctx.userId,
+          conversationId: body.conversationId,
+          token,
+          expectedActionName: "order.repeat",
+        });
+
+        let savedCount = 0;
+        let action: ExecutedAction;
+        try {
+          action = await executeConfirmedPendingAction(
+            {
+              shop: ctx.shop,
+              userId: ctx.userId,
+              role: ctx.role,
+              conversationId: claimed.conversationId,
+              userMessage: claimed.originalUserMessage,
+              requireConfirmation: false,
+              onMemorySaved: () => {
+                savedCount += 1;
+              },
+            },
+            "order.repeat",
+            claimed.validatedArgs,
+            token
+          );
+        } catch (err) {
+          await finalizePendingConfirmation({ shopId: ctx.shop.id, token, status: "failed" });
+          throw err;
+        }
+
+        await finalizePendingConfirmation({
+          shopId: ctx.shop.id,
+          token,
+          status: action.status === "success" ? "confirmed" : "failed",
+        });
+
+        if (!action.data?.idempotentReplay) {
+          await appendChatMessage(
+            ctx.shop.id,
+            claimed.conversationId,
+            "assistant",
+            action.summary,
+            [action]
+          );
+        }
+
+        return NextResponse.json({
+          conversationId: claimed.conversationId,
+          reply: action.summary,
+          actions: [action],
+          memoryContext: {
+            used: true,
+            provider: "geniffy",
+            spaceId: ctx.shop.geniffy_space_id,
+            savedCount,
+            correctedCount: 0,
+          },
+        });
       }
 
       const history = await listChatMessages(ctx.shop.id, body.conversationId);

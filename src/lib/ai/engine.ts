@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { generateText, tool } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 import { z } from "zod";
@@ -15,6 +14,7 @@ import {
   listProducts,
 } from "@/lib/db/repository";
 import { findSingleCustomerInPriorContext, type PriorContextMessage } from "@/lib/ai/authorization";
+import { createPendingConfirmation } from "@/lib/ai/confirmations";
 import { retrieveScopedMemory } from "@/lib/geniffy/memory";
 import {
   CustomerCreateSchema,
@@ -487,7 +487,7 @@ function buildOpenAiToolsMap(
       };
     }
     actions.push(res);
-    if (res.status === "needs_clarification") {
+    if (res.status === "needs_clarification" || res.status === "needs_confirmation") {
       onClarification(res);
       return {
         tool: res.tool,
@@ -808,8 +808,8 @@ async function runGeminiToolLoop(params: {
         };
       }
       params.actions.push(actionResult);
-      if (actionResult.status === "needs_clarification") {
-        // Hard server-side stop: never allow the LLM to guess a candidate UUID in a follow-up step of the same turn
+      if (actionResult.status === "needs_clarification" || actionResult.status === "needs_confirmation") {
+        // Hard server-side stop: never allow the LLM to guess a candidate UUID or bypass confirmation
         return actionResult.summary;
       }
       responseParts.push({
@@ -974,6 +974,7 @@ export async function runBusinessAssistantTurn(params: {
       userMessage: params.message,
       priorMessages,
       operationCounters: {},
+      requireConfirmation: true,
       onMemorySaved: () => {
         savedCount += 1;
       },
@@ -1052,9 +1053,32 @@ export async function runBusinessAssistantTurn(params: {
     }
 
   const pendingAction = actions.find((a) => a.status === "needs_confirmation");
-  const confirmationToken = pendingAction ? randomUUID() : undefined;
-  if (pendingAction && confirmationToken) {
-    pendingAction.data = { ...(pendingAction.data || {}), confirmationToken };
+  let confirmationToken: string | undefined;
+  if (pendingAction) {
+    const rawData = pendingAction.data || {};
+    const validatedArgs =
+      pendingAction.tool === "order.repeat"
+        ? {
+            customerNameOrId: String(rawData.customerId || rawData.customerName || ""),
+            additionalItems: Array.isArray(rawData.additionalItems) ? rawData.additionalItems : [],
+            paymentAmount: typeof rawData.paymentAmount === "number" ? rawData.paymentAmount : 0,
+            paymentMethod:
+              typeof rawData.paymentMethod === "string" ? rawData.paymentMethod : "cash",
+          }
+        : ((rawData.validatedArgs as Record<string, unknown> | undefined) || {});
+
+    const pendingRecord = await createPendingConfirmation({
+      shopId: params.shop.id,
+      userId: params.userId,
+      conversationId: conv.id,
+      actionName: pendingAction.tool,
+      description: pendingAction.summary,
+      validatedArgs,
+      originalUserMessage: params.message,
+      preview: rawData,
+    });
+    confirmationToken = pendingRecord.token;
+    pendingAction.data = { ...rawData, confirmationToken };
   }
 
   await appendChatMessage(params.shop.id, conv.id, "assistant", replyText, actions);
