@@ -17,7 +17,7 @@
 | Upstash Redis Connectivity | Production-Live (Read-Only) | **PASS** | Direct `/ping` -> `200 {"result":"PONG"}`; local QA `/api/health` -> `redisReady: true` |
 | Supabase Schema Readiness (`check_schema_readiness`) | Production-Live (Read-Only) | **PARTIAL / DRIFT** | `0001`–`0015` schema ready (`ready: true`), **but `0016` (`shop_members.preferred_language`) and `0017` (updated `check_schema_readiness()`) are NOT applied in production** |
 | Production Vercel Health (`https://dhandly.vercel.app/api/health`) | Production-Live (Read-Only) | **STALE DEPLOYMENT** | Returned `200 OK` without `dbConnected`/`schemaReady`/`redisReady` — deployed build predates `fix/p0-remediation-phase-1` |
-| PostgreSQL Multi-Connection Concurrency (`postgres-concurrency.test.ts`) | Disposable Postgres | **BLOCKED (17 skipped)** | Requires `TEST_DATABASE_URL` pointing to a real PostgreSQL instance with 3 concurrent connections; no local PostgreSQL/Docker available |
+| PostgreSQL Multi-Connection Concurrency (`postgres-concurrency.test.ts`) | Disposable Postgres / CI (`postgres:16`) | **BLOCKED (17 skipped locally; CI pending push)** | Local: no PostgreSQL/Docker/WSL. GitHub Actions CI run `50108597284` on `3eecbbe` (`https://github.com/afrozmiddya/DHANDLY/actions/runs/50108597284`) failed in step 7 (`npm test`; raw logs 403 without repo admin auth). Fixed Linux `@sparticuz/chromium` mock leak in `chromium-pdf.ts`/`workstream-c-and-pdf.test.ts` and enhanced `.github/workflows/postgres-integration.yml` + `scripts/verify-ci-migrations.mjs`; re-run blocked until local commit is pushed. |
 
 ---
 
@@ -25,12 +25,13 @@
 - **Vercel Serverless Unicode PDF Runtime:**
   - `src/lib/pdf/chromium-pdf.ts` now uses `puppeteer-core` + `@sparticuz/chromium` on Linux/Vercel (`process.platform === "linux" || process.env.VERCEL === "1"`) and local Chrome/Edge/Playwright Chromium on Windows, embedding `public/fonts/NotoSans*.ttf` as base64 `data:font/ttf;base64,...` `@font-face` rules.
   - `next.config.ts` declares `serverExternalPackages: ["@sparticuz/chromium", "puppeteer-core"]` and `outputFileTracingIncludes` for all 3 PDF routes (`/api/invoices/[id]/pdf`, `/api/customers/[id]/pdf`, `/api/reports/pdf`), each configured with `runtime = "nodejs"` and `maxDuration = 30`. Next.js build output tracing (`.nft.json`) verified **505** traced files per PDF route including **6** NotoSans font entries and **20** `@sparticuz/chromium` entries.
-  - If Chromium is unavailable, `renderHtmlToPdfBytes` throws `DhandlyError(..., "SERVICE_UNAVAILABLE")` (HTTP 503) rather than silently producing broken Indic glyphs (verified by unit test in `tests/workstream-c-and-pdf.test.ts`). Note: Linux/Vercel runtime execution itself remains unverified until deployed to Vercel.
-- **Migration `0016` & `0017`:**
-  - `0016_user_language_preference.sql` is safe, additive, and idempotent (`ADD COLUMN IF NOT EXISTS preferred_language text NOT NULL DEFAULT 'en' CHECK (...)`).
-  - `0017_schema_readiness_language_check.sql` updates `public.check_schema_readiness()` so it detects missing `shop_members.preferred_language` (verified in PGlite `tests/postgres-integration.test.ts` test 11).
+  - If Chromium is unavailable, `renderHtmlToPdfBytes` throws `DhandlyError(..., "SERVICE_UNAVAILABLE")` (HTTP 503) rather than silently producing broken Indic glyphs (verified by unit test in `tests/workstream-c-and-pdf.test.ts` with both `executableFinder` and `sparticuzFinder` mocked). Note: Linux/Vercel runtime execution itself remains unverified until deployed to Vercel.
+- **Migration `0016` & `0017` Review:**
+  - `0016_user_language_preference.sql` (depends on `0001` `public.shop_members`): additive and idempotent (`ALTER TABLE public.shop_members ADD COLUMN IF NOT EXISTS preferred_language text NOT NULL DEFAULT 'en' CHECK (preferred_language IN ('en', 'bn', 'hi'))`). Rollback (if ever needed): `ALTER TABLE public.shop_members DROP COLUMN IF EXISTS preferred_language;` (after reverting `0017`).
+  - `0017_schema_readiness_language_check.sql` (depends on `0015` & `0016`): additive/idempotent (`CREATE OR REPLACE FUNCTION public.check_schema_readiness()` with `SECURITY DEFINER`, `SET search_path = pg_catalog, public`, and `REVOKE ALL ... FROM PUBLIC, anon, authenticated; GRANT EXECUTE ... TO service_role`), adding `('shop_members', 'preferred_language')` to required columns. Rollback: re-apply `0015` definition of `check_schema_readiness()`.
+  - `.github/workflows/postgres-integration.yml` runs `scripts/verify-ci-migrations.mjs` against a disposable `postgres:16` service container (`TEST_DATABASE_URL` scoped strictly to CI, never production) to verify `0001`–`0017` in order, `0016`–`0017` idempotency, and `check_schema_readiness().ready === true`, followed by `npx vitest run tests/postgres-concurrency.test.ts` (17 tests).
 - **Approval Required Before Production Launch:**
-  1. Run `TEST_DATABASE_URL=<disposable-pg> npx vitest run tests/postgres-concurrency.test.ts` (17/17 pass).
+  1. Push `fix/p0-remediation-phase-1` and confirm green GitHub Actions run (`postgres:16` migrations `0001`–`0017` + 17/17 `postgres-concurrency.test.ts`).
   2. Apply `supabase/migrations/0016_user_language_preference.sql` and `0017_schema_readiness_language_check.sql` to production Supabase.
-  3. Push `fix/p0-remediation-phase-1` / merge PR and deploy to Vercel.
+  3. Merge PR #1 and deploy to Vercel.
   4. Verify `GET https://dhandly.vercel.app/api/health` returns `dbConnected: true`, `schemaReady: true`, `redisReady: true` and test `/api/invoices/[id]/pdf` on Vercel.

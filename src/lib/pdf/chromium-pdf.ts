@@ -91,7 +91,11 @@ export function buildNotoFontFaceCss(): string {
 }
 
 async function resolveLaunchOptions(
-  executableFinder: () => string | null = findChromiumExecutable
+  executableFinder: () => string | null = findChromiumExecutable,
+  sparticuzFinder: () => Promise<string | null> = async () =>
+    process.platform === "linux" || process.env.VERCEL === "1"
+      ? (await chromium.executablePath()) || null
+      : null
 ): Promise<{
   executablePath: string;
   args: string[];
@@ -104,14 +108,12 @@ async function resolveLaunchOptions(
     };
   }
 
-  if (process.platform === "linux" || process.env.VERCEL === "1") {
-    const sparticuzExe = await chromium.executablePath();
-    if (sparticuzExe) {
-      return {
-        executablePath: sparticuzExe,
-        args: [...chromium.args, "--no-sandbox", "--disable-setuid-sandbox"],
-      };
-    }
+  const sparticuzExe = await sparticuzFinder();
+  if (sparticuzExe) {
+    return {
+      executablePath: sparticuzExe,
+      args: [...chromium.args, "--no-sandbox", "--disable-setuid-sandbox"],
+    };
   }
 
   throw new DhandlyError(
@@ -122,9 +124,15 @@ async function resolveLaunchOptions(
 
 export async function renderHtmlToPdfBytes(
   html: string,
-  opts?: { executableFinder?: () => string | null }
+  opts?: {
+    executableFinder?: () => string | null;
+    sparticuzFinder?: () => Promise<string | null>;
+  }
 ): Promise<Uint8Array> {
-  const { executablePath, args } = await resolveLaunchOptions(opts?.executableFinder);
+  const { executablePath, args } = await resolveLaunchOptions(
+    opts?.executableFinder,
+    opts?.sparticuzFinder
+  );
 
   let browser: Awaited<ReturnType<typeof puppeteer.launch>> | null = null;
   try {

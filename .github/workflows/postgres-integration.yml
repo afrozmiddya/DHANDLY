@@ -8,6 +8,7 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
 
 jobs:
   verify:
@@ -41,7 +42,17 @@ jobs:
       - name: TypeScript typecheck
         run: npm run typecheck
 
-      - name: Run full test suite (including multi-connection PostgreSQL concurrency tests)
+      - name: Verify all migrations (0001-0017) & 0016/0017 idempotency on PostgreSQL 16
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/dhandly_test
+        run: node scripts/verify-ci-migrations.mjs
+
+      - name: Run PostgreSQL multi-connection concurrency tests (17 tests)
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/dhandly_test
+        run: npx vitest run tests/postgres-concurrency.test.ts
+
+      - name: Run full test suite (with TEST_DATABASE_URL)
         env:
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/dhandly_test
         run: npm test

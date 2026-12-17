@@ -298,7 +298,10 @@ describe("Workstream C & D: Operational Workflows, Report PDFs, and Body Limits"
 
     // Missing Chromium throws SERVICE_UNAVAILABLE (503) rather than silent broken Unicode output
     await expect(
-      renderHtmlToPdfBytes("<html><body>রাহুল</body></html>", { executableFinder: () => null })
+      renderHtmlToPdfBytes("<html><body>রাহুল</body></html>", {
+        executableFinder: () => null,
+        sparticuzFinder: async () => null,
+      })
     ).rejects.toThrow(/Chromium executable was found/);
 
     // Cross-shop isolation on new endpoints
