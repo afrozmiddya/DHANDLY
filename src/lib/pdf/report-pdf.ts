@@ -1,5 +1,10 @@
 import { PDFDocument, rgb } from "pdf-lib";
-import { loadPdfFonts, pickSafeFontAndText } from "@/lib/pdf/invoice-pdf";
+import {
+  buildNotoFontFaceCss,
+  escapeHtml,
+  renderHtmlToPdfBytes,
+} from "@/lib/pdf/chromium-pdf";
+import { drawMixedScriptText, loadPdfFonts } from "@/lib/pdf/invoice-pdf";
 import type { CustomerLedgerEntry, CustomerWithBalance, Shop } from "@/lib/types";
 
 function fmtRs(amount: number): string {
@@ -12,6 +17,68 @@ export async function generateCustomerLedgerPdfBytes(params: {
   entries: CustomerLedgerEntry[];
 }): Promise<Uint8Array> {
   const { shop, customer, entries } = params;
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  ${buildNotoFontFaceCss()}
+  @page { size: A4; margin: 14mm; }
+  body { margin: 0; font-family: 'Noto Sans', 'Noto Sans Bengali', 'Noto Sans Devanagari', sans-serif; color: #102A43; font-size: 10.5px; line-height: 1.45; }
+  h1 { font-size: 16px; margin: 0 0 6px; color: #102A43; }
+  .sub { font-size: 10.5px; color: #596678; margin-bottom: 16px; }
+  table { width: 100%; border-collapse: collapse; }
+  thead { display: table-header-group; }
+  th { background: #f2f5fa; border-top: 1px solid #e0e6ed; border-bottom: 1px solid #e0e6ed; padding: 6px; text-align: left; font-size: 9.5px; }
+  td { border-bottom: 1px solid #e0e6ed; padding: 6px; font-size: 9.5px; vertical-align: top; }
+  tr { break-inside: avoid; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+  <h1>${escapeHtml(shop.name)} — Customer Ledger</h1>
+  <div class="sub">
+    Customer: <strong>${escapeHtml(customer.name)}</strong>${customer.phone ? ` (${escapeHtml(customer.phone)})` : ""}
+    ${customer.address ? ` | ${escapeHtml(customer.address)}` : ""}
+    | Outstanding: <strong>${escapeHtml(fmtRs(customer.outstanding_balance))}</strong>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th style="width:76px;">Date</th>
+        <th style="width:92px;">Type</th>
+        <th>Description</th>
+        <th class="num" style="width:82px;">Debit</th>
+        <th class="num" style="width:82px;">Credit</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${entries
+        .map(
+          (e) => `<tr>
+        <td>${escapeHtml((e.entry_date || e.created_at || "").slice(0, 10))}</td>
+        <td>${escapeHtml(e.entry_type)}</td>
+        <td>${escapeHtml(e.description || "")}</td>
+        <td class="num">${escapeHtml(fmtRs(e.debit))}</td>
+        <td class="num">${escapeHtml(fmtRs(e.credit))}</td>
+      </tr>`
+        )
+        .join("")}
+    </tbody>
+  </table>
+</body>
+</html>`;
+
+  const hasUnicode = /[^\x00-\xFF]/.test(
+    [shop.name, customer.name, customer.address, ...entries.map((e) => e.description)]
+      .filter(Boolean)
+      .join(" ")
+  );
+  if (hasUnicode) {
+    const htmlBytes = await renderHtmlToPdfBytes(html);
+    if (htmlBytes) return htmlBytes;
+  }
+
   const pdf = await PDFDocument.create();
   const fonts = await loadPdfFonts(pdf);
   const page = pdf.addPage([595.28, 841.89]);
@@ -19,15 +86,21 @@ export async function generateCustomerLedgerPdfBytes(params: {
   const slate = rgb(0.35, 0.4, 0.47);
   let y = 795;
 
-  const title = pickSafeFontAndText(`${shop.name} - Customer Ledger`, fonts, true);
-  page.drawText(title.text, { x: 42, y, size: 15, font: title.font, color: navy });
+  drawMixedScriptText(page, `${shop.name} - Customer Ledger`, {
+    x: 42,
+    y,
+    size: 15,
+    fonts,
+    color: navy,
+    preferBold: true,
+  });
   y -= 20;
 
-  const cust = pickSafeFontAndText(
+  drawMixedScriptText(
+    page,
     `Customer: ${customer.name}${customer.phone ? ` (${customer.phone})` : ""} | Outstanding: ${fmtRs(customer.outstanding_balance)}`,
-    fonts
+    { x: 42, y, size: 10, fonts, color: slate }
   );
-  page.drawText(cust.text, { x: 42, y, size: 10, font: cust.font, color: slate });
   y -= 24;
 
   page.drawText("Date", { x: 42, y, size: 9, font: fonts.bold, color: navy });
@@ -47,8 +120,13 @@ export async function generateCustomerLedgerPdfBytes(params: {
       color: slate,
     });
     page.drawText(e.entry_type, { x: 115, y, size: 8.5, font: fonts.regular, color: slate });
-    const desc = pickSafeFontAndText((e.description || "").slice(0, 42), fonts);
-    page.drawText(desc.text, { x: 185, y, size: 8.5, font: desc.font, color: navy });
+    drawMixedScriptText(page, (e.description || "").slice(0, 42), {
+      x: 185,
+      y,
+      size: 8.5,
+      fonts,
+      color: navy,
+    });
     page.drawText(fmtRs(e.debit), { x: 430, y, size: 8.5, font: fonts.regular, color: navy });
     page.drawText(fmtRs(e.credit), { x: 500, y, size: 8.5, font: fonts.regular, color: navy });
     y -= 14;
@@ -70,6 +148,73 @@ export async function generateSummaryReportPdfBytes(params: {
   customersWithDues: CustomerWithBalance[];
 }): Promise<Uint8Array> {
   const { shop, reportType, kpis, customersWithDues } = params;
+  const heading = reportType === "dues" ? "Customer Dues Report" : "Sales & Collections Report";
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  ${buildNotoFontFaceCss()}
+  @page { size: A4; margin: 14mm; }
+  body { margin: 0; font-family: 'Noto Sans', 'Noto Sans Bengali', 'Noto Sans Devanagari', sans-serif; color: #102A43; font-size: 11px; line-height: 1.5; }
+  h1 { font-size: 16px; margin: 0 0 4px; color: #102A43; }
+  .sub { font-size: 9.5px; color: #596678; margin-bottom: 18px; }
+  table { width: 100%; border-collapse: collapse; }
+  thead { display: table-header-group; }
+  th { background: #f2f5fa; border-top: 1px solid #e0e6ed; border-bottom: 1px solid #e0e6ed; padding: 7px 6px; text-align: left; font-size: 10px; }
+  td { border-bottom: 1px solid #e0e6ed; padding: 7px 6px; font-size: 10px; }
+  tr { break-inside: avoid; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .kpi-list { list-style: none; padding: 0; margin: 0; max-width: 360px; }
+  .kpi-list li { display: flex; justify-content: space-between; padding: 7px 0; border-bottom: 1px solid #e0e6ed; }
+</style>
+</head>
+<body>
+  <h1>${escapeHtml(shop.name)} — ${escapeHtml(heading)}</h1>
+  <div class="sub">Generated: ${escapeHtml(new Date().toISOString().slice(0, 10))}</div>
+  ${
+    reportType === "sales"
+      ? `<ul class="kpi-list">
+      <li><span>Today's Sales</span><strong>${escapeHtml(fmtRs(kpis.todaysSales))}</strong></li>
+      <li><span>Total Revenue</span><strong>${escapeHtml(fmtRs(kpis.totalRevenue))}</strong></li>
+      <li><span>Total Payments Received</span><strong>${escapeHtml(fmtRs(kpis.totalPaymentsReceived))}</strong></li>
+      <li><span>Total Outstanding Dues</span><strong>${escapeHtml(fmtRs(kpis.totalOutstanding))}</strong></li>
+      <li><span>Total Expenses</span><strong>${escapeHtml(fmtRs(kpis.totalExpenses))}</strong></li>
+    </ul>`
+      : `<table>
+      <thead>
+        <tr>
+          <th>Customer</th>
+          <th style="width:120px;">Phone</th>
+          <th class="num" style="width:120px;">Outstanding</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${customersWithDues
+          .map(
+            (c) => `<tr>
+          <td>${escapeHtml(c.name)}${c.address ? ` <span style="color:#596678;">(${escapeHtml(c.address)})</span>` : ""}</td>
+          <td>${escapeHtml(c.phone || "-")}</td>
+          <td class="num"><strong>${escapeHtml(fmtRs(c.outstanding_balance))}</strong></td>
+        </tr>`
+          )
+          .join("")}
+      </tbody>
+    </table>`
+  }
+</body>
+</html>`;
+
+  const hasUnicode = /[^\x00-\xFF]/.test(
+    [shop.name, ...customersWithDues.map((c) => `${c.name} ${c.address || ""}`)]
+      .filter(Boolean)
+      .join(" ")
+  );
+  if (hasUnicode) {
+    const htmlBytes = await renderHtmlToPdfBytes(html);
+    if (htmlBytes) return htmlBytes;
+  }
+
   const pdf = await PDFDocument.create();
   const fonts = await loadPdfFonts(pdf);
   const page = pdf.addPage([595.28, 841.89]);
@@ -77,9 +222,14 @@ export async function generateSummaryReportPdfBytes(params: {
   const slate = rgb(0.35, 0.4, 0.47);
   let y = 795;
 
-  const heading = reportType === "dues" ? "Customer Dues Report" : "Sales & Collections Report";
-  const title = pickSafeFontAndText(`${shop.name} - ${heading}`, fonts, true);
-  page.drawText(title.text, { x: 42, y, size: 15, font: title.font, color: navy });
+  drawMixedScriptText(page, `${shop.name} - ${heading}`, {
+    x: 42,
+    y,
+    size: 15,
+    fonts,
+    color: navy,
+    preferBold: true,
+  });
   y -= 22;
 
   page.drawText(`Generated: ${new Date().toISOString().slice(0, 10)}`, {
@@ -111,8 +261,7 @@ export async function generateSummaryReportPdfBytes(params: {
 
     for (const c of customersWithDues.slice(0, 35)) {
       if (y < 60) break;
-      const namePick = pickSafeFontAndText(c.name.slice(0, 32), fonts);
-      page.drawText(namePick.text, { x: 42, y, size: 9, font: namePick.font, color: navy });
+      drawMixedScriptText(page, c.name.slice(0, 32), { x: 42, y, size: 9, fonts, color: navy });
       page.drawText(c.phone || "-", { x: 260, y, size: 9, font: fonts.regular, color: slate });
       page.drawText(fmtRs(c.outstanding_balance), { x: 440, y, size: 9, font: fonts.regular, color: navy });
       y -= 15;

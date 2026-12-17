@@ -107,6 +107,25 @@ export function DhandlyWorkspace() {
 
 function DhandlyWorkspaceInner() {
   const { language, setLanguage, t } = useLanguage();
+  const navLabel = (key: SectionKey, fallback: string): string => {
+    const map: Record<SectionKey, string> = {
+      overview: t.nav.overview,
+      assistant: t.nav.assistant,
+      customers: t.nav.customers,
+      products: t.nav.products,
+      orders: t.nav.orders,
+      invoices: t.nav.invoices,
+      payments: t.nav.payments,
+      returns: t.nav.returns,
+      inventory: t.nav.inventory,
+      suppliers: t.nav.suppliers,
+      expenses: t.nav.expenses,
+      daily: t.nav.dailyOps,
+      reports: t.nav.reports,
+      settings: t.nav.settings,
+    };
+    return map[key] || fallback;
+  };
   const [section, setSection] = useState<SectionKey>("overview");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [data, setData] = useState<DashboardData | null>(null);
@@ -191,7 +210,7 @@ function DhandlyWorkspaceInner() {
                 }`}
               >
                 <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
+                <span>{navLabel(item.key, item.label)}</span>
               </button>
             );
           })}
@@ -263,7 +282,7 @@ function DhandlyWorkspaceInner() {
                     }`}
                   >
                     <Icon className="h-4 w-4" />
-                    <span>{item.label}</span>
+                    <span>{navLabel(item.key, item.label)}</span>
                   </button>
                 );
               })}

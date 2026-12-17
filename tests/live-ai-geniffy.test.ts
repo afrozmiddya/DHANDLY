@@ -2,7 +2,13 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { DEMO_SHOP_ID, DEMO_USER_ID, getOrCreateShopDataset, resetLocalDemoStore } from "@/lib/db/local-store";
 import { runBusinessAssistantTurn } from "@/lib/ai/engine";
-import { retrieveScopedMemory, saveCustomerMemory } from "@/lib/geniffy/memory";
+import { claimPendingConfirmation, finalizePendingConfirmation } from "@/lib/ai/confirmations";
+import { execOrderCreate } from "@/lib/ai/tools";
+import {
+  correctCustomerPaymentMemory,
+  retrieveScopedMemory,
+  saveCustomerMemory,
+} from "@/lib/geniffy/memory";
 
 if (typeof process.loadEnvFile === "function") {
   try {
@@ -29,6 +35,37 @@ describe.skipIf(!shouldRun)("Live Gemini + Geniffy End-to-End Verification", () 
     });
 
     expect(turn1.actions.some((a) => a.tool === "order.create" && a.status === "needs_confirmation")).toBe(true);
+    expect(turn1.pendingConfirmation?.token).toBeTruthy();
+
+    // Confirm pending order just like POST /api/chat confirmAction
+    const claimed = await claimPendingConfirmation({
+      shopId: ds.shop.id,
+      userId: DEMO_USER_ID,
+      conversationId: turn1.conversationId,
+      token: turn1.pendingConfirmation!.token,
+    });
+    let savedCount = 0;
+    const confirmed = await execOrderCreate(
+      {
+        shop: ds.shop,
+        userId: DEMO_USER_ID,
+        role: "owner",
+        conversationId: turn1.conversationId,
+        userMessage: "Rahul ordered 5 kg rice and 2 kg sugar. He paid ₹500.",
+        requireConfirmation: false,
+        onMemorySaved: () => {
+          savedCount += 1;
+        },
+      },
+      { ...claimed.validatedArgs, idempotencyKey: `live-confirm-${claimed.token}` }
+    );
+    await finalizePendingConfirmation({
+      shopId: ds.shop.id,
+      token: claimed.token,
+      status: confirmed.status === "success" ? "confirmed" : "failed",
+    });
+    expect(confirmed.status).toBe("success");
+    expect(savedCount).toBeGreaterThanOrEqual(1);
 
     // Wait briefly for Geniffy indexing
     await new Promise((r) => setTimeout(r, 2500));
@@ -95,4 +132,46 @@ describe.skipIf(!shouldRun)("Live Gemini + Geniffy End-to-End Verification", () 
     });
     expect(shopBRecall.briefingText).toBe("");
   }, 30000);
+
+  it("corrects outdated payment memory via live Geniffy and retrieves updated balance context", async () => {
+    const spaceId = `dhandly_corr_${Date.now()}`;
+    await saveCustomerMemory({
+      shopId: "shop-corr",
+      spaceId,
+      customerId: "cust-vikram",
+      customerName: "Vikram",
+      entityType: "payment",
+      entityId: "pay-1",
+      summary: "Paid ₹200. Remaining outstanding balance is ₹500.",
+    });
+
+    await new Promise((r) => setTimeout(r, 4000));
+
+    const corr = await correctCustomerPaymentMemory({
+      shopId: "shop-corr",
+      spaceId,
+      customerId: "cust-vikram",
+      customerName: "Vikram",
+      updatedStatement: "Payment corrected to ₹350. Remaining outstanding balance is now ₹350.",
+    });
+    expect(corr.savedNew).toBe(true);
+
+    let recalledText = "";
+    for (let i = 0; i < 4; i += 1) {
+      await new Promise((r) => setTimeout(r, 3000));
+      const recalled = await retrieveScopedMemory({
+        shopId: "shop-corr",
+        spaceId,
+        customerId: "cust-vikram",
+        customerName: "Vikram",
+        query: "corrected payment 350 outstanding balance",
+      });
+      if (recalled.briefingText.includes("350")) {
+        recalledText = recalled.briefingText;
+        break;
+      }
+      recalledText = recalled.briefingText;
+    }
+    expect(recalledText).toContain("350");
+  }, 45000);
 });

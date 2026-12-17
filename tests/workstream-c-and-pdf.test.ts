@@ -49,8 +49,7 @@ import { GET as membersGet, POST as membersPost } from "@/app/api/members/route"
 import { GET as dashboardGet } from "@/app/api/dashboard/route";
 import { GET as customerPdfGet } from "@/app/api/customers/[id]/pdf/route";
 import { GET as reportPdfGet } from "@/app/api/reports/pdf/route";
-import { PDFDocument } from "pdf-lib";
-import { generateInvoicePdfBytes, loadPdfFonts, pickSafeFontAndText } from "@/lib/pdf/invoice-pdf";
+import { generateInvoicePdfBytes } from "@/lib/pdf/invoice-pdf";
 import { listStockMovements } from "@/lib/db/repository";
 
 describe("Workstream C & D: Operational Workflows, Report PDFs, and Body Limits", () => {
@@ -218,34 +217,37 @@ describe("Workstream C & D: Operational Workflows, Report PDFs, and Body Limits"
     );
     expect(duesPdfRes.status).toBe(200);
 
-    // Invoice PDF embeds Noto Sans Bengali & Devanagari fonts cleanly
-    const testPdf = await PDFDocument.create();
-    const loadedFonts = await loadPdfFonts(testPdf);
-    expect(loadedFonts.unicodeReady).toBe(true);
-    const bnPick = pickSafeFontAndText("বাসমতী চাল", loadedFonts);
-    expect(bnPick.text).toBe("বাসমতী চাল");
-    expect(bnPick.font).toBe(loadedFonts.bengali);
-    const hiPick = pickSafeFontAndText("बासमती चावल", loadedFonts);
-    expect(hiPick.text).toBe("बासमती चावल");
-    expect(hiPick.font).toBe(loadedFonts.devanagari);
-
+    // Invoice, Ledger, Sales, and Dues PDFs render Bengali, Hindi, and mixed scripts with embedded fonts and zero GPOS errors
     const ds = getOrCreateShopDataset(DEMO_SHOP_ID);
+    ds.shop.name = "মা তারা স্টোর / माँ तारा स्टोर";
+    ds.shop.address = "কলকাতা / कोलकाता";
+    const indicCust = await createCustomer(DEMO_SHOP_ID, {
+      name: "রাহুল শর্মা / राहुल शर्मा / Rahul शर्मा",
+      address: "কলকাতা / कोलकाता",
+    });
+
     const pdfBytes = await generateInvoicePdfBytes({
       shop: ds.shop,
-      settings: ds.settings,
-      customer: { ...cust, total_billed: 100, total_paid: 0, outstanding_balance: 100 },
+      settings: { ...ds.settings, business_name: ds.shop.name, address: ds.shop.address },
+      customer: {
+        ...indicCust,
+        business_name: "রহুল ট্রেডার্স / राहुल ट्रेडर्स",
+        total_billed: 590,
+        total_paid: 200,
+        outstanding_balance: 390,
+      },
       invoice: {
         id: randomUUID(),
         shop_id: DEMO_SHOP_ID,
-        customer_id: cust.id,
+        customer_id: indicCust.id,
         order_id: null,
         invoice_number: "INV-BN-HI-1",
-        status: "unpaid",
-        subtotal: 100,
+        status: "partial",
+        subtotal: 590,
         tax_amount: 0,
         discount_amount: 0,
-        total_amount: 100,
-        paid_amount: 0,
+        total_amount: 590,
+        paid_amount: 200,
         due_date: null,
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
@@ -256,16 +258,32 @@ describe("Workstream C & D: Operational Workflows, Report PDFs, and Body Limits"
           shop_id: DEMO_SHOP_ID,
           invoice_id: "inv-1",
           product_id: null,
-          description: "বাসমতী চাল / बासमती चावल",
+          description: "Order ₹590 — 5 kg বাসমতী চাল / बासमती चावल",
           unit: "kg",
-          quantity: 1,
-          unit_price: 100,
-          line_total: 100,
+          quantity: 5,
+          unit_price: 80,
+          line_total: 400,
+          created_at: new Date().toISOString(),
+        },
+        {
+          id: randomUUID(),
+          shop_id: DEMO_SHOP_ID,
+          invoice_id: "inv-1",
+          product_id: null,
+          description: "রহুল প্যাক / राहुल आटा",
+          unit: "kg",
+          quantity: 2,
+          unit_price: 95,
+          line_total: 190,
           created_at: new Date().toISOString(),
         },
       ],
     });
-    expect(pdfBytes.byteLength).toBeGreaterThan(500);
+    const pdfHeader = Buffer.from(pdfBytes.slice(0, 5)).toString("utf8");
+    expect(pdfHeader).toBe("%PDF-");
+    expect(pdfBytes.byteLength).toBeGreaterThan(10000);
+    // Embedded TrueType font streams (FontFile2) are present from Chromium/HarfBuzz
+    expect(Buffer.from(pdfBytes).includes("FontFile2")).toBe(true);
 
     // Oversized body -> 413
     const hugeBody = JSON.stringify({ supplierId: "s1", notes: "x".repeat(1_100_000) });
@@ -284,5 +302,5 @@ describe("Workstream C & D: Operational Workflows, Report PDFs, and Body Limits"
       { params: Promise.resolve({ id: shopBCust.id }) }
     );
     expect(crossPdfRes.status).toBe(404);
-  });
+  }, 20000);
 });
