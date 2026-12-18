@@ -1,5 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { getIntegrationStatus } from "@/lib/env";
+import { calculateInvoice } from "@/lib/finance/calculator";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
 import {
   computeCustomerBalances,
@@ -8,10 +9,12 @@ import {
   type GeniffyMemoryRef,
   type LocalChatMessage,
   type LocalConversation,
+  type ShopDataset,
 } from "@/lib/db/local-store";
 import type {
   ActivityLog,
   BusinessSettings,
+  ChatTurnResponse,
   Customer,
   CustomerWithBalance,
   Expense,
@@ -35,7 +38,8 @@ export class DhandlyError extends Error {
       | "VALIDATION"
       | "INSUFFICIENT_STOCK"
       | "CONFLICT"
-      | "CONFIG_ERROR" = "VALIDATION"
+      | "CONFIG_ERROR"
+      | "SERVICE_UNAVAILABLE" = "VALIDATION"
   ) {
     super(message);
     this.name = "DhandlyError";
@@ -44,7 +48,8 @@ export class DhandlyError extends Error {
 
 export interface CreateOrderInput {
   shopId: string;
-  customerId: string;
+  customerId?: string;
+  newCustomerName?: string;
   items: Array<{ productId: string; quantity: number }>;
   paymentAmount?: number;
   paymentMethod?: "cash" | "upi" | "bank_transfer" | "card" | "other";
@@ -55,6 +60,7 @@ export interface CreateOrderInput {
 }
 
 export interface CreateOrderResult {
+  customerId?: string;
   orderId: string;
   orderNumber: string;
   invoiceId: string;
@@ -72,6 +78,80 @@ export interface CreateOrderResult {
     lineTotal: number;
   }>;
   customerOutstanding: number;
+  idempotentReplay?: boolean;
+}
+
+function canonicalizeForHash(value: unknown): unknown {
+  if (value === null || value === undefined || typeof value !== "object") {
+    return value;
+  }
+  if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
+    return canonicalizeForHash((value as { toJSON: () => unknown }).toJSON());
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      item === undefined || typeof item === "function" || typeof item === "symbol"
+        ? null
+        : canonicalizeForHash(item)
+    );
+  }
+  const obj = value as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(obj).sort()) {
+    const val = obj[key];
+    if (val !== undefined && typeof val !== "function" && typeof val !== "symbol") {
+      sorted[key] = canonicalizeForHash(val);
+    }
+  }
+  return sorted;
+}
+
+export function computePayloadHash(payload: unknown): string {
+  const serialized = JSON.stringify(canonicalizeForHash(payload)) ?? "null";
+  return createHash("sha256").update(serialized).digest("hex");
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isValidUuid(value: string): boolean {
+  return UUID_REGEX.test(value.trim());
+}
+
+export function checkLocalIdempotency<T>(
+  ds: ShopDataset,
+  key: string,
+  operation: string,
+  payloadHash: string
+): (T & { idempotentReplay: true }) | null {
+  if (!ds.idempotencyKeys.has(key)) return null;
+  const meta = ds.idempotencyMeta.get(key);
+  if (meta) {
+    if (meta.operation !== operation) {
+      throw new DhandlyError(
+        `Idempotency key ${key} already used for operation ${meta.operation}`,
+        "CONFLICT"
+      );
+    }
+    if (meta.payloadHash !== payloadHash) {
+      throw new DhandlyError(
+        `Idempotency conflict: key ${key} was already used with a different ${operation} payload`,
+        "CONFLICT"
+      );
+    }
+  }
+  const cached = ds.idempotencyKeys.get(key) as unknown as T;
+  return { ...cached, idempotentReplay: true };
+}
+
+export function saveLocalIdempotency(
+  ds: ShopDataset,
+  key: string,
+  operation: string,
+  payloadHash: string,
+  response: unknown
+): void {
+  ds.idempotencyMeta.set(key, { operation, payloadHash });
+  ds.idempotencyKeys.set(key, response as Record<string, unknown>);
 }
 
 function shouldUseLocalStore(): boolean {
@@ -181,6 +261,15 @@ export async function createCustomer(
   }
 
   const db = getAdmin();
+  const { data: existingList } = await db
+    .from("customers")
+    .select("*")
+    .eq("shop_id", shopId);
+  const existing = (existingList || []).find(
+    (c: Customer) => c.name.trim().toLowerCase() === cleanName.toLowerCase()
+  );
+  if (existing) return existing;
+
   const { data, error } = await db
     .from("customers")
     .insert({
@@ -418,15 +507,60 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
   if (input.paymentAmount !== undefined && input.paymentAmount < 0) {
     throw new DhandlyError("Payment amount cannot be negative", "VALIDATION");
   }
+  if (!input.idempotencyKey || !input.idempotencyKey.trim()) {
+    throw new DhandlyError("Idempotency key is required for order creation", "VALIDATION");
+  }
+  if (!input.customerId && (!input.newCustomerName || !input.newCustomerName.trim())) {
+    throw new DhandlyError("Customer ID or new customer name is required", "VALIDATION");
+  }
 
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(input.shopId);
-    if (input.idempotencyKey && ds.idempotencyKeys.has(input.idempotencyKey)) {
-      return ds.idempotencyKeys.get(input.idempotencyKey) as unknown as CreateOrderResult;
+    const payloadHash = computePayloadHash({
+      shopId: input.shopId,
+      customerId: input.customerId ?? null,
+      newCustomerName: input.customerId ? null : input.newCustomerName?.trim().toLowerCase() || null,
+      items: input.items,
+      paymentAmount: Number((input.paymentAmount ?? 0).toFixed(2)),
+      paymentMethod: input.paymentMethod ?? "cash",
+    });
+    let replayed: CreateOrderResult | null = null;
+    try {
+      replayed = checkLocalIdempotency<CreateOrderResult>(
+        ds,
+        input.idempotencyKey,
+        "order.create",
+        payloadHash
+      );
+    } catch (err) {
+      if (input.customerId && err instanceof DhandlyError && err.code === "CONFLICT") {
+        const meta = ds.idempotencyMeta.get(input.idempotencyKey);
+        const existingCustomer = ds.customers.find((c) => c.id === input.customerId);
+        const prevResult = ds.idempotencyKeys.get(input.idempotencyKey) as CreateOrderResult | undefined;
+        if (meta && existingCustomer && prevResult?.customerId === input.customerId) {
+          const altHash = computePayloadHash({
+            shopId: input.shopId,
+            customerId: null,
+            newCustomerName: existingCustomer.name.trim().toLowerCase(),
+            items: input.items,
+            paymentAmount: Number((input.paymentAmount ?? 0).toFixed(2)),
+            paymentMethod: input.paymentMethod ?? "cash",
+          });
+          if (altHash === meta.payloadHash) {
+            replayed = { ...prevResult, idempotentReplay: true };
+          }
+        }
+      }
+      if (!replayed) throw err;
     }
+    if (replayed) return replayed;
 
-    const customer = ds.customers.find((c) => c.id === input.customerId);
-    if (!customer) throw new DhandlyError("Customer not found in shop", "NOT_FOUND");
+    const resolvedCustomer = input.customerId
+      ? ds.customers.find((c) => c.id === input.customerId)
+      : undefined;
+    if (input.customerId && !resolvedCustomer) {
+      throw new DhandlyError("Customer not found in shop", "NOT_FOUND");
+    }
 
     // Validate all products & stock BEFORE mutating anything (atomic check)
     const resolvedItems: Array<{
@@ -457,6 +591,23 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
     }
 
     const now = new Date().toISOString();
+    const customer: Customer =
+      resolvedCustomer ??
+      (() => {
+        const created: Customer = {
+          id: randomUUID(),
+          shop_id: input.shopId,
+          name: input.newCustomerName!.trim(),
+          phone: null,
+          address: null,
+          notes: null,
+          credit_limit: 0,
+          created_at: now,
+          updated_at: now,
+        };
+        ds.customers.push(created);
+        return created;
+      })();
     const today = input.deliveryDate || now.slice(0, 10);
     const orderId = randomUUID();
     const invoiceId = randomUUID();
@@ -619,6 +770,7 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
     const custBal = computeCustomerBalances(ds).find((b) => b.id === customer.id);
 
     const result: CreateOrderResult = {
+      customerId: customer.id,
       orderId,
       orderNumber,
       invoiceId,
@@ -639,7 +791,15 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
     };
 
     if (input.idempotencyKey) {
-      ds.idempotencyKeys.set(input.idempotencyKey, result as unknown as Record<string, unknown>);
+      const payloadHash = computePayloadHash({
+        shopId: input.shopId,
+        customerId: input.customerId ?? null,
+        newCustomerName: input.customerId ? null : input.newCustomerName?.trim().toLowerCase() || null,
+        items: input.items,
+        paymentAmount: Number((input.paymentAmount ?? 0).toFixed(2)),
+        paymentMethod: input.paymentMethod ?? "cash",
+      });
+      saveLocalIdempotency(ds, input.idempotencyKey, "order.create", payloadHash, result);
     }
 
     return result;
@@ -648,7 +808,7 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
   const db = getAdmin();
   const { data, error } = await db.rpc("create_order_tx", {
     p_shop_id: input.shopId,
-    p_customer_id: input.customerId,
+    p_customer_id: input.customerId || null,
     p_items: input.items.map((i) => ({ product_id: i.productId, quantity: i.quantity })),
     p_payment_amount: input.paymentAmount ?? 0,
     p_payment_method: input.paymentMethod ?? "cash",
@@ -656,14 +816,35 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
     p_notes: input.notes ?? null,
     p_source: input.source ?? "chat",
     p_idempotency_key: input.idempotencyKey ?? null,
+    p_new_customer_name: input.customerId ? null : (input.newCustomerName?.trim() || null),
   });
 
   if (error) {
     if (error.message.includes("Insufficient stock")) {
       throw new DhandlyError(error.message, "INSUFFICIENT_STOCK");
     }
+    if (
+      error.message.includes("Idempotency conflict") ||
+      error.message.includes("already used for operation") ||
+      error.message.includes("Concurrent duplicate")
+    ) {
+      throw new DhandlyError(error.message, "CONFLICT");
+    }
+    if (error.message.toLowerCase().includes("not found")) {
+      throw new DhandlyError(error.message, "NOT_FOUND");
+    }
+    if (
+      error.message.includes("invalid input syntax for type uuid") ||
+      error.message.includes("required") ||
+      error.message.includes("must be positive") ||
+      error.message.includes("exceeds order total")
+    ) {
+      throw new DhandlyError(error.message, "VALIDATION");
+    }
     throw new Error(error.message);
   }
+
+  const effectiveCustomerId = (data.customer_id as string | undefined) || input.customerId!;
 
   const { data: orderItemsRows } = await db
     .from("order_items")
@@ -674,10 +855,11 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
     .from("customer_balances_v")
     .select("outstanding_balance")
     .eq("shop_id", input.shopId)
-    .eq("customer_id", input.customerId)
+    .eq("customer_id", effectiveCustomerId)
     .maybeSingle();
 
   return {
+    customerId: effectiveCustomerId,
     orderId: data.order_id,
     orderNumber: data.order_number,
     invoiceId: data.invoice_id,
@@ -686,6 +868,7 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
     totalAmount: Number(data.total_amount),
     paidAmount: Number(data.paid_amount),
     invoiceStatus: data.invoice_status,
+    idempotentReplay: Boolean(data.idempotent_replay),
     items: (orderItemsRows || []).map((r) => ({
       productId: r.product_id,
       productName: r.product_name,
@@ -706,19 +889,30 @@ export async function recordPayment(input: {
   invoiceId?: string;
   notes?: string;
   idempotencyKey?: string;
-}): Promise<{ payment: Payment; customerOutstanding: number }> {
+}): Promise<{ payment: Payment; customerOutstanding: number; idempotentReplay?: boolean }> {
   if (input.amount <= 0) {
     throw new DhandlyError("Payment amount must be greater than zero", "VALIDATION");
+  }
+  if (!input.idempotencyKey || !input.idempotencyKey.trim()) {
+    throw new DhandlyError("Idempotency key is required for payment recording", "VALIDATION");
   }
 
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(input.shopId);
-    if (input.idempotencyKey && ds.idempotencyKeys.has(input.idempotencyKey)) {
-      return ds.idempotencyKeys.get(input.idempotencyKey) as unknown as {
-        payment: Payment;
-        customerOutstanding: number;
-      };
-    }
+    const payloadHash = computePayloadHash({
+      shopId: input.shopId,
+      customerId: input.customerId,
+      amount: Number(input.amount.toFixed(2)),
+      method: input.method ?? "cash",
+      invoiceId: input.invoiceId ?? null,
+    });
+    const replayed = checkLocalIdempotency<{ payment: Payment; customerOutstanding: number }>(
+      ds,
+      input.idempotencyKey,
+      "payment.record",
+      payloadHash
+    );
+    if (replayed) return replayed;
 
     const customer = ds.customers.find((c) => c.id === input.customerId);
     if (!customer) throw new DhandlyError("Customer not found in shop", "NOT_FOUND");
@@ -758,7 +952,13 @@ export async function recordPayment(input: {
     // Apply payment to open invoices FIFO
     let remainingToApply = payment.amount;
     const openInvoices = ds.invoices
-      .filter((inv) => inv.customer_id === customer.id && inv.status !== "paid" && inv.status !== "void")
+      .filter(
+        (inv) =>
+          inv.customer_id === customer.id &&
+          inv.status !== "paid" &&
+          inv.status !== "void" &&
+          inv.status !== "cancelled"
+      )
       .sort((a, b) => a.created_at.localeCompare(b.created_at));
 
     for (const inv of openInvoices) {
@@ -778,96 +978,871 @@ export async function recordPayment(input: {
     };
 
     if (input.idempotencyKey) {
-      ds.idempotencyKeys.set(input.idempotencyKey, res as unknown as Record<string, unknown>);
+      saveLocalIdempotency(ds, input.idempotencyKey, "payment.record", payloadHash, res);
     }
     return res;
   }
 
   const db = getAdmin();
-  if (input.idempotencyKey) {
-    const { data: existing } = await db
-      .from("idempotency_keys")
-      .select("response")
-      .eq("shop_id", input.shopId)
-      .eq("key", input.idempotencyKey)
-      .maybeSingle();
-    if (existing?.response) {
-      return existing.response as { payment: Payment; customerOutstanding: number };
-    }
-  }
-
-  const { data: payment, error } = await db
-    .from("payments")
-    .insert({
-      shop_id: input.shopId,
-      customer_id: input.customerId,
-      invoice_id: input.invoiceId ?? null,
-      amount: input.amount,
-      method: input.method ?? "cash",
-      notes: input.notes ?? "Customer payment recorded",
-    })
-    .select("*")
-    .single();
-  if (error) throw new Error(error.message);
-
-  await db.from("customer_ledger_entries").insert({
-    shop_id: input.shopId,
-    customer_id: input.customerId,
-    entry_date: new Date().toISOString(),
-    entry_type: "payment_credit",
-    reference_type: "payment",
-    reference_id: payment.id,
-    reference_number: payment.reference || "PAYMENT",
-    debit: 0,
-    credit: Number(input.amount),
-    description: input.notes ?? `Payment (${input.method ?? "cash"})`,
+  const { data: rpcData, error: rpcError } = await db.rpc("record_payment_tx", {
+    p_shop_id: input.shopId,
+    p_customer_id: input.customerId,
+    p_amount: input.amount,
+    p_method: input.method ?? "cash",
+    p_invoice_id: input.invoiceId ?? null,
+    p_notes: input.notes ?? null,
+    p_idempotency_key: input.idempotencyKey ?? null,
   });
 
-  // Update open invoices FIFO
-  let remaining = Number(input.amount);
-  const { data: openInvoices } = await db
-    .from("invoices")
-    .select("*")
-    .eq("shop_id", input.shopId)
-    .eq("customer_id", input.customerId)
-    .in("status", ["unpaid", "partial"])
-    .order("created_at", { ascending: true });
-
-  for (const inv of openInvoices || []) {
-    if (remaining <= 0) break;
-    const due = Math.max(Number(inv.total_amount) - Number(inv.paid_amount), 0);
-    const applied = Math.min(due, remaining);
-    const newPaid = Number((Number(inv.paid_amount) + applied).toFixed(2));
-    const newStatus = newPaid >= Number(inv.total_amount) ? "paid" : "partial";
-    await db
-      .from("invoices")
-      .update({ paid_amount: newPaid, status: newStatus, updated_at: new Date().toISOString() })
-      .eq("id", inv.id);
-    remaining = Number((remaining - applied).toFixed(2));
+  if (!rpcError && rpcData) {
+    const parsed = rpcData as { payment: Payment; customerOutstanding: number; idempotentReplay?: boolean };
+    return {
+      payment: { ...parsed.payment, amount: Number(parsed.payment.amount) },
+      customerOutstanding: Number(parsed.customerOutstanding ?? 0),
+      idempotentReplay: Boolean(parsed.idempotentReplay),
+    };
   }
 
-  const { data: balRow } = await db
-    .from("customer_balances_v")
-    .select("outstanding_balance")
-    .eq("shop_id", input.shopId)
-    .eq("customer_id", input.customerId)
-    .maybeSingle();
+  // Fail closed when atomic payment RPC is not yet deployed in Supabase
+  const missingRpc =
+    rpcError?.code === "PGRST202" ||
+    rpcError?.message?.includes("record_payment_tx");
+  if (missingRpc) {
+    throw new DhandlyError(
+      "Database migration 0004 (record_payment_tx) is required for atomic payment recording.",
+      "CONFIG_ERROR"
+    );
+  }
+  if (rpcError) {
+    if (rpcError.message.includes("not found")) {
+      throw new DhandlyError(rpcError.message, "NOT_FOUND");
+    }
+    if (rpcError.message.includes("Idempotency conflict") || rpcError.message.includes("already used for operation")) {
+      throw new DhandlyError(rpcError.message, "CONFLICT");
+    }
+    throw new DhandlyError(rpcError.message, "VALIDATION");
+  }
 
-  const res = {
-    payment: { ...payment, amount: Number(payment.amount) },
-    customerOutstanding: Number(balRow?.outstanding_balance ?? 0),
-  };
+  throw new DhandlyError("Payment RPC returned no data.", "CONFIG_ERROR");
+}
 
-  if (input.idempotencyKey) {
-    await db.from("idempotency_keys").insert({
-      shop_id: input.shopId,
-      key: input.idempotencyKey,
-      operation: "payment.record",
-      response: res,
+export interface PaymentCorrectionResult {
+  adjustmentPayment: Payment;
+  oldAmount: number;
+  newAmount: number;
+  deltaAmount: number;
+  customerOutstanding: number;
+  advanceBalance: number;
+  idempotentReplay?: boolean;
+}
+
+export async function correctPaymentAmount(input: {
+  shopId: string;
+  customerId: string;
+  paymentId: string;
+  newAmount: number;
+  reason?: string;
+  idempotencyKey?: string;
+}): Promise<PaymentCorrectionResult> {
+  if (input.newAmount < 0) {
+    throw new DhandlyError("Corrected payment amount cannot be negative", "VALIDATION");
+  }
+  if (!input.idempotencyKey || !input.idempotencyKey.trim()) {
+    throw new DhandlyError("Idempotency key is required for payment correction", "VALIDATION");
+  }
+
+  const roundedNew = Number(input.newAmount.toFixed(2));
+
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(input.shopId);
+    const payloadHash = computePayloadHash({
+      shopId: input.shopId,
+      customerId: input.customerId,
+      paymentId: input.paymentId,
+      newAmount: roundedNew,
     });
+    const replayed = checkLocalIdempotency<PaymentCorrectionResult>(
+      ds,
+      input.idempotencyKey,
+      "payment.correct",
+      payloadHash
+    );
+    if (replayed) return replayed;
+
+    const customer = ds.customers.find((c) => c.id === input.customerId);
+    if (!customer) throw new DhandlyError("Customer not found in shop", "NOT_FOUND");
+
+    const orig = ds.payments.find(
+      (p) =>
+        p.id === input.paymentId &&
+        p.customer_id === customer.id &&
+        !p.is_reversal &&
+        !p.reversed_payment_id
+    );
+    if (!orig) throw new DhandlyError("Original payment not found for customer", "NOT_FOUND");
+
+    const priorAdjustments = ds.payments
+      .filter(
+        (p) =>
+          p.customer_id === customer.id &&
+          p.id !== orig.id &&
+          (p.reversed_payment_id === orig.id || p.reference === orig.id)
+      )
+      .reduce((sum, p) => sum + (p.is_reversal ? -p.amount : p.amount), 0);
+
+    const effectiveOld = Number((orig.amount + priorAdjustments).toFixed(2));
+    if (effectiveOld <= 0 && roundedNew <= 0) {
+      throw new DhandlyError("Payment is already fully reversed (effective amount is 0)", "VALIDATION");
+    }
+
+    const delta = Number((roundedNew - effectiveOld).toFixed(2));
+    if (Math.abs(delta) < 0.01) {
+      throw new DhandlyError(
+        `Corrected payment amount matches the current effective payment amount (₹${effectiveOld})`,
+        "VALIDATION"
+      );
+    }
+
+    const now = new Date().toISOString();
+    const isReversal = delta < 0;
+    const absDelta = Number(Math.abs(delta).toFixed(2));
+
+    const adjustmentPayment: Payment = {
+      id: randomUUID(),
+      shop_id: input.shopId,
+      customer_id: customer.id,
+      customer_name: customer.name,
+      invoice_id: orig.invoice_id || null,
+      order_id: orig.order_id || null,
+      amount: absDelta,
+      method: orig.method,
+      reference: orig.id,
+      reversed_payment_id: orig.id,
+      notes: input.reason || `Payment correction (${effectiveOld} -> ${roundedNew})`,
+      paid_at: now,
+      created_at: now,
+      is_reversal: isReversal,
+    };
+    ds.payments.unshift(adjustmentPayment);
+
+    ds.customerLedger.push({
+      id: randomUUID(),
+      shop_id: input.shopId,
+      customer_id: customer.id,
+      entry_date: now,
+      entry_type: isReversal ? "payment_reversal" : "payment_credit",
+      reference_type: "payment",
+      reference_id: adjustmentPayment.id,
+      reference_number: orig.reference || "PAYMENT-CORRECTION",
+      debit: isReversal ? absDelta : 0,
+      credit: isReversal ? 0 : absDelta,
+      description:
+        input.reason ||
+        `Payment correction from ₹${effectiveOld} to ₹${roundedNew}`,
+      created_by: null,
+      created_at: now,
+    });
+
+    if (isReversal) {
+      let remainingToUnapply = absDelta;
+      const paidInvoices = ds.invoices
+        .filter(
+          (inv) =>
+            inv.customer_id === customer.id &&
+            inv.paid_amount > 0 &&
+            inv.status !== "void" &&
+            inv.status !== "cancelled"
+        )
+        .sort((a, b) => {
+          if (orig.invoice_id) {
+            if (a.id === orig.invoice_id) return -1;
+            if (b.id === orig.invoice_id) return 1;
+          }
+          return b.created_at.localeCompare(a.created_at);
+        });
+      for (const inv of paidInvoices) {
+        if (remainingToUnapply <= 0) break;
+        const reduce = Math.min(inv.paid_amount, remainingToUnapply);
+        inv.paid_amount = Number((inv.paid_amount - reduce).toFixed(2));
+        const settled = inv.paid_amount + (inv.advance_used ?? 0);
+        inv.status =
+          settled <= 0
+            ? "unpaid"
+            : settled >= inv.total_amount
+              ? "paid"
+              : "partial";
+        inv.updated_at = now;
+        remainingToUnapply = Number((remainingToUnapply - reduce).toFixed(2));
+      }
+    } else {
+      let remainingToApply = absDelta;
+      const openInvoices = ds.invoices
+        .filter(
+          (inv) =>
+            inv.customer_id === customer.id &&
+            inv.status !== "paid" &&
+            inv.status !== "void" &&
+            inv.status !== "cancelled"
+        )
+        .sort((a, b) => {
+          if (orig.invoice_id) {
+            if (a.id === orig.invoice_id) return -1;
+            if (b.id === orig.invoice_id) return 1;
+          }
+          return a.created_at.localeCompare(b.created_at);
+        });
+      for (const inv of openInvoices) {
+        if (remainingToApply <= 0) break;
+        const due = Math.max(inv.total_amount - (inv.paid_amount + (inv.advance_used ?? 0)), 0);
+        const applied = Math.min(due, remainingToApply);
+        inv.paid_amount = Number((inv.paid_amount + applied).toFixed(2));
+        const settled = inv.paid_amount + (inv.advance_used ?? 0);
+        inv.status = settled >= inv.total_amount ? "paid" : "partial";
+        inv.updated_at = now;
+        remainingToApply = Number((remainingToApply - applied).toFixed(2));
+      }
+    }
+
+    const custBal = computeCustomerBalances(ds).find((b) => b.id === customer.id);
+    const res: PaymentCorrectionResult = {
+      adjustmentPayment,
+      oldAmount: effectiveOld,
+      newAmount: roundedNew,
+      deltaAmount: delta,
+      customerOutstanding: custBal?.outstanding_balance ?? 0,
+      advanceBalance: custBal?.advance_balance ?? 0,
+    };
+
+    if (input.idempotencyKey) {
+      saveLocalIdempotency(ds, input.idempotencyKey, "payment.correct", payloadHash, res);
+    }
+    return res;
   }
 
-  return res;
+  const db = getAdmin();
+  const { data: rpcData, error: rpcError } = await db.rpc("correct_payment_tx", {
+    p_shop_id: input.shopId,
+    p_customer_id: input.customerId,
+    p_payment_id: input.paymentId,
+    p_new_amount: roundedNew,
+    p_reason: input.reason ?? null,
+    p_idempotency_key: input.idempotencyKey,
+  });
+
+  if (!rpcError && rpcData) {
+    const parsed = rpcData as PaymentCorrectionResult;
+    return {
+      adjustmentPayment: {
+        ...parsed.adjustmentPayment,
+        amount: Number(parsed.adjustmentPayment.amount),
+      },
+      oldAmount: Number(parsed.oldAmount),
+      newAmount: Number(parsed.newAmount),
+      deltaAmount: Number(parsed.deltaAmount),
+      customerOutstanding: Number(parsed.customerOutstanding ?? 0),
+      advanceBalance: Number(parsed.advanceBalance ?? 0),
+      idempotentReplay: Boolean(parsed.idempotentReplay),
+    };
+  }
+
+  const missingRpc =
+    rpcError?.code === "PGRST202" ||
+    rpcError?.message?.includes("correct_payment_tx");
+  if (missingRpc) {
+    throw new DhandlyError(
+      "Database migration 0009 (correct_payment_tx) is required for atomic payment correction.",
+      "CONFIG_ERROR"
+    );
+  }
+  if (rpcError) {
+    if (rpcError.message.toLowerCase().includes("not found")) {
+      throw new DhandlyError(rpcError.message, "NOT_FOUND");
+    }
+    if (
+      rpcError.message.includes("Idempotency conflict") ||
+      rpcError.message.includes("already used for operation") ||
+      rpcError.message.includes("Concurrent duplicate")
+    ) {
+      throw new DhandlyError(rpcError.message, "CONFLICT");
+    }
+    throw new DhandlyError(rpcError.message, "VALIDATION");
+  }
+
+  throw new DhandlyError("Payment correction RPC returned no data.", "CONFIG_ERROR");
+}
+
+export interface OrderCorrectionResult {
+  orderId: string;
+  orderNumber: string;
+  invoiceId: string | null;
+  invoiceNumber: string | null;
+  productId: string;
+  productName: string;
+  oldQuantity: number;
+  newQuantity: number;
+  removed?: boolean;
+  oldTotal: number;
+  newTotal: number;
+  stockDelta: number;
+  customerOutstanding: number;
+  idempotentReplay?: boolean;
+}
+
+export async function correctOrderItemQuantity(input: {
+  shopId: string;
+  orderId: string;
+  productId: string;
+  newQuantity: number;
+  reason?: string;
+  idempotencyKey?: string;
+}): Promise<OrderCorrectionResult> {
+  if (input.newQuantity < 0) {
+    throw new DhandlyError("Corrected quantity cannot be negative", "VALIDATION");
+  }
+  if (!input.idempotencyKey || !input.idempotencyKey.trim()) {
+    throw new DhandlyError("Idempotency key is required for order correction", "VALIDATION");
+  }
+
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(input.shopId);
+    const payloadHash = computePayloadHash({
+      shopId: input.shopId,
+      orderId: input.orderId,
+      productId: input.productId,
+      newQuantity: Number(input.newQuantity.toFixed(3)),
+    });
+    const replayed = checkLocalIdempotency<OrderCorrectionResult>(
+      ds,
+      input.idempotencyKey,
+      "order.correct",
+      payloadHash
+    );
+    if (replayed) return replayed;
+    const order = ds.orders.find((o) => o.id === input.orderId);
+    if (!order) throw new DhandlyError("Order not found in shop", "NOT_FOUND");
+    if (order.status === "cancelled") {
+      throw new DhandlyError("Cannot correct a cancelled order", "VALIDATION");
+    }
+
+    const orderItemsForOrder = ds.orderItems.filter((oi) => oi.order_id === order.id);
+    const item = orderItemsForOrder.find((oi) => oi.product_id === input.productId);
+    if (!item) throw new DhandlyError("Product not found in order", "NOT_FOUND");
+
+    const removed = input.newQuantity === 0;
+    if (removed && orderItemsForOrder.length <= 1) {
+      throw new DhandlyError(
+        "Cannot remove the only item in an order. Cancel the order/invoice instead.",
+        "VALIDATION"
+      );
+    }
+
+    const product = ds.products.find((p) => p.id === input.productId);
+    if (!product) throw new DhandlyError("Product not found in shop", "NOT_FOUND");
+
+    const qtyDelta = Number((input.newQuantity - item.quantity).toFixed(3));
+    if (qtyDelta === 0) {
+      throw new DhandlyError("New quantity matches existing quantity", "VALIDATION");
+    }
+    if (qtyDelta > 0 && product.stock_qty < qtyDelta) {
+      throw new DhandlyError(
+        `Insufficient stock for ${product.name} (available: ${product.stock_qty}, additional needed: ${qtyDelta})`,
+        "INSUFFICIENT_STOCK"
+      );
+    }
+
+    const now = new Date().toISOString();
+    const oldQuantity = item.quantity;
+    const oldSubtotal = order.subtotal;
+    const oldTotal = order.total_amount;
+    if (removed) {
+      const idx = ds.orderItems.indexOf(item);
+      if (idx >= 0) ds.orderItems.splice(idx, 1);
+    } else {
+      item.quantity = input.newQuantity;
+      item.line_total = Number((input.newQuantity * item.unit_price).toFixed(2));
+    }
+
+    const newSubtotal = Number(
+      ds.orderItems
+        .filter((oi) => oi.order_id === order.id)
+        .reduce((sum, oi) => sum + oi.line_total, 0)
+        .toFixed(2)
+    );
+    const newOrderTax =
+      oldSubtotal > 0 && order.tax_amount > 0
+        ? Number((newSubtotal * (order.tax_amount / oldSubtotal)).toFixed(2))
+        : order.tax_amount;
+    const newOrderDiscount = Math.min(order.discount_amount, newSubtotal);
+    const newTotal = Math.max(
+      Number((newSubtotal + newOrderTax - newOrderDiscount).toFixed(2)),
+      0
+    );
+    order.subtotal = newSubtotal;
+    order.tax_amount = newOrderTax;
+    order.discount_amount = newOrderDiscount;
+    order.total_amount = newTotal;
+    order.updated_at = now;
+
+    const invoice = ds.invoices.find((inv) => inv.order_id === order.id) || null;
+    const oldInvTotal = invoice ? invoice.total_amount : oldTotal;
+    let newInvTotal = newTotal;
+    if (invoice) {
+      if (removed) {
+        const invIdx = ds.invoiceItems.findIndex(
+          (ii) => ii.invoice_id === invoice.id && ii.product_id === input.productId
+        );
+        if (invIdx >= 0) ds.invoiceItems.splice(invIdx, 1);
+      } else {
+        const targetInvItem = ds.invoiceItems.find(
+          (ii) => ii.invoice_id === invoice.id && ii.product_id === input.productId
+        );
+        if (targetInvItem) {
+          targetInvItem.quantity = input.newQuantity;
+          const gross = Number((input.newQuantity * targetInvItem.unit_price).toFixed(2));
+          const discPct = targetInvItem.discount_percent ?? 0;
+          const itemDisc = Number(((gross * discPct) / 100).toFixed(2));
+          const taxable = Math.max(0, Number((gross - itemDisc).toFixed(2)));
+          const taxRate = targetInvItem.tax_rate ?? 0;
+          const itemTax = Number(((taxable * taxRate) / 100).toFixed(2));
+          targetInvItem.discount_amount = itemDisc;
+          targetInvItem.tax_amount = itemTax;
+          targetInvItem.line_total = Number((taxable + itemTax).toFixed(2));
+        }
+      }
+
+      const invItems = ds.invoiceItems.filter((ii) => ii.invoice_id === invoice.id);
+      const invSubtotal =
+        invItems.length > 0
+          ? Number(
+              invItems
+                .reduce((sum, ii) => {
+                  const g = Number((ii.quantity * ii.unit_price).toFixed(2));
+                  return sum + Math.max(0, g - (ii.discount_amount ?? 0));
+                }, 0)
+                .toFixed(2)
+            )
+          : newSubtotal;
+      const itemTaxSum = Number(
+        invItems.reduce((sum, ii) => sum + (ii.tax_amount ?? 0), 0).toFixed(2)
+      );
+      const oldInvSubtotal = invoice.subtotal;
+      const newInvTax =
+        itemTaxSum > 0
+          ? itemTaxSum
+          : oldInvSubtotal > 0 && invoice.tax_amount > 0
+            ? Number((invSubtotal * (invoice.tax_amount / oldInvSubtotal)).toFixed(2))
+            : invoice.tax_amount;
+      const newInvDiscount = Math.min(invoice.discount_amount, invSubtotal);
+      const charges = invoice.additional_charges ?? 0;
+      const advUsed = invoice.advance_used ?? 0;
+      newInvTotal = Math.max(
+        Number((invSubtotal - newInvDiscount + newInvTax + charges).toFixed(2)),
+        0
+      );
+      const settled = invoice.paid_amount + advUsed;
+      invoice.subtotal = invSubtotal;
+      invoice.tax_amount = newInvTax;
+      invoice.discount_amount = newInvDiscount;
+      invoice.total_amount = newInvTotal;
+      invoice.status =
+        settled >= newInvTotal
+          ? "paid"
+          : settled > 0
+            ? "partial"
+            : "unpaid";
+      invoice.updated_at = now;
+    }
+
+    product.stock_qty = Number((product.stock_qty - qtyDelta).toFixed(3));
+    product.updated_at = now;
+
+    ds.stockMovements.push({
+      id: randomUUID(),
+      shop_id: input.shopId,
+      product_id: product.id,
+      movement_type: "adjustment",
+      quantity_delta: -qtyDelta,
+      balance_after: product.stock_qty,
+      reference_type: "order",
+      reference_id: order.id,
+      notes:
+        input.reason ||
+        (removed
+          ? `Removed item from ${order.order_number}`
+          : `Order quantity correction: ${order.order_number}`),
+      created_at: now,
+    });
+
+    const totalDelta = Number((newInvTotal - oldInvTotal).toFixed(2));
+    if (totalDelta !== 0) {
+      ds.customerLedger.push({
+        id: randomUUID(),
+        shop_id: input.shopId,
+        customer_id: order.customer_id,
+        entry_date: now,
+        entry_type: "manual_adjustment",
+        reference_type: "order",
+        reference_id: order.id,
+        reference_number: order.order_number,
+        debit: totalDelta > 0 ? totalDelta : 0,
+        credit: totalDelta < 0 ? Math.abs(totalDelta) : 0,
+        description: `${
+          input.reason || (removed ? "Removed item from order" : "Order quantity correction")
+        }: ${product.name} ${oldQuantity} -> ${input.newQuantity}`,
+        created_by: null,
+        created_at: now,
+      });
+    }
+
+    const custBal = computeCustomerBalances(ds).find((b) => b.id === order.customer_id);
+    const result: OrderCorrectionResult = {
+      orderId: order.id,
+      orderNumber: order.order_number,
+      invoiceId: invoice?.id || null,
+      invoiceNumber: invoice?.invoice_number || null,
+      productId: product.id,
+      productName: product.name,
+      oldQuantity,
+      newQuantity: input.newQuantity,
+      removed,
+      oldTotal: oldInvTotal,
+      newTotal: newInvTotal,
+      stockDelta: -qtyDelta,
+      customerOutstanding: custBal?.outstanding_balance ?? 0,
+    };
+    saveLocalIdempotency(ds, input.idempotencyKey, "order.correct", payloadHash, result);
+    return result;
+  }
+
+  const db = getAdmin();
+  const { data, error } = await db.rpc("correct_order_item_tx", {
+    p_shop_id: input.shopId,
+    p_order_id: input.orderId,
+    p_product_id: input.productId,
+    p_new_quantity: input.newQuantity,
+    p_reason: input.reason ?? "Order quantity correction",
+    p_idempotency_key: input.idempotencyKey,
+  });
+  if (error) {
+    if (error.message.includes("not found")) {
+      throw new DhandlyError(error.message, "NOT_FOUND");
+    }
+    if (error.message.includes("Idempotency conflict") || error.message.includes("already used for operation")) {
+      throw new DhandlyError(error.message, "CONFLICT");
+    }
+    throw new DhandlyError(error.message, "VALIDATION");
+  }
+  return data as OrderCorrectionResult;
+}
+
+export interface AddOrderItemInput {
+  shopId: string;
+  orderId?: string;
+  invoiceId?: string;
+  productId: string;
+  quantity: number;
+  reason?: string;
+  idempotencyKey?: string;
+}
+
+export interface AddOrderItemResult {
+  orderId: string | null;
+  orderNumber: string | null;
+  invoiceId: string | null;
+  invoiceNumber: string | null;
+  productId: string;
+  productName: string;
+  addedQuantity: number;
+  newItemQuantity: number;
+  oldTotal: number;
+  newTotal: number;
+  stockDelta: number;
+  customerOutstanding: number;
+  idempotentReplay?: boolean;
+}
+
+export async function addOrderItem(input: AddOrderItemInput): Promise<AddOrderItemResult> {
+  if (!input.orderId && !input.invoiceId) {
+    throw new DhandlyError("Order ID or Invoice ID is required", "VALIDATION");
+  }
+  if (!Number.isFinite(input.quantity) || input.quantity <= 0) {
+    throw new DhandlyError("Added quantity must be greater than zero", "VALIDATION");
+  }
+  if (!input.idempotencyKey || !input.idempotencyKey.trim()) {
+    throw new DhandlyError("Idempotency key is required for adding order items", "VALIDATION");
+  }
+
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(input.shopId);
+    const payloadHash = computePayloadHash({
+      shopId: input.shopId,
+      orderId: input.orderId ?? null,
+      invoiceId: input.invoiceId ?? null,
+      productId: input.productId,
+      quantity: Number(input.quantity.toFixed(3)),
+    });
+    const replayed = checkLocalIdempotency<AddOrderItemResult>(
+      ds,
+      input.idempotencyKey,
+      "order.add_item",
+      payloadHash
+    );
+    if (replayed) return replayed;
+
+    let order = input.orderId ? ds.orders.find((o) => o.id === input.orderId) : undefined;
+    if (input.orderId && !order) throw new DhandlyError("Order not found in shop", "NOT_FOUND");
+
+    const invoice = input.invoiceId
+      ? ds.invoices.find((i) => i.id === input.invoiceId)
+      : order
+        ? ds.invoices.find((i) => i.order_id === order!.id)
+        : undefined;
+    if (input.invoiceId && !invoice) throw new DhandlyError("Invoice not found in shop", "NOT_FOUND");
+    if (!order && invoice?.order_id) {
+      order = ds.orders.find((o) => o.id === invoice.order_id);
+    }
+
+    if (order && order.status === "cancelled") {
+      throw new DhandlyError("Cannot add items to a cancelled order", "CONFLICT");
+    }
+    if (invoice && (invoice.status === "cancelled" || invoice.status === "void")) {
+      throw new DhandlyError("Cannot add items to a cancelled or void invoice", "CONFLICT");
+    }
+
+    const product = ds.products.find((p) => p.id === input.productId);
+    if (!product) throw new DhandlyError("Product not found in shop", "NOT_FOUND");
+    if (product.stock_qty < input.quantity) {
+      throw new DhandlyError(
+        `Insufficient stock for ${product.name} (available: ${product.stock_qty} ${product.unit}, requested: ${input.quantity} ${product.unit})`,
+        "INSUFFICIENT_STOCK"
+      );
+    }
+
+    const now = new Date().toISOString();
+    const customerId = order?.customer_id || invoice!.customer_id;
+    const refType: "order" | "invoice" = order ? "order" : "invoice";
+    const refId = order ? order.id : invoice!.id;
+    const refNumber = order ? order.order_number : invoice!.invoice_number;
+
+    const oldOrderTotal = order?.total_amount ?? 0;
+    let newOrderTotal = oldOrderTotal;
+    let newItemQty = Number(input.quantity.toFixed(3));
+
+    if (order) {
+      const existingOrderItem = ds.orderItems.find(
+        (oi) => oi.order_id === order!.id && oi.product_id === product.id
+      );
+      if (existingOrderItem) {
+        newItemQty = Number((existingOrderItem.quantity + input.quantity).toFixed(3));
+        existingOrderItem.quantity = newItemQty;
+        existingOrderItem.line_total = Number((newItemQty * existingOrderItem.unit_price).toFixed(2));
+      } else {
+        ds.orderItems.push({
+          id: randomUUID(),
+          shop_id: input.shopId,
+          order_id: order.id,
+          product_id: product.id,
+          product_name: product.name,
+          unit: product.unit,
+          quantity: newItemQty,
+          unit_price: product.price,
+          line_total: Number((newItemQty * product.price).toFixed(2)),
+          created_at: now,
+        });
+      }
+
+      const orderItems = ds.orderItems.filter((oi) => oi.order_id === order!.id);
+      const oldOrderSubtotal = order.subtotal;
+      const newOrderSubtotal = Number(
+        orderItems.reduce((sum, oi) => sum + oi.line_total, 0).toFixed(2)
+      );
+      const newOrderTax =
+        oldOrderSubtotal > 0 && order.tax_amount > 0
+          ? Number((newOrderSubtotal * (order.tax_amount / oldOrderSubtotal)).toFixed(2))
+          : order.tax_amount;
+      const newOrderDiscount = Math.min(order.discount_amount, newOrderSubtotal);
+      newOrderTotal = Math.max(
+        Number((newOrderSubtotal + newOrderTax - newOrderDiscount).toFixed(2)),
+        0
+      );
+      order.subtotal = newOrderSubtotal;
+      order.tax_amount = newOrderTax;
+      order.discount_amount = newOrderDiscount;
+      order.total_amount = newOrderTotal;
+      order.updated_at = now;
+    }
+
+    const oldInvTotal = invoice?.total_amount ?? oldOrderTotal;
+    let newInvTotal = newOrderTotal;
+
+    if (invoice) {
+      const existingInvItem = ds.invoiceItems.find(
+        (ii) => ii.invoice_id === invoice.id && ii.product_id === product.id
+      );
+      if (existingInvItem) {
+        newItemQty = Number((existingInvItem.quantity + input.quantity).toFixed(3));
+        existingInvItem.quantity = newItemQty;
+      } else {
+        ds.invoiceItems.push({
+          id: randomUUID(),
+          shop_id: input.shopId,
+          invoice_id: invoice.id,
+          product_id: product.id,
+          description: product.name,
+          unit: product.unit,
+          quantity: newItemQty,
+          unit_price: product.price,
+          discount_percent: 0,
+          discount_amount: 0,
+          tax_rate: product.tax_rate ?? 0,
+          tax_amount: 0,
+          line_total: 0,
+          created_at: now,
+        });
+      }
+
+      const invItems = ds.invoiceItems.filter((ii) => ii.invoice_id === invoice.id);
+      const calc = calculateInvoice({
+        items: invItems.map((ii) => ({
+          productId: ii.product_id || product.id,
+          productName: ii.description,
+          unit: ii.unit,
+          quantity: ii.quantity,
+          unitPrice: ii.unit_price,
+          discountPercent: ii.discount_percent ?? 0,
+          taxRate: ii.tax_rate ?? 0,
+        })),
+        invoiceDiscountAmount: invoice.discount_amount ?? 0,
+        additionalCharges: invoice.additional_charges ?? 0,
+        availableAdvance: invoice.advance_used ?? 0,
+        useAdvance: (invoice.advance_used ?? 0) > 0,
+        requestedAdvanceAmount: invoice.advance_used ?? 0,
+        immediatePayment: invoice.paid_amount ?? 0,
+      });
+
+      invItems.forEach((ii, idx) => {
+        const calcItem = calc.items[idx];
+        if (calcItem) {
+          ii.discount_amount = calcItem.discountAmount;
+          ii.tax_amount = calcItem.taxAmount;
+          ii.line_total = calcItem.lineTotal;
+        }
+      });
+
+      const hasItemTax = calc.items.some((ci) => ci.taxAmount > 0);
+      const preservedInvTax =
+        !hasItemTax && invoice.subtotal > 0 && invoice.tax_amount > 0
+          ? Number((calc.subtotal * (invoice.tax_amount / invoice.subtotal)).toFixed(2))
+          : calc.taxAmount;
+
+      newInvTotal = hasItemTax
+        ? calc.grandTotal
+        : Math.max(
+            Number(
+              (
+                calc.subtotal -
+                calc.discountAmount +
+                preservedInvTax +
+                (invoice.additional_charges ?? 0)
+              ).toFixed(2)
+            ),
+            0
+          );
+
+      const settled = (invoice.paid_amount ?? 0) + (invoice.advance_used ?? 0);
+      invoice.subtotal = calc.subtotal;
+      invoice.tax_amount = preservedInvTax;
+      invoice.discount_amount = calc.discountAmount;
+      invoice.total_amount = newInvTotal;
+      invoice.status =
+        settled >= newInvTotal ? "paid" : settled > 0 ? "partial" : "unpaid";
+      invoice.updated_at = now;
+    }
+
+    product.stock_qty = Number((product.stock_qty - input.quantity).toFixed(3));
+    product.updated_at = now;
+
+    ds.stockMovements.unshift({
+      id: randomUUID(),
+      shop_id: input.shopId,
+      product_id: product.id,
+      product_name: product.name,
+      movement_type: "sale",
+      quantity_delta: -input.quantity,
+      balance_after: product.stock_qty,
+      reference_type: refType,
+      reference_id: refId,
+      notes: input.reason || `Added item to ${refNumber}`,
+      created_at: now,
+    });
+
+    const totalDelta = Number((newInvTotal - oldInvTotal).toFixed(2));
+    if (totalDelta !== 0) {
+      ds.customerLedger.push({
+        id: randomUUID(),
+        shop_id: input.shopId,
+        customer_id: customerId,
+        entry_date: now,
+        entry_type: "manual_adjustment",
+        reference_type: refType,
+        reference_id: refId,
+        reference_number: refNumber,
+        debit: totalDelta > 0 ? totalDelta : 0,
+        credit: totalDelta < 0 ? Math.abs(totalDelta) : 0,
+        description: `${input.reason || "Added item"}: +${input.quantity} ${product.unit} ${product.name}`,
+        created_by: null,
+        created_at: now,
+      });
+    }
+
+    const custBal = computeCustomerBalances(ds).find((b) => b.id === customerId);
+    const result: AddOrderItemResult = {
+      orderId: order?.id || null,
+      orderNumber: order?.order_number || null,
+      invoiceId: invoice?.id || null,
+      invoiceNumber: invoice?.invoice_number || null,
+      productId: product.id,
+      productName: product.name,
+      addedQuantity: Number(input.quantity.toFixed(3)),
+      newItemQuantity: newItemQty,
+      oldTotal: oldInvTotal,
+      newTotal: newInvTotal,
+      stockDelta: -Number(input.quantity.toFixed(3)),
+      customerOutstanding: custBal?.outstanding_balance ?? 0,
+      idempotentReplay: false,
+    };
+    saveLocalIdempotency(ds, input.idempotencyKey, "order.add_item", payloadHash, result);
+    return result;
+  }
+
+  const db = getAdmin();
+  const { data, error } = await db.rpc("add_order_item_tx", {
+    p_shop_id: input.shopId,
+    p_order_id: input.orderId ?? null,
+    p_product_id: input.productId,
+    p_quantity: input.quantity,
+    p_reason: input.reason ?? "Added item to order",
+    p_idempotency_key: input.idempotencyKey,
+    p_invoice_id: input.invoiceId ?? null,
+  });
+  if (error) {
+    if (error.message.includes("not found")) {
+      throw new DhandlyError(error.message, "NOT_FOUND");
+    }
+    if (error.message.includes("Insufficient stock")) {
+      throw new DhandlyError(error.message, "INSUFFICIENT_STOCK");
+    }
+    if (
+      error.message.includes("Idempotency conflict") ||
+      error.message.includes("already used for operation") ||
+      error.message.includes("cancelled") ||
+      error.message.includes("Concurrent duplicate")
+    ) {
+      throw new DhandlyError(error.message, "CONFLICT");
+    }
+    throw new DhandlyError(error.message, "VALIDATION");
+  }
+  return data as AddOrderItemResult;
 }
 
 export async function listOrders(shopId: string, customerId?: string): Promise<Order[]> {
@@ -1000,44 +1975,107 @@ export async function listExpenses(shopId: string): Promise<Expense[]> {
 
 export async function createExpense(
   shopId: string,
-  input: { category: string; description: string; amount: number; paymentMethod?: string; expenseDate?: string }
-): Promise<Expense> {
+  input: {
+    category: string;
+    description: string;
+    amount: number;
+    paymentMethod?: string;
+    expenseDate?: string;
+    vendor?: string;
+    referenceNumber?: string;
+    notes?: string;
+    idempotencyKey?: string;
+  }
+): Promise<Expense & { idempotentReplay?: boolean }> {
   if (input.amount <= 0) throw new DhandlyError("Expense amount must be positive", "VALIDATION");
+  if (!input.description || !input.description.trim()) {
+    throw new DhandlyError("Expense description is required", "VALIDATION");
+  }
+  if (!input.idempotencyKey || !input.idempotencyKey.trim()) {
+    throw new DhandlyError("Idempotency key is required for expense creation", "VALIDATION");
+  }
+
   const today = input.expenseDate || new Date().toISOString().slice(0, 10);
+  const category = input.category?.trim() || "general";
+  const description = input.description.trim();
+  const paymentMethod = input.paymentMethod?.trim() || "cash";
+  const amount = Number(input.amount.toFixed(2));
+  const vendor = input.vendor?.trim() || null;
+  const referenceNumber = input.referenceNumber?.trim() || null;
+  const notes = input.notes?.trim() || null;
 
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(shopId);
+    const payloadHash = computePayloadHash({
+      shopId,
+      category,
+      description,
+      amount,
+      paymentMethod,
+      expenseDate: today,
+      vendor,
+      referenceNumber,
+      notes,
+    });
+    const replayed = checkLocalIdempotency<Expense & { idempotentReplay?: boolean }>(
+      ds,
+      input.idempotencyKey,
+      "expense.create",
+      payloadHash
+    );
+    if (replayed) return replayed;
+
     const now = new Date().toISOString();
     const exp: Expense = {
       id: randomUUID(),
       shop_id: shopId,
-      category: input.category,
-      description: input.description,
-      amount: Number(input.amount.toFixed(2)),
-      payment_method: input.paymentMethod || "cash",
+      category,
+      description,
+      amount,
+      payment_method: paymentMethod,
       expense_date: today,
+      vendor,
+      reference_number: referenceNumber,
+      notes,
+      status: "active",
       created_at: now,
       updated_at: now,
     };
     ds.expenses.unshift(exp);
-    return exp;
+    saveLocalIdempotency(ds, input.idempotencyKey, "expense.create", payloadHash, exp);
+    return { ...exp, idempotentReplay: false };
   }
 
   const db = getAdmin();
-  const { data, error } = await db
-    .from("expenses")
-    .insert({
-      shop_id: shopId,
-      category: input.category,
-      description: input.description,
-      amount: input.amount,
-      payment_method: input.paymentMethod || "cash",
-      expense_date: today,
-    })
-    .select("*")
-    .single();
-  if (error) throw new Error(error.message);
-  return { ...data, amount: Number(data.amount) };
+  const { data, error } = await db.rpc("create_expense_tx", {
+    p_shop_id: shopId,
+    p_category: category,
+    p_description: description,
+    p_amount: amount,
+    p_payment_method: paymentMethod,
+    p_expense_date: today,
+    p_vendor: vendor,
+    p_reference_number: referenceNumber,
+    p_notes: notes,
+    p_idempotency_key: input.idempotencyKey,
+  });
+
+  if (error) {
+    if (error.message.includes("Idempotency conflict") || error.message.includes("already used for operation")) {
+      throw new DhandlyError(error.message, "CONFLICT");
+    }
+    if (error.message.includes("must be positive") || error.message.includes("required")) {
+      throw new DhandlyError(error.message, "VALIDATION");
+    }
+    throw new Error(error.message);
+  }
+
+  const row = (data as { expense: Expense; idempotentReplay?: boolean }).expense;
+  return {
+    ...row,
+    amount: Number(row.amount),
+    idempotentReplay: Boolean((data as { idempotentReplay?: boolean }).idempotentReplay),
+  };
 }
 
 export async function listReminders(shopId: string): Promise<Reminder[]> {
@@ -1166,15 +2204,24 @@ export async function getOrCreateConversation(
   userId: string,
   conversationId?: string
 ): Promise<LocalConversation> {
+  if (conversationId !== undefined && conversationId !== "") {
+    if (!isValidUuid(conversationId)) {
+      throw new DhandlyError("Invalid conversationId format", "VALIDATION");
+    }
+  }
+
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(shopId);
     if (conversationId) {
-      const found = ds.conversations.find((c) => c.id === conversationId);
-      if (found) return found;
+      const found = ds.conversations.find((c) => c.id === conversationId && c.shop_id === shopId);
+      if (!found) {
+        throw new DhandlyError("Conversation not found in shop", "NOT_FOUND");
+      }
+      return found;
     }
     const now = new Date().toISOString();
     const conv: LocalConversation = {
-      id: conversationId || randomUUID(),
+      id: randomUUID(),
       shop_id: shopId,
       user_id: userId,
       title: "Business Assistant",
@@ -1187,13 +2234,17 @@ export async function getOrCreateConversation(
 
   const db = getAdmin();
   if (conversationId) {
-    const { data } = await db
+    const { data, error } = await db
       .from("conversations")
       .select("*")
       .eq("id", conversationId)
       .eq("shop_id", shopId)
       .maybeSingle();
-    if (data) return data;
+    if (error) throw new Error(error.message);
+    if (!data) {
+      throw new DhandlyError("Conversation not found in shop", "NOT_FOUND");
+    }
+    return data;
   }
 
   const { data, error } = await db
@@ -1210,27 +2261,51 @@ export async function appendChatMessage(
   conversationId: string,
   role: "user" | "assistant" | "system" | "tool",
   content: string,
-  actionResults?: unknown
+  actionResults?: unknown,
+  messageId?: string
 ): Promise<LocalChatMessage> {
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(shopId);
+    if (messageId) {
+      const existing = ds.chatMessages.find(
+        (m) => m.id === messageId && m.shop_id === shopId && m.conversation_id === conversationId
+      );
+      if (existing) return existing;
+    }
+    const now = new Date().toISOString();
     const msg: LocalChatMessage = {
-      id: randomUUID(),
+      id: messageId || randomUUID(),
       shop_id: shopId,
       conversation_id: conversationId,
       role,
       content,
       action_results: actionResults,
-      created_at: new Date().toISOString(),
+      created_at: now,
     };
     ds.chatMessages.push(msg);
+    const conv = ds.conversations.find((c) => c.id === conversationId);
+    if (conv) {
+      conv.updated_at = now;
+      ds.conversations.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    }
     return msg;
   }
 
   const db = getAdmin();
+  if (messageId) {
+    const { data: existing } = await db
+      .from("chat_messages")
+      .select("*")
+      .eq("id", messageId)
+      .eq("shop_id", shopId)
+      .eq("conversation_id", conversationId)
+      .maybeSingle();
+    if (existing) return existing;
+  }
   const { data, error } = await db
     .from("chat_messages")
     .insert({
+      ...(messageId ? { id: messageId } : {}),
       shop_id: shopId,
       conversation_id: conversationId,
       role,
@@ -1240,6 +2315,11 @@ export async function appendChatMessage(
     .select("*")
     .single();
   if (error) throw new Error(error.message);
+  await db
+    .from("conversations")
+    .update({ updated_at: new Date().toISOString() })
+    .eq("id", conversationId)
+    .eq("shop_id", shopId);
   return data;
 }
 
@@ -1247,8 +2327,20 @@ export async function listChatMessages(
   shopId: string,
   conversationId?: string
 ): Promise<{ conversations: LocalConversation[]; messages: LocalChatMessage[] }> {
+  if (conversationId !== undefined && conversationId !== "") {
+    if (!isValidUuid(conversationId)) {
+      throw new DhandlyError("Invalid conversationId format", "VALIDATION");
+    }
+  }
+
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(shopId);
+    if (conversationId) {
+      const found = ds.conversations.find((c) => c.id === conversationId && c.shop_id === shopId);
+      if (!found) {
+        throw new DhandlyError("Conversation not found in shop", "NOT_FOUND");
+      }
+    }
     const targetConvId = conversationId || ds.conversations[0]?.id;
     return {
       conversations: ds.conversations,
@@ -1258,6 +2350,18 @@ export async function listChatMessages(
     };
   }
   const db = getAdmin();
+  if (conversationId) {
+    const { data: convCheck, error: cErr } = await db
+      .from("conversations")
+      .select("id")
+      .eq("id", conversationId)
+      .eq("shop_id", shopId)
+      .maybeSingle();
+    if (cErr) throw new Error(cErr.message);
+    if (!convCheck) {
+      throw new DhandlyError("Conversation not found in shop", "NOT_FOUND");
+    }
+  }
   const { data: convs } = await db
     .from("conversations")
     .select("*")
@@ -1388,4 +2492,198 @@ export async function updateBusinessSettings(
     .single();
   if (error) throw new Error(error.message);
   return data;
+}
+
+export type ChatRequestClaimResult =
+  | { state: "claimed"; leaseToken: string; fenceVersion: number }
+  | { state: "completed"; response: ChatTurnResponse };
+
+export async function claimChatRequest(params: {
+  shopId: string;
+  messageId: string;
+  conversationId: string;
+  userId: string;
+  leaseSeconds?: number;
+}): Promise<ChatRequestClaimResult> {
+  const leaseSeconds = Math.max(params.leaseSeconds ?? 120, 1);
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const leaseExpiresAt = new Date(nowMs + leaseSeconds * 1000).toISOString();
+
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(params.shopId);
+    const existing = ds.chatRequestLocks.get(params.messageId);
+    if (!existing) {
+      const leaseToken = randomUUID();
+      ds.chatRequestLocks.set(params.messageId, {
+        shop_id: params.shopId,
+        message_id: params.messageId,
+        conversation_id: params.conversationId,
+        user_id: params.userId,
+        status: "processing",
+        has_financial_mutation: false,
+        lease_token: leaseToken,
+        lease_expires_at: leaseExpiresAt,
+        fence_version: 1,
+        created_at: now,
+        updated_at: now,
+      });
+      return { state: "claimed", leaseToken, fenceVersion: 1 };
+    }
+    if (existing.status === "completed" && existing.response) {
+      return { state: "completed", response: existing.response };
+    }
+    if (existing.has_financial_mutation) {
+      throw new DhandlyError(
+        "A previous attempt for this message already recorded a financial mutation. Please refresh your ledger before retrying.",
+        "CONFLICT"
+      );
+    }
+    if (existing.status === "processing" && existing.lease_expires_at > now) {
+      throw new DhandlyError("This message is already being processed. Please wait.", "CONFLICT");
+    }
+    const newLease = randomUUID();
+    existing.status = "processing";
+    existing.lease_token = newLease;
+    existing.lease_expires_at = leaseExpiresAt;
+    existing.fence_version += 1;
+    existing.updated_at = now;
+    existing.error_message = undefined;
+    return { state: "claimed", leaseToken: newLease, fenceVersion: existing.fence_version };
+  }
+
+  const db = getAdmin();
+  const { data, error } = await db.rpc("claim_chat_request_tx", {
+    p_shop_id: params.shopId,
+    p_message_id: params.messageId,
+    p_conversation_id: params.conversationId,
+    p_user_id: params.userId,
+    p_lease_seconds: leaseSeconds,
+  });
+
+  if (error) {
+    if (
+      error.message.includes("already being processed") ||
+      error.message.includes("already recorded a financial mutation")
+    ) {
+      throw new DhandlyError(error.message, "CONFLICT");
+    }
+    throw new Error(error.message);
+  }
+
+  const res = data as ChatRequestClaimResult;
+  return res;
+}
+
+export async function markChatRequestMutated(params: {
+  shopId: string;
+  messageId: string;
+  leaseToken: string;
+}): Promise<void> {
+  const now = new Date().toISOString();
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(params.shopId);
+    const existing = ds.chatRequestLocks.get(params.messageId);
+    if (
+      !existing ||
+      existing.lease_token !== params.leaseToken ||
+      existing.status !== "processing" ||
+      existing.lease_expires_at <= now
+    ) {
+      throw new DhandlyError("Chat request lease lost or expired; aborting mutation", "CONFLICT");
+    }
+    existing.has_financial_mutation = true;
+    existing.updated_at = now;
+    return;
+  }
+
+  const db = getAdmin();
+  const { error } = await db.rpc("mark_chat_request_mutated_tx", {
+    p_shop_id: params.shopId,
+    p_message_id: params.messageId,
+    p_lease_token: params.leaseToken,
+  });
+  if (error) {
+    if (error.message.includes("ownership lost") || error.message.includes("lease lost")) {
+      throw new DhandlyError(error.message, "CONFLICT");
+    }
+    throw new Error(error.message);
+  }
+}
+
+export async function completeChatRequest(params: {
+  shopId: string;
+  messageId: string;
+  leaseToken: string;
+  response: ChatTurnResponse;
+  hasFinancialMutation: boolean;
+}): Promise<void> {
+  const now = new Date().toISOString();
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(params.shopId);
+    const existing = ds.chatRequestLocks.get(params.messageId);
+    if (
+      !existing ||
+      existing.lease_token !== params.leaseToken ||
+      existing.status !== "processing" ||
+      existing.lease_expires_at <= now
+    ) {
+      throw new DhandlyError("Chat request ownership lost or expired; cannot complete", "CONFLICT");
+    }
+    existing.status = "completed";
+    existing.response = params.response;
+    existing.has_financial_mutation = existing.has_financial_mutation || params.hasFinancialMutation;
+    existing.updated_at = now;
+    return;
+  }
+
+  const db = getAdmin();
+  const { error } = await db.rpc("complete_chat_request_tx", {
+    p_shop_id: params.shopId,
+    p_message_id: params.messageId,
+    p_lease_token: params.leaseToken,
+    p_response: params.response,
+    p_has_financial_mutation: params.hasFinancialMutation,
+  });
+  if (error) {
+    if (error.message.includes("ownership lost")) {
+      throw new DhandlyError(error.message, "CONFLICT");
+    }
+    throw new Error(error.message);
+  }
+}
+
+export async function failChatRequest(params: {
+  shopId: string;
+  messageId: string;
+  leaseToken: string;
+  errorMessage: string;
+  hasFinancialMutation: boolean;
+}): Promise<void> {
+  const now = new Date().toISOString();
+  if (shouldUseLocalStore()) {
+    const ds = getOrCreateShopDataset(params.shopId);
+    const existing = ds.chatRequestLocks.get(params.messageId);
+    if (
+      existing &&
+      existing.lease_token === params.leaseToken &&
+      existing.status === "processing" &&
+      existing.lease_expires_at > now
+    ) {
+      existing.status = "failed";
+      existing.error_message = params.errorMessage;
+      existing.has_financial_mutation = existing.has_financial_mutation || params.hasFinancialMutation;
+      existing.updated_at = now;
+    }
+    return;
+  }
+
+  const db = getAdmin();
+  await db.rpc("fail_chat_request_tx", {
+    p_shop_id: params.shopId,
+    p_message_id: params.messageId,
+    p_lease_token: params.leaseToken,
+    p_error_message: params.errorMessage,
+    p_has_financial_mutation: params.hasFinancialMutation,
+  });
 }

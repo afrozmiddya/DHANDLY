@@ -370,7 +370,12 @@ export function AdminConsole() {
 
           {section === "logs" && (
             <div className="space-y-4">
-              <h1 className="text-lg font-semibold text-slate-900">Platform Activity &amp; Audit Logs</h1>
+              <div>
+                <h1 className="text-lg font-semibold text-slate-900">Platform Activity &amp; Audit Logs</h1>
+                <p className="text-xs text-slate-500">
+                  Sanitized operational events (private customer and financial details are redacted).
+                </p>
+              </div>
               <div className="rounded-xl border border-slate-200 bg-white divide-y divide-slate-100">
                 {overview.activityLogs.map((log) => (
                   <div key={log.id} className="px-4 py-3 text-xs flex items-center justify-between gap-4">

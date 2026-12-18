@@ -29,13 +29,14 @@ describe("DHANDLY Wholesale ERP Upgrade — Financial & Isolation Suite", () => 
       type: "advance",
       amount: 1000,
       userId: DEMO_USER_ID,
+      idempotencyKey: "erp-ob-1",
     });
     expect(ob.customer.advance_balance).toBe(1000);
     expect(ob.customer.outstanding_balance).toBe(0);
 
     // Prevent duplicate opening balance
     await expect(
-      setCustomerOpeningBalance(DEMO_SHOP_ID, cust.id, { type: "due", amount: 500 })
+      setCustomerOpeningBalance(DEMO_SHOP_ID, cust.id, { type: "due", amount: 500, idempotencyKey: "erp-ob-2" })
     ).rejects.toThrow("already been initialized");
 
     const prod = await createProduct(DEMO_SHOP_ID, { name: "Bulk Sugar", price: 100, stockQty: 50 });
@@ -77,6 +78,7 @@ describe("DHANDLY Wholesale ERP Upgrade — Financial & Isolation Suite", () => 
       customerId: cust.id,
       amount: 1000,
       method: "upi",
+      idempotencyKey: "erp-test-pay-2",
     });
     expect(pay2.customerOutstanding).toBe(2000);
   });
@@ -102,6 +104,7 @@ describe("DHANDLY Wholesale ERP Upgrade — Financial & Isolation Suite", () => 
       restoreStock: true,
       settlementType: "advance",
       reason: "Damaged outer seal",
+      idempotencyKey: "erp-test-ret-1",
     });
 
     expect(ret.returnRecord.total_amount).toBe(1500);
@@ -114,6 +117,7 @@ describe("DHANDLY Wholesale ERP Upgrade — Financial & Isolation Suite", () => 
         shopId: DEMO_SHOP_ID,
         invoiceId: inv.invoice.id,
         items: [{ productId: prod.id, quantity: 8 }],
+        idempotencyKey: "erp-test-ret-over",
       })
     ).rejects.toThrow("max returnable remaining is 7");
   });
@@ -173,10 +177,14 @@ describe("DHANDLY Wholesale ERP Upgrade — Financial & Isolation Suite", () => 
     const ds = getOrCreateShopDataset(DEMO_SHOP_ID);
     expect(ds.products.find((p) => p.id === prod.id)?.stock_qty).toBe(15);
 
-    await cancelInvoice(DEMO_SHOP_ID, inv.invoice.id, "Customer cancelled order");
+    await cancelInvoice(DEMO_SHOP_ID, inv.invoice.id, "Customer cancelled order", undefined, "erp-test-cancel-1");
     expect(ds.products.find((p) => p.id === prod.id)?.stock_qty).toBe(20);
 
-    await adjustProductStock(DEMO_SHOP_ID, prod.id, { delta: 5, reason: "Physical audit count" });
+    await adjustProductStock(DEMO_SHOP_ID, prod.id, {
+      delta: 5,
+      reason: "Physical audit count",
+      idempotencyKey: "erp-stk-1",
+    });
     expect(ds.products.find((p) => p.id === prod.id)?.stock_qty).toBe(25);
 
     const sup = await createSupplier(DEMO_SHOP_ID, { name: "Bengal Mills" });
@@ -202,12 +210,15 @@ describe("DHANDLY Wholesale ERP Upgrade — Financial & Isolation Suite", () => 
 
     await expect(getCustomerProfile(shopBId, shopACustId)).rejects.toThrow("Customer not found");
     await expect(getInvoiceDetail(shopBId, shopAInvId)).rejects.toThrow("Invoice not found");
-    await expect(cancelInvoice(shopBId, shopAInvId, "Malicious cancel")).rejects.toThrow("Invoice not found");
+    await expect(
+      cancelInvoice(shopBId, shopAInvId, "Malicious cancel", undefined, "erp-test-cancel-cross")
+    ).rejects.toThrow("Invoice not found");
     await expect(
       createProductReturn({
         shopId: shopBId,
         invoiceId: shopAInvId,
         items: [{ productId: dsA.products[0].id, quantity: 1 }],
+        idempotencyKey: "erp-test-ret-cross",
       })
     ).rejects.toThrow("Invoice not found");
     await expect(

@@ -4,6 +4,12 @@ import path from "node:path";
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   outputFileTracingRoot: path.resolve(__dirname),
+  serverExternalPackages: ["@sparticuz/chromium", "puppeteer-core"],
+  outputFileTracingIncludes: {
+    "/api/invoices/[id]/pdf": ["./public/fonts/**/*", "./node_modules/@sparticuz/chromium/**/*"],
+    "/api/customers/[id]/pdf": ["./public/fonts/**/*", "./node_modules/@sparticuz/chromium/**/*"],
+    "/api/reports/pdf": ["./public/fonts/**/*", "./node_modules/@sparticuz/chromium/**/*"],
+  },
   async headers() {
     return [
       {

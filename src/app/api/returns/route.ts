@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireShopContext } from "@/lib/auth/context";
+import { requireShopContext, requireShopRole } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
 import { createProductReturn, listReturns } from "@/lib/db/erp-repository";
-import { logActivity } from "@/lib/db/repository";
+import { DhandlyError, logActivity } from "@/lib/db/repository";
+import { enforceApiRateLimit } from "@/lib/rate-limit";
 
 const CreateReturnSchema = z.object({
   invoiceId: z.string().min(1),
@@ -36,20 +37,31 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
+    requireShopRole(ctx, ["owner", "manager"]);
+    const limited = await enforceApiRateLimit("mutation", ctx.shop.id, ctx.userId);
+    if (limited) return limited;
+
     const body = CreateReturnSchema.parse(await req.json());
+    const idempotencyKey = body.idempotencyKey || req.headers.get("x-idempotency-key") || "";
+    if (!idempotencyKey.trim()) {
+      throw new DhandlyError("idempotencyKey is required for product returns", "VALIDATION");
+    }
     const result = await createProductReturn({
       shopId: ctx.shop.id,
       ...body,
+      idempotencyKey,
       userId: ctx.userId,
     });
-    await logActivity(ctx.shop.id, {
-      actorUserId: ctx.userId,
-      actionType: "return.create",
-      entityType: "return",
-      entityId: result.returnRecord.id,
-      summary: `Return ${result.returnRecord.return_number} (${result.returnRecord.status}): ₹${result.returnRecord.total_amount}`,
-    });
-    return NextResponse.json(result, { status: 201 });
+    if (!result.idempotentReplay) {
+      await logActivity(ctx.shop.id, {
+        actorUserId: ctx.userId,
+        actionType: "return.create",
+        entityType: "return",
+        entityId: result.returnRecord.id,
+        summary: `Return ${result.returnRecord.return_number} (${result.returnRecord.status}): ₹${result.returnRecord.total_amount}`,
+      });
+    }
+    return NextResponse.json(result, { status: result.idempotentReplay ? 200 : 201 });
   } catch (err) {
     return handleApiError(err);
   }

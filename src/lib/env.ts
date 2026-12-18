@@ -40,12 +40,14 @@ export function getIntegrationStatus(): IntegrationStatus {
   );
 
   let aiProvider: "google" | "openai" | "none" = "none";
-  if (env.aiProvider === "openai" && env.openaiApiKey && !env.openaiApiKey.includes("your-")) {
-    aiProvider = "openai";
-  } else if (env.geminiApiKey && !env.geminiApiKey.includes("your-")) {
-    aiProvider = "google";
-  } else if (env.openaiApiKey && !env.openaiApiKey.includes("your-")) {
-    aiProvider = "openai";
+  if (env.aiProvider === "openai") {
+    if (env.openaiApiKey && !env.openaiApiKey.includes("your-")) {
+      aiProvider = "openai";
+    }
+  } else if (env.aiProvider === "google") {
+    if (env.geminiApiKey && !env.geminiApiKey.includes("your-")) {
+      aiProvider = "google";
+    }
   }
 
   return {

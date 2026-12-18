@@ -3,6 +3,7 @@ import { fromPaise, toPaise } from "@/lib/finance/calculator";
 import type {
   ActivityLog,
   BusinessSettings,
+  ChatTurnResponse,
   Customer,
   CustomerLedgerEntry,
   CustomerWithBalance,
@@ -34,6 +35,22 @@ export interface LocalChatMessage {
   tool_calls?: unknown;
   action_results?: unknown;
   created_at: string;
+}
+
+export interface LocalChatRequestLock {
+  shop_id: string;
+  message_id: string;
+  conversation_id: string;
+  user_id: string;
+  status: "processing" | "completed" | "failed";
+  response?: ChatTurnResponse;
+  error_message?: string;
+  has_financial_mutation: boolean;
+  lease_token: string;
+  lease_expires_at: string;
+  fence_version: number;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface LocalConversation {
@@ -82,6 +99,8 @@ export interface ShopDataset {
   chatMessages: LocalChatMessage[];
   activityLogs: ActivityLog[];
   idempotencyKeys: Map<string, Record<string, unknown>>;
+  idempotencyMeta: Map<string, { operation: string; payloadHash: string }>;
+  chatRequestLocks: Map<string, LocalChatRequestLock>;
   geniffyRefs: GeniffyMemoryRef[];
 }
 
@@ -523,6 +542,8 @@ function seedDefaultShop(store: Map<string, ShopDataset>) {
     chatMessages: [],
     activityLogs,
     idempotencyKeys: new Map(),
+    idempotencyMeta: new Map(),
+    chatRequestLocks: new Map(),
     geniffyRefs: [],
   });
 }
@@ -587,6 +608,8 @@ export function getOrCreateShopDataset(shopId: string, shopName = "My Shop", own
     chatMessages: [],
     activityLogs: [],
     idempotencyKeys: new Map(),
+    idempotencyMeta: new Map(),
+    chatRequestLocks: new Map(),
     geniffyRefs: [],
   };
   store.set(shopId, dataset);

@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireShopContext } from "@/lib/auth/context";
+import { requireShopContext, requireShopRole } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
-import { listInvoices, logActivity } from "@/lib/db/repository";
+import { DhandlyError, listInvoices, logActivity } from "@/lib/db/repository";
 import { createStandaloneInvoice } from "@/lib/db/erp-repository";
+import { enforceApiRateLimit } from "@/lib/rate-limit";
 
 const CreateInvoiceSchema = z.object({
   customerId: z.string().min(1),
@@ -45,20 +46,35 @@ export async function GET() {
 export async function POST(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
+    requireShopRole(ctx, ["owner", "manager"]);
+    const limited = await enforceApiRateLimit("mutation", ctx.shop.id, ctx.userId);
+    if (limited) return limited;
+
     const body = CreateInvoiceSchema.parse(await req.json());
+    const idempotencyKey = body.idempotencyKey?.trim() || req.headers.get("x-idempotency-key")?.trim() || "";
+    if (!idempotencyKey) {
+      throw new DhandlyError("idempotencyKey is required for invoice creation", "VALIDATION");
+    }
     const result = await createStandaloneInvoice({
       shopId: ctx.shop.id,
       ...body,
+      idempotencyKey,
       userId: ctx.userId,
     });
-    await logActivity(ctx.shop.id, {
-      actorUserId: ctx.userId,
-      actionType: "invoice.create",
-      entityType: "invoice",
-      entityId: (result as { invoice: { id: string; invoice_number: string; total_amount: number } }).invoice.id,
-      summary: `Created invoice ${(result as { invoice: { invoice_number: string; total_amount: number } }).invoice.invoice_number} (₹${(result as { invoice: { total_amount: number } }).invoice.total_amount})`,
-    });
-    return NextResponse.json(result, { status: 201 });
+    const invRes = result as {
+      invoice: { id: string; invoice_number: string; total_amount: number };
+      idempotentReplay?: boolean;
+    };
+    if (!invRes.idempotentReplay) {
+      await logActivity(ctx.shop.id, {
+        actorUserId: ctx.userId,
+        actionType: "invoice.create",
+        entityType: "invoice",
+        entityId: invRes.invoice.id,
+        summary: `Created invoice ${invRes.invoice.invoice_number} (₹${invRes.invoice.total_amount})`,
+      });
+    }
+    return NextResponse.json(result, { status: invRes.idempotentReplay ? 200 : 201 });
   } catch (err) {
     return handleApiError(err);
   }

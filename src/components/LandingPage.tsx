@@ -24,93 +24,22 @@ import {
   X,
 } from "lucide-react";
 import { DhandlyLogo } from "@/components/DhandlyLogo";
+import { LanguageProvider, useLanguage } from "@/lib/i18n/context";
+import { LANGUAGE_LABELS, type SupportedLanguage } from "@/lib/i18n/translations";
 
-const PROBLEMS = [
-  {
-    title: "Scattered WhatsApp & phone orders",
-    desc: "Orders arrive across calls, WhatsApp texts, and walk-ins—making it easy to miss items or misread quantities.",
-    icon: MessageSquare,
-  },
-  {
-    title: "Paper khatas that fall behind",
-    desc: "Handwritten ledgers make it hard to track partial payments, calculate exact dues, or send timely reminders.",
-    icon: BookOpen,
-  },
-  {
-    title: "Slow repeat-order lookup",
-    desc: "Flipping through old notebooks to remember what a regular customer ordered last week wastes counter time.",
-    icon: Clock,
-  },
-  {
-    title: "Outdated stock counts",
-    desc: "Without automatic stock deduction per order, fast-moving staples run out before you notice.",
-    icon: Boxes,
-  },
-];
-
-const FEATURES = [
-  {
-    title: "Digital Khata",
-    desc: "Track every customer's billed total, partial payments, and exact outstanding balance in real time.",
-    icon: BookOpen,
-  },
-  {
-    title: "AI Business Chat",
-    desc: "Type or speak naturally—record orders, payments, and stock updates from one conversational control centre.",
-    icon: Sparkles,
-  },
-  {
-    title: "Customer Management",
-    desc: "Maintain clean customer profiles with phone numbers, delivery notes, and complete order history.",
-    icon: Users,
-  },
-  {
-    title: "Orders & Invoicing",
-    desc: "Generate structured orders and itemized invoices automatically with database-verified prices.",
-    icon: FileText,
-  },
-  {
-    title: "Payments",
-    desc: "Log cash, UPI, or bank transfers and automatically reconcile open invoices FIFO.",
-    icon: Wallet,
-  },
-  {
-    title: "Outstanding Dues",
-    desc: "See who owes what at a glance and draft polite payment reminders in one click.",
-    icon: TrendingUp,
-  },
-  {
-    title: "Inventory Ledger",
-    desc: "Every sale and restock writes to an immutable stock movement ledger with low-stock alerts.",
-    icon: Boxes,
-  },
-  {
-    title: "Repeat Orders",
-    desc: "Say 'same as last time, plus 2 kg atta'—DHANDLY recalls prior orders and checks live stock.",
-    icon: RefreshCw,
-  },
-];
-
-const FAQS = [
-  {
-    q: "Does DHANDLY replace my paper khata and spreadsheets?",
-    a: "Yes. DHANDLY gives you a conversational assistant to record orders, payments, and expenses in seconds, while keeping structured tables for Customers, Orders, Invoices, Payments, and Inventory.",
-  },
-  {
-    q: "How does DHANDLY remember a customer's previous order?",
-    a: "DHANDLY pairs PostgreSQL transaction records with Geniffy persistent memory. Each shop has an isolated memory space, and customer context is strictly scoped so one customer's history never leaks to another.",
-  },
-  {
-    q: "Are financial totals calculated by AI or the database?",
-    a: "All prices, stock deductions, invoices, and outstanding balances are calculated deterministically in PostgreSQL—never guessed or fabricated by an LLM.",
-  },
-  {
-    q: "Who is DHANDLY built for?",
-    a: "DHANDLY is designed for neighbourhood grocery stores, wholesalers, distributors, and local retail shops that manage repeat customers and credit accounts.",
-  },
-];
+const PROBLEM_ICONS = [MessageSquare, BookOpen, Clock, Boxes];
+const FEATURE_ICONS = [BookOpen, Sparkles, Users, FileText, Wallet, TrendingUp, Boxes, RefreshCw];
 
 export function LandingPage() {
+  return (
+    <LanguageProvider>
+      <LandingPageInner />
+    </LanguageProvider>
+  );
+}
+
+function LandingPageInner() {
+  const { language, setLanguage, t } = useLanguage();
   const [mobileOpen, setMobileOpen] = useState(false);
   const [openFaq, setOpenFaq] = useState<number | null>(0);
 
@@ -125,34 +54,46 @@ export function LandingPage() {
 
           <nav className="hidden lg:flex items-center gap-7 text-sm font-medium text-slate-600">
             <a href="#problem" className="hover:text-slate-900 transition-colors">
-              Why DHANDLY
+              {t.landing.whyDhandly}
             </a>
             <a href="#features" className="hover:text-slate-900 transition-colors">
-              Features
+              {t.landing.features}
             </a>
             <a href="#how-it-works" className="hover:text-slate-900 transition-colors">
-              How It Works
+              {t.landing.howItWorks}
             </a>
             <a href="#preview" className="hover:text-slate-900 transition-colors">
-              Product Preview
+              {t.landing.preview}
             </a>
             <a href="#faq" className="hover:text-slate-900 transition-colors">
-              FAQ
+              {t.landing.faq}
             </a>
           </nav>
 
           <div className="hidden lg:flex items-center gap-3">
+            <select
+              aria-label={t.common.selectLanguage}
+              value={language}
+              onChange={(e) => setLanguage(e.target.value as SupportedLanguage)}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
+            >
+              {(Object.keys(LANGUAGE_LABELS) as SupportedLanguage[]).map((code) => (
+                <option key={code} value={code}>
+                  {LANGUAGE_LABELS[code]}
+                </option>
+              ))}
+            </select>
             <Link
               href="/login"
               className="rounded-lg px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100 transition-colors"
             >
-              Sign In
+              {t.landing.signIn}
             </Link>
             <Link
               href="/login"
               className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-4 py-2 text-sm font-medium text-white shadow-xs hover:bg-teal-800 transition-colors"
             >
-              Open Workspace
+              {t.landing.openWorkspace}
               <ArrowRight className="h-4 w-4" />
             </Link>
           </div>
@@ -171,25 +112,37 @@ export function LandingPage() {
         {mobileOpen && (
           <div className="lg:hidden border-t border-slate-200 bg-white px-4 py-4 space-y-3 text-sm">
             <a href="#problem" onClick={() => setMobileOpen(false)} className="block py-1 text-slate-700">
-              Why DHANDLY
+              {t.landing.whyDhandly}
             </a>
             <a href="#features" onClick={() => setMobileOpen(false)} className="block py-1 text-slate-700">
-              Features
+              {t.landing.features}
             </a>
             <a href="#how-it-works" onClick={() => setMobileOpen(false)} className="block py-1 text-slate-700">
-              How It Works
+              {t.landing.howItWorks}
             </a>
             <a href="#preview" onClick={() => setMobileOpen(false)} className="block py-1 text-slate-700">
-              Product Preview
+              {t.landing.preview}
             </a>
             <a href="#faq" onClick={() => setMobileOpen(false)} className="block py-1 text-slate-700">
-              FAQ
+              {t.landing.faq}
             </a>
+            <select
+              aria-label={t.common.selectLanguage}
+              value={language}
+              onChange={(e) => setLanguage(e.target.value as SupportedLanguage)}
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700"
+            >
+              {(Object.keys(LANGUAGE_LABELS) as SupportedLanguage[]).map((code) => (
+                <option key={code} value={code}>
+                  {LANGUAGE_LABELS[code]}
+                </option>
+              ))}
+            </select>
             <Link
               href="/login"
               className="block w-full rounded-lg bg-teal-700 py-2.5 text-center font-medium text-white"
             >
-              Sign In / Open Workspace
+              {t.landing.signInOrOpen}
             </Link>
           </div>
         )}
@@ -202,40 +155,38 @@ export function LandingPage() {
             <div className="lg:col-span-6 space-y-6">
               <div className="inline-flex items-center gap-2 rounded-full border border-teal-200 bg-teal-50 px-3 py-1 text-xs font-medium text-teal-800">
                 <Sparkles className="h-3.5 w-3.5" />
-                Chat-First Business Operating System
+                {t.landing.heroBadge}
               </div>
               <h1 className="text-4xl font-bold tracking-tight text-slate-900 sm:text-5xl leading-[1.12]">
-                Tell it what happened.{" "}
-                <span className="text-teal-700">It handles the business.</span>
+                {t.landing.heroTitleLead}{" "}
+                <span className="text-teal-700">{t.landing.heroTitleAccent}</span>
               </h1>
               <p className="text-base sm:text-lg text-slate-600 leading-relaxed max-w-xl">
-                DHANDLY turns natural-language messages into verified orders, invoices, digital khata
-                balances, and live stock updates—built for neighbourhood retailers, wholesalers, and
-                distributors.
+                {t.landing.heroSubtitle}
               </p>
               <div className="flex flex-wrap items-center gap-3 pt-1">
                 <Link
                   href="/login"
                   className="inline-flex items-center gap-2 rounded-lg bg-teal-700 px-5 py-3 text-sm font-semibold text-white shadow-xs hover:bg-teal-800 transition-colors"
                 >
-                  Sign In to Your Shop
+                  {t.landing.heroCtaPrimary}
                   <ArrowRight className="h-4 w-4" />
                 </Link>
                 <a
                   href="#how-it-works"
                   className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-5 py-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
                 >
-                  See How It Works
+                  {t.landing.heroCtaSecondary}
                 </a>
               </div>
               <div className="flex flex-wrap items-center gap-x-6 gap-y-2 pt-2 text-xs text-slate-500">
                 <span className="inline-flex items-center gap-1.5">
                   <ShieldCheck className="h-4 w-4 text-teal-700" />
-                  PostgreSQL-backed ledger
+                  {t.landing.trustLedger}
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <RefreshCw className="h-4 w-4 text-teal-700" />
-                  Cross-session repeat-order memory
+                  {t.landing.trustMemory}
                 </span>
               </div>
             </div>
@@ -247,10 +198,10 @@ export function LandingPage() {
                   <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50/80 px-4 py-2.5">
                     <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
                       <Store className="h-4 w-4 text-teal-700" />
-                      <span>DHANDLY AI Business Assistant</span>
+                      <span>{t.assistant.title}</span>
                     </div>
                     <span className="rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10px] font-medium text-emerald-700">
-                      Live Action Engine
+                      {t.landing.liveActionEngine}
                     </span>
                   </div>
                   <div className="p-4 space-y-3 text-xs">
@@ -296,17 +247,16 @@ export function LandingPage() {
       <section id="problem" className="mx-auto max-w-7xl px-4 py-16 sm:px-6 sm:py-20 lg:px-8">
         <div className="max-w-2xl">
           <h2 className="text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
-            Why traditional shop recordkeeping slows you down
+            {t.landing.problemHeading}
           </h2>
           <p className="mt-3 text-sm sm:text-base text-slate-600">
-            Shop owners spend hours copying WhatsApp orders into notebooks and chasing pending
-            balances instead of serving customers.
+            {t.landing.problemSubheading}
           </p>
         </div>
 
         <div className="mt-10 grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
-          {PROBLEMS.map((item) => {
-            const Icon = item.icon;
+          {t.landing.problems.map((item, idx) => {
+            const Icon = PROBLEM_ICONS[idx % PROBLEM_ICONS.length];
             return (
               <div
                 key={item.title}
@@ -328,17 +278,16 @@ export function LandingPage() {
         <div className="mx-auto max-w-7xl px-4 py-16 sm:px-6 sm:py-20 lg:px-8">
           <div className="max-w-2xl">
             <h2 className="text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
-              Everything your shop needs, organized automatically
+              {t.landing.featuresHeading}
             </h2>
             <p className="mt-3 text-sm sm:text-base text-slate-600">
-              Chat is the primary control centre. Structured modules give you full visibility and
-              audit control over every record.
+              {t.landing.featuresSubheading}
             </p>
           </div>
 
           <div className="mt-10 grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
-            {FEATURES.map((feat) => {
-              const Icon = feat.icon;
+            {t.landing.featureCards.map((feat, idx) => {
+              const Icon = FEATURE_ICONS[idx % FEATURE_ICONS.length];
               return (
                 <div
                   key={feat.title}
@@ -360,31 +309,15 @@ export function LandingPage() {
       <section id="how-it-works" className="mx-auto max-w-7xl px-4 py-16 sm:px-6 sm:py-20 lg:px-8">
         <div className="text-center max-w-2xl mx-auto">
           <h2 className="text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
-            How DHANDLY works
+            {t.landing.howHeading}
           </h2>
           <p className="mt-3 text-sm sm:text-base text-slate-600">
-            Three steps from natural conversation to reconciled business records.
+            {t.landing.howSubheading}
           </p>
         </div>
 
         <div className="mt-12 grid grid-cols-1 gap-6 md:grid-cols-3">
-          {[
-            {
-              step: "01",
-              title: "Tell DHANDLY",
-              desc: 'Type what happened at the counter: "Rahul wants the same order as last time, plus 2 kg atta."',
-            },
-            {
-              step: "02",
-              title: "AI Understands & Recalls",
-              desc: "DHANDLY retrieves Rahul's scoped Geniffy memory, checks current PostgreSQL prices and stock, and prepares the action.",
-            },
-            {
-              step: "03",
-              title: "Business Records Update",
-              desc: "Orders, invoices, payments, khata dues, and stock movements update atomically in your database.",
-            },
-          ].map((s) => (
+          {t.landing.steps.map((s) => (
             <div key={s.step} className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
               <div className="font-mono text-xs font-bold text-teal-700">{s.step}</div>
               <h3 className="mt-2 text-base font-semibold text-slate-900">{s.title}</h3>
@@ -400,18 +333,17 @@ export function LandingPage() {
           <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
             <div>
               <h2 className="text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
-                Built like serious daily business software
+                {t.landing.previewHeading}
               </h2>
               <p className="mt-2 text-sm text-slate-600 max-w-2xl">
-                A clean workspace combining your AI assistant with daily deliveries, collection
-                lists, low-stock alerts, and customer ledgers.
+                {t.landing.previewSubheading}
               </p>
             </div>
             <Link
               href="/login"
               className="inline-flex items-center gap-1.5 text-sm font-semibold text-teal-700 hover:underline"
             >
-              Launch Workspace <ArrowRight className="h-4 w-4" />
+              {t.landing.launchWorkspace} <ArrowRight className="h-4 w-4" />
             </Link>
           </div>
 
@@ -422,15 +354,15 @@ export function LandingPage() {
                 <DhandlyLogo />
                 <div className="pt-3 space-y-1 text-xs">
                   {[
-                    "Overview",
-                    "AI Assistant",
-                    "Customers",
-                    "Products",
-                    "Orders",
-                    "Invoices",
-                    "Digital Khata",
-                    "Inventory",
-                    "Daily Ops",
+                    t.nav.overview,
+                    t.nav.assistant,
+                    t.nav.customers,
+                    t.nav.products,
+                    t.nav.orders,
+                    t.nav.invoices,
+                    t.nav.payments,
+                    t.nav.inventory,
+                    t.nav.dailyOps,
                   ].map((label, idx) => (
                     <div
                       key={label}
@@ -500,36 +432,11 @@ export function LandingPage() {
       <section className="mx-auto max-w-7xl px-4 py-16 sm:px-6 sm:py-20 lg:px-8">
         <div className="max-w-2xl">
           <h2 className="text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
-            Designed for how local commerce actually runs
+            {t.landing.benefitsHeading}
           </h2>
         </div>
         <div className="mt-8 grid grid-cols-1 gap-6 md:grid-cols-3">
-          {[
-            {
-              title: "Neighbourhood Retailers",
-              points: [
-                "Record counter and WhatsApp orders in seconds",
-                "Track regular customer credit (khata) accurately",
-                "Get alerts before daily staples run out",
-              ],
-            },
-            {
-              title: "Wholesalers",
-              points: [
-                "Handle multi-item repeat orders effortlessly",
-                "Generate clean itemized bills and track partial payments",
-                "Keep customer-specific order history separated",
-              ],
-            },
-            {
-              title: "Distributors",
-              points: [
-                "Review today's delivery queue in one place",
-                "Prioritize daily payment collections",
-                "Draft polite payment reminders without manual typing",
-              ],
-            },
-          ].map((b) => (
+          {t.landing.benefits.map((b) => (
             <div key={b.title} className="rounded-xl border border-slate-200 bg-white p-6">
               <h3 className="text-base font-semibold text-slate-900">{b.title}</h3>
               <ul className="mt-3 space-y-2 text-xs text-slate-600">
@@ -549,10 +456,10 @@ export function LandingPage() {
       <section id="faq" className="border-t border-slate-200 bg-white">
         <div className="mx-auto max-w-3xl px-4 py-16 sm:px-6 sm:py-20 lg:px-8">
           <h2 className="text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl text-center">
-            Frequently asked questions
+            {t.landing.faqHeading}
           </h2>
           <div className="mt-8 divide-y divide-slate-200 rounded-xl border border-slate-200 bg-slate-50/40">
-            {FAQS.map((item, idx) => {
+            {t.landing.faqs.map((item, idx) => {
               const isOpen = openFaq === idx;
               return (
                 <div key={item.q} className="p-4 sm:p-5">
@@ -586,17 +493,17 @@ export function LandingPage() {
         <div className="mx-auto max-w-7xl px-4 py-14 sm:px-6 lg:px-8 flex flex-col md:flex-row items-center justify-between gap-6">
           <div>
             <h2 className="text-2xl font-bold tracking-tight">
-              Ready to run your shop through one conversation?
+              {t.landing.ctaHeading}
             </h2>
             <p className="mt-1.5 text-sm text-slate-300">
-              Sign in to access your DHANDLY workspace, AI Business Assistant, and Digital Khata.
+              {t.landing.ctaSubheading}
             </p>
           </div>
           <Link
             href="/login"
             className="inline-flex items-center gap-2 rounded-lg bg-teal-600 px-5 py-3 text-sm font-semibold text-white hover:bg-teal-500 transition-colors shrink-0"
           >
-            Sign In to DHANDLY
+            {t.landing.ctaButton}
             <ArrowRight className="h-4 w-4" />
           </Link>
         </div>
@@ -607,22 +514,22 @@ export function LandingPage() {
         <div className="mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6 text-xs text-slate-500">
           <div className="space-y-1.5">
             <DhandlyLogo />
-            <p>Tell it what happened. It handles the business.</p>
+            <p>{t.landing.footerTagline}</p>
           </div>
           <div className="flex flex-wrap items-center gap-6">
             <a href="#features" className="hover:text-slate-900">
-              Features
+              {t.landing.features}
             </a>
             <a href="#how-it-works" className="hover:text-slate-900">
-              How It Works
+              {t.landing.howItWorks}
             </a>
             <a href="#faq" className="hover:text-slate-900">
-              FAQ
+              {t.landing.faq}
             </a>
             <Link href="/login" className="hover:text-slate-900 font-medium text-teal-700">
-              Sign In
+              {t.landing.signIn}
             </Link>
-            <span>Contact: support@dhandly.in</span>
+            <span>{t.landing.contactLabel}</span>
           </div>
         </div>
       </footer>

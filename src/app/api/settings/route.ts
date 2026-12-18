@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireShopContext } from "@/lib/auth/context";
+import { requireShopContext, requireShopRole } from "@/lib/auth/context";
 import { handleApiError } from "@/lib/api-response";
 import { getBusinessSettings, updateBusinessSettings } from "@/lib/db/repository";
+import { enforceApiRateLimit } from "@/lib/rate-limit";
 
 const UpdateSettingsSchema = z.object({
   business_name: z.string().nullable().optional(),
@@ -39,6 +40,10 @@ export async function GET() {
 export async function PATCH(req: NextRequest) {
   try {
     const ctx = await requireShopContext();
+    requireShopRole(ctx, ["owner", "manager"]);
+    const limited = await enforceApiRateLimit("mutation", ctx.shop.id, ctx.userId);
+    if (limited) return limited;
+
     const body = UpdateSettingsSchema.parse(await req.json());
     const settings = await updateBusinessSettings(ctx.shop.id, body);
     return NextResponse.json({ settings });

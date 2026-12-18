@@ -19,6 +19,18 @@ export interface AdminContext {
   mode: "supabase" | "local_demo";
 }
 
+export function requireShopRole(
+  ctx: Pick<ShopContext, "role">,
+  allowedRoles: Array<ShopContext["role"]>
+): void {
+  if (!allowedRoles.includes(ctx.role)) {
+    throw new DhandlyError(
+      `Forbidden: requires ${allowedRoles.join(" or ")} role (current role: ${ctx.role}).`,
+      "FORBIDDEN"
+    );
+  }
+}
+
 function isMissingSchemaError(message?: string): boolean {
   if (!message) return false;
   return (

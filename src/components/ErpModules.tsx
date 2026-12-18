@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { useLanguage } from "@/lib/i18n/context";
 import {
   ArrowLeft,
   Download,
@@ -38,6 +39,7 @@ export function CustomerProfileView({
   onNotify: (msg: string, type?: "success" | "error") => void;
   onRefresh: () => void;
 }) {
+  const { t } = useLanguage();
   const [tab, setTab] = useState<"overview" | "invoices" | "payments" | "returns" | "ledger" | "activity">("overview");
   const [profile, setProfile] = useState<{
     customer: CustomerWithBalance;
@@ -110,7 +112,7 @@ export function CustomerProfileView({
     URL.revokeObjectURL(url);
   }
 
-  if (!profile) return <div className="text-xs text-slate-500 p-4">Loading customer profile...</div>;
+  if (!profile) return <div className="text-xs text-slate-500 p-4">{t.common.loading}</div>;
 
   const { customer } = profile;
 
@@ -313,7 +315,7 @@ export function CustomerProfileView({
                 </tr>
               ))}
               {profile.returns.length === 0 && (
-                <tr><td colSpan={4} className="px-4 py-6 text-center text-slate-400">No returns recorded.</td></tr>
+                <tr><td colSpan={4} className="px-4 py-6 text-center text-slate-400">{t.common.noData}</td></tr>
               )}
             </tbody>
           </table>
@@ -370,7 +372,7 @@ export function CustomerProfileView({
               <div className="text-[10px] text-slate-400">{a.created_at.slice(0, 19)}</div>
             </div>
           ))}
-          {profile.activity.length === 0 && <div className="text-slate-400">No activity logs yet.</div>}
+          {profile.activity.length === 0 && <div className="text-slate-400">{t.common.noData}</div>}
         </div>
       )}
     </div>
@@ -384,6 +386,7 @@ export function ProInvoicesModule({
   onNotify: (msg: string, type?: "success" | "error") => void;
   onRefresh: () => void;
 }) {
+  const { t } = useLanguage();
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [customers, setCustomers] = useState<CustomerWithBalance[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
@@ -395,6 +398,7 @@ export function ProInvoicesModule({
   const [useAdvance, setUseAdvance] = useState(true);
   const [immediatePayment, setImmediatePayment] = useState("0");
   const [submitting, setSubmitting] = useState(false);
+  const invoiceIdemKeyRef = useRef<string>(crypto.randomUUID());
 
   async function load() {
     const [iRes, cRes, pRes] = await Promise.all([
@@ -437,11 +441,12 @@ export function ProInvoicesModule({
           additionalCharges: Number(addCharges || 0),
           useAdvance,
           immediatePayment: Number(immediatePayment || 0),
-          idempotencyKey: `ui-inv-${customerId}-${Date.now()}`,
+          idempotencyKey: invoiceIdemKeyRef.current,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to create invoice");
+      invoiceIdemKeyRef.current = crypto.randomUUID();
       onNotify(`Invoice ${data.invoice.invoice_number} created (₹${data.invoice.total_amount})`, "success");
       setShowCreate(false);
       await load();
@@ -477,7 +482,7 @@ export function ProInvoicesModule({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold text-slate-900">Invoices &amp; Billing</h2>
+          <h2 className="text-lg font-semibold text-slate-900">{t.modules.invoicesTitle}</h2>
           <p className="text-xs text-slate-500">
             Server-calculated invoices with genuine A4 PDF downloads, advance allocation &amp; cancellation reversals.
           </p>
@@ -728,6 +733,7 @@ export function ReturnsModule({
   onNotify: (msg: string, type?: "success" | "error") => void;
   onRefresh: () => void;
 }) {
+  const { t } = useLanguage();
   const [returns, setReturns] = useState<ProductReturn[]>([]);
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [invoiceId, setInvoiceId] = useState("");
@@ -737,6 +743,7 @@ export function ReturnsModule({
   const [settlementType, setSettlementType] = useState<"advance" | "cash" | "upi">("advance");
   const [restoreStock, setRestoreStock] = useState(true);
   const [reason, setReason] = useState("");
+  const returnIdemKeyRef = useRef<string>(crypto.randomUUID());
 
   async function load() {
     const [rRes, iRes, pRes] = await Promise.all([
@@ -773,11 +780,12 @@ export function ReturnsModule({
         settlementType,
         restoreStock,
         reason,
-        idempotencyKey: `ui-ret-${invoiceId}-${Date.now()}`,
+        idempotencyKey: returnIdemKeyRef.current,
       }),
     });
     const data = await res.json();
     if (res.ok) {
+      returnIdemKeyRef.current = crypto.randomUUID();
       onNotify(`Return ${data.returnRecord.return_number} processed (₹${data.returnRecord.total_amount})`, "success");
       setReason("");
       await load();
@@ -790,7 +798,7 @@ export function ReturnsModule({
   return (
     <div className="space-y-4">
       <div>
-        <h2 className="text-lg font-semibold text-slate-900">Product Returns &amp; Refunds</h2>
+        <h2 className="text-lg font-semibold text-slate-900">{t.modules.returnsTitle}</h2>
         <p className="text-xs text-slate-500">
           Validated against original invoice quantities with conditional stock restoration and ledger credit.
         </p>
@@ -845,7 +853,7 @@ export function ReturnsModule({
               </tr>
             ))}
             {returns.length === 0 && (
-              <tr><td colSpan={5} className="px-4 py-6 text-center text-slate-400">No returns recorded yet.</td></tr>
+              <tr><td colSpan={5} className="px-4 py-6 text-center text-slate-400">{t.common.noData}</td></tr>
             )}
           </tbody>
         </table>
@@ -861,6 +869,7 @@ export function SuppliersPurchasesModule({
   onNotify: (msg: string, type?: "success" | "error") => void;
   onRefresh: () => void;
 }) {
+  const { t } = useLanguage();
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [purchases, setPurchases] = useState<Purchase[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
@@ -871,6 +880,7 @@ export function SuppliersPurchasesModule({
   const [qty, setQty] = useState("10");
   const [unitCost, setUnitCost] = useState("60");
   const [paidAmount, setPaidAmount] = useState("0");
+  const purchaseIdemKeyRef = useRef<string>(crypto.randomUUID());
 
   async function load() {
     const [sRes, puRes, prRes] = await Promise.all([
@@ -920,10 +930,12 @@ export function SuppliersPurchasesModule({
         supplierId,
         paidAmount: Number(paidAmount || 0),
         items: [{ productId, quantity: Number(qty), unitCost: Number(unitCost) }],
+        idempotencyKey: purchaseIdemKeyRef.current,
       }),
     });
     const data = await res.json();
     if (res.ok) {
+      purchaseIdemKeyRef.current = crypto.randomUUID();
       onNotify(`Purchase ${data.purchase.purchase_number} received & stock updated`, "success");
       await load();
       onRefresh();
@@ -935,7 +947,7 @@ export function SuppliersPurchasesModule({
   return (
     <div className="space-y-6">
       <div>
-        <h2 className="text-lg font-semibold text-slate-900">Suppliers &amp; Purchases</h2>
+        <h2 className="text-lg font-semibold text-slate-900">{t.modules.suppliersTitle}</h2>
         <p className="text-xs text-slate-500">
           Record wholesale stock purchases separately from operational expenses with automatic stock &amp; supplier ledger updates.
         </p>
@@ -983,7 +995,7 @@ export function SuppliersPurchasesModule({
                   <td className="px-4 py-2 text-right tabular-nums font-semibold text-amber-700">{fmtInr(s.outstanding_balance ?? 0)}</td>
                 </tr>
               ))}
-              {suppliers.length === 0 && <tr><td colSpan={3} className="px-4 py-6 text-center text-slate-400">No suppliers yet.</td></tr>}
+              {suppliers.length === 0 && <tr><td colSpan={3} className="px-4 py-6 text-center text-slate-400">{t.common.noData}</td></tr>}
             </tbody>
           </table>
         </div>
@@ -1004,7 +1016,7 @@ export function SuppliersPurchasesModule({
                   <td className="px-4 py-2 text-right tabular-nums font-semibold">{fmtInr(p.total_amount)}</td>
                 </tr>
               ))}
-              {purchases.length === 0 && <tr><td colSpan={3} className="px-4 py-6 text-center text-slate-400">No purchases yet.</td></tr>}
+              {purchases.length === 0 && <tr><td colSpan={3} className="px-4 py-6 text-center text-slate-400">{t.common.noData}</td></tr>}
             </tbody>
           </table>
         </div>
