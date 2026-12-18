@@ -157,4 +157,90 @@ describe("Phase 3: Customer Memory Hardening (Mocked)", () => {
     });
     expect(bnPay).toEqual({ ok: true });
   });
+
+  it("keeps confirmation payload hash invariant across PostgreSQL jsonb key reordering while rejecting tampering", async () => {
+    const { computePayloadHash } = await import("@/lib/db/repository");
+    const { createPendingConfirmation, claimPendingConfirmation } = await import("@/lib/ai/confirmations");
+    const { getOrCreateShopDataset } = await import("@/lib/db/local-store");
+
+    const original = {
+      actionName: "order.create",
+      validatedArgs: {
+        customerId: "cust-1",
+        items: [{ productId: "prod-1", quantity: 1, unitPrice: 45 }],
+        paidAmount: 0,
+        notes: undefined,
+      },
+    };
+    const jsonbReordered = {
+      validatedArgs: {
+        items: [{ quantity: 1, productId: "prod-1", unitPrice: 45 }],
+        paidAmount: 0,
+        customerId: "cust-1",
+      },
+      actionName: "order.create",
+    };
+
+    expect(computePayloadHash(original)).toBe(computePayloadHash(jsonbReordered));
+
+    const shopId = "shop-jsonb-test";
+    const userId = "user-jsonb-test";
+    const conversationId = "conv-jsonb-test";
+
+    const pending = await createPendingConfirmation({
+      shopId,
+      userId,
+      conversationId,
+      actionName: "order.create",
+      description: "Create order for Afroz",
+      validatedArgs: original.validatedArgs,
+      originalUserMessage: "আফরোজ: আমাকে ১ কেজি আটা দিন",
+    });
+
+    // Simulate PostgreSQL jsonb reordering stored record keys before claimPendingConfirmation reads it back
+    const ds = getOrCreateShopDataset(shopId);
+    const key = `ai-confirm:${pending.token}`;
+    const stored = ds.idempotencyKeys.get(key) as Record<string, unknown>;
+    ds.idempotencyKeys.set(key, {
+      ...stored,
+      validatedArgs: jsonbReordered.validatedArgs,
+    });
+
+    const claimed = await claimPendingConfirmation({
+      shopId,
+      userId,
+      conversationId,
+      token: pending.token,
+    });
+    expect(claimed.actionName).toBe("order.create");
+
+    // Genuine tampering must still fail integrity check
+    const pendingTamper = await createPendingConfirmation({
+      shopId,
+      userId,
+      conversationId,
+      actionName: "order.create",
+      description: "Create order for Afroz",
+      validatedArgs: original.validatedArgs,
+      originalUserMessage: "আফরোজ: আমাকে ১ কেজি আটা দিন",
+    });
+    const tamperKey = `ai-confirm:${pendingTamper.token}`;
+    const tamperStored = ds.idempotencyKeys.get(tamperKey) as Record<string, unknown>;
+    ds.idempotencyKeys.set(tamperKey, {
+      ...tamperStored,
+      validatedArgs: {
+        ...jsonbReordered.validatedArgs,
+        paidAmount: 999,
+      },
+    });
+
+    await expect(
+      claimPendingConfirmation({
+        shopId,
+        userId,
+        conversationId,
+        token: pendingTamper.token,
+      })
+    ).rejects.toThrow("Confirmation payload integrity check failed.");
+  });
 });

@@ -81,8 +81,34 @@ export interface CreateOrderResult {
   idempotentReplay?: boolean;
 }
 
+function canonicalizeForHash(value: unknown): unknown {
+  if (value === null || value === undefined || typeof value !== "object") {
+    return value;
+  }
+  if (typeof (value as { toJSON?: unknown }).toJSON === "function") {
+    return canonicalizeForHash((value as { toJSON: () => unknown }).toJSON());
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      item === undefined || typeof item === "function" || typeof item === "symbol"
+        ? null
+        : canonicalizeForHash(item)
+    );
+  }
+  const obj = value as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(obj).sort()) {
+    const val = obj[key];
+    if (val !== undefined && typeof val !== "function" && typeof val !== "symbol") {
+      sorted[key] = canonicalizeForHash(val);
+    }
+  }
+  return sorted;
+}
+
 export function computePayloadHash(payload: unknown): string {
-  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+  const serialized = JSON.stringify(canonicalizeForHash(payload)) ?? "null";
+  return createHash("sha256").update(serialized).digest("hex");
 }
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
