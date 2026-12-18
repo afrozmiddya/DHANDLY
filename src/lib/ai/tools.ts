@@ -1466,25 +1466,105 @@ export async function execInvoicePdfLink(
   ctx: ToolExecutionContext,
   rawArgs: unknown
 ): Promise<ExecutedAction> {
-  const args = z.object({ invoiceNumberOrCustomer: z.string().min(1) }).parse(rawArgs);
-  const invoices = await listInvoices(ctx.shop.id);
-  const q = args.invoiceNumberOrCustomer.trim().toLowerCase();
-  const match =
-    invoices.find((i) => i.invoice_number.toLowerCase() === q) ||
-    invoices.find((i) => (i.customer_name || "").toLowerCase().includes(q));
+  const args = z
+    .object({ invoiceNumberOrCustomer: z.string().optional().default("") })
+    .parse(rawArgs ?? {});
+  const [invoicesRaw, orders] = await Promise.all([
+    listInvoices(ctx.shop.id),
+    listOrders(ctx.shop.id),
+  ]);
+  const invoices = [...invoicesRaw].sort(
+    (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+  );
+
+  const rawQuery = args.invoiceNumberOrCustomer.trim();
+  const q = rawQuery.toLowerCase();
+  const isContextualRef =
+    !q ||
+    /^(this|this order|this invoice|current|current order|last|last order|latest|latest order|recent|recent order|same)$/i.test(
+      q
+    );
+
+  let match = undefined as (typeof invoices)[number] | undefined;
+
+  if (!isContextualRef) {
+    const orderMatch = orders.find(
+      (o) => o.order_number.toLowerCase() === q || o.id.toLowerCase() === q
+    );
+    match =
+      invoices.find((i) => i.invoice_number.toLowerCase() === q || i.id.toLowerCase() === q) ||
+      (orderMatch ? invoices.find((i) => i.order_id === orderMatch.id) : undefined) ||
+      invoices.find((i) => (i.customer_name || "").toLowerCase().includes(q));
+  }
+
+  if (!match && isContextualRef) {
+    const prior = [...(ctx.priorMessages || [])].reverse();
+    for (const msg of prior) {
+      const actions = Array.isArray(msg.action_results) ? msg.action_results : [];
+      for (const act of [...actions].reverse()) {
+        if (act.status !== "success") continue;
+        const d = (act.data || {}) as Record<string, unknown>;
+        if (typeof d.invoiceId === "string") {
+          match = invoices.find((i) => i.id === d.invoiceId);
+          if (match) break;
+        }
+        if (typeof d.invoiceNumber === "string") {
+          match = invoices.find((i) => i.invoice_number === d.invoiceNumber);
+          if (match) break;
+        }
+        if (typeof d.orderId === "string") {
+          match = invoices.find((i) => i.order_id === d.orderId);
+          if (match) break;
+        }
+        if (typeof d.customerId === "string") {
+          match = invoices.find((i) => i.customer_id === d.customerId && i.status !== "cancelled");
+          if (match) break;
+        }
+      }
+      if (match) break;
+
+      const invToken = msg.content.match(/\bINV-\d{8}-[a-z0-9]+\b/i)?.[0];
+      if (invToken) {
+        match = invoices.find((i) => i.invoice_number.toLowerCase() === invToken.toLowerCase());
+        if (match) break;
+      }
+      const ordToken = msg.content.match(/\bORD-\d{8}-[a-z0-9]+\b/i)?.[0];
+      if (ordToken) {
+        const ord = orders.find((o) => o.order_number.toLowerCase() === ordToken.toLowerCase());
+        if (ord) {
+          match = invoices.find((i) => i.order_id === ord.id);
+          if (match) break;
+        }
+      }
+    }
+
+    if (!match) {
+      match = invoices.find((i) => i.status !== "cancelled") || invoices[0];
+    }
+  }
 
   if (!match) {
     return {
       tool: "invoice.pdf",
       status: "error",
-      summary: `No invoice found matching "${args.invoiceNumberOrCustomer}".`,
+      summary: rawQuery
+        ? `No invoice found matching "${rawQuery}".`
+        : "No invoice found yet for this shop.",
     };
   }
   return {
     tool: "invoice.pdf",
     status: "success",
     summary: `PDF ready for ${match.invoice_number} (${match.customer_name || "Customer"}, ₹${match.total_amount}): /api/invoices/${match.id}/pdf`,
-    data: { invoiceId: match.id, invoiceNumber: match.invoice_number, pdfUrl: `/api/invoices/${match.id}/pdf` },
+    data: {
+      invoiceId: match.id,
+      invoiceNumber: match.invoice_number,
+      orderId: match.order_id,
+      customerName: match.customer_name || "Customer",
+      totalAmount: match.total_amount,
+      status: match.status,
+      pdfUrl: `/api/invoices/${match.id}/pdf`,
+    },
   };
 }
 

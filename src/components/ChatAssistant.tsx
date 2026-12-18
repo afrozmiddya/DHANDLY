@@ -6,6 +6,9 @@ import {
   Brain,
   CheckCircle2,
   AlertTriangle,
+  Download,
+  ExternalLink,
+  FileText,
   Loader2,
   Send,
   Sparkles,
@@ -51,6 +54,7 @@ export function ChatAssistant({
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [confirmingToken, setConfirmingToken] = useState<string | null>(null);
+  const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   function hydrateMessages(
@@ -405,30 +409,91 @@ export function ChatAssistant({
               {/* Executed Actions */}
               {msg.actions && msg.actions.length > 0 && (
                 <div className="space-y-1.5 pt-1">
-                  {msg.actions.map((act, idx) => (
-                    <div
-                      key={`${act.tool}-${idx}`}
-                      className={`flex items-start gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
-                        act.status === "success"
-                          ? "border-emerald-200 bg-emerald-50/70 text-emerald-900"
-                          : act.status === "error"
-                          ? "border-red-200 bg-red-50/70 text-red-900"
-                          : "border-amber-200 bg-amber-50/70 text-amber-900"
-                      }`}
-                    >
-                      {act.status === "success" ? (
-                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 mt-0.5 text-emerald-700" />
-                      ) : (
-                        <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-700" />
-                      )}
-                      <div>
-                        <span className="font-mono text-[10px] uppercase tracking-wider opacity-75 mr-1.5">
-                          [{act.tool}]
-                        </span>
-                        <span>{act.summary}</span>
+                  {msg.actions.map((act, idx) => {
+                    const pdfUrl =
+                      act.status === "success" &&
+                      act.data &&
+                      typeof (act.data as { pdfUrl?: unknown }).pdfUrl === "string"
+                        ? (act.data as { pdfUrl: string }).pdfUrl
+                        : null;
+                    const invoiceNum =
+                      act.data && typeof (act.data as { invoiceNumber?: unknown }).invoiceNumber === "string"
+                        ? (act.data as { invoiceNumber: string }).invoiceNumber
+                        : "invoice";
+
+                    return (
+                      <div key={`${act.tool}-${idx}`} className="space-y-1.5">
+                        <div
+                          className={`flex items-start gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
+                            act.status === "success"
+                              ? "border-emerald-200 bg-emerald-50/70 text-emerald-900"
+                              : act.status === "error"
+                              ? "border-red-200 bg-red-50/70 text-red-900"
+                              : "border-amber-200 bg-amber-50/70 text-amber-900"
+                          }`}
+                        >
+                          {act.status === "success" ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 mt-0.5 text-emerald-700" />
+                          ) : (
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-700" />
+                          )}
+                          <div>
+                            <span className="font-mono text-[10px] uppercase tracking-wider opacity-75 mr-1.5">
+                              [{act.tool}]
+                            </span>
+                            <span>{act.summary}</span>
+                          </div>
+                        </div>
+
+                        {pdfUrl && (
+                          <div className="rounded-lg border border-teal-200 bg-white p-2.5 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 text-xs font-medium text-slate-800">
+                                <FileText className="h-4 w-4 text-teal-700" />
+                                <span>{invoiceNum} PDF</span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPreviewPdfUrl((cur) => (cur === pdfUrl ? null : pdfUrl))
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                                >
+                                  <FileText className="h-3.5 w-3.5" />
+                                  {previewPdfUrl === pdfUrl ? "Hide Preview" : "Preview PDF"}
+                                </button>
+                                <a
+                                  href={pdfUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 rounded-md border border-teal-600 bg-white px-2.5 py-1 text-xs font-medium text-teal-700 hover:bg-teal-50"
+                                >
+                                  <ExternalLink className="h-3.5 w-3.5" />
+                                  Open PDF
+                                </a>
+                                <a
+                                  href={pdfUrl}
+                                  download={`${invoiceNum}.pdf`}
+                                  className="inline-flex items-center gap-1 rounded-md bg-teal-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-teal-800"
+                                >
+                                  <Download className="h-3.5 w-3.5" />
+                                  Download PDF
+                                </a>
+                              </div>
+                            </div>
+                            {previewPdfUrl === pdfUrl && (
+                              <iframe
+                                src={pdfUrl}
+                                title={`${invoiceNum} PDF Preview`}
+                                className="h-96 w-full rounded border border-slate-200 bg-slate-100"
+                              />
+                            )}
+                          </div>
+                        )}
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 

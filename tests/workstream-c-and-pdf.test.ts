@@ -52,6 +52,7 @@ import { GET as reportPdfGet } from "@/app/api/reports/pdf/route";
 import { generateInvoicePdfBytes } from "@/lib/pdf/invoice-pdf";
 import { renderHtmlToPdfBytes } from "@/lib/pdf/chromium-pdf";
 import { listStockMovements } from "@/lib/db/repository";
+import { execInvoicePdfLink } from "@/lib/ai/tools";
 
 describe("Workstream C & D: Operational Workflows, Report PDFs, and Body Limits", () => {
   beforeEach(() => {
@@ -312,4 +313,55 @@ describe("Workstream C & D: Operational Workflows, Report PDFs, and Body Limits"
     );
     expect(crossPdfRes.status).toBe(404);
   }, 20000);
+
+  it("resolves invoice.pdf from 'this order' context and by order number", async () => {
+    const ds = getOrCreateShopDataset(DEMO_SHOP_ID);
+    const cust = await createCustomer(DEMO_SHOP_ID, { name: "Afroz" });
+    const rice = await createProduct(DEMO_SHOP_ID, { name: "Rice", unit: "kg", price: 60, stockQty: 20 });
+    const tx = await createOrderTransaction({
+      shopId: DEMO_SHOP_ID,
+      customerId: cust.id,
+      items: [{ productId: rice.id, quantity: 3 }],
+      idempotencyKey: randomUUID(),
+    });
+    const orderNumber = (await listOrders(DEMO_SHOP_ID)).find((o) => o.id === tx.orderId)!.order_number;
+
+    const ctx = {
+      shop: ds.shop,
+      userId: DEMO_USER_ID,
+      role: "owner" as const,
+      conversationId: randomUUID(),
+      messageId: randomUUID(),
+      leaseToken: randomUUID(),
+      userMessage: "give the invoice of this order",
+      priorMessages: [
+        {
+          id: randomUUID(),
+          shop_id: DEMO_SHOP_ID,
+          conversation_id: "conv-1",
+          role: "assistant" as const,
+          content: `Repeated order for Afroz (${orderNumber}): ₹180`,
+          action_results: [
+            {
+              tool: "order.repeat",
+              status: "success" as const,
+              summary: `Repeated order ${orderNumber}`,
+              data: { orderId: tx.orderId, orderNumber, invoiceId: tx.invoiceId, customerName: "Afroz" },
+            },
+          ],
+          created_at: new Date().toISOString(),
+        },
+      ],
+      operationCounters: {},
+      requireConfirmation: true,
+    };
+
+    const byContext = await execInvoicePdfLink(ctx, { invoiceNumberOrCustomer: "this order" });
+    expect(byContext.status).toBe("success");
+    expect((byContext.data as { pdfUrl?: string }).pdfUrl).toBe(`/api/invoices/${tx.invoiceId}/pdf`);
+
+    const byOrderNumber = await execInvoicePdfLink(ctx, { invoiceNumberOrCustomer: orderNumber });
+    expect(byOrderNumber.status).toBe("success");
+    expect((byOrderNumber.data as { invoiceId?: string }).invoiceId).toBe(tx.invoiceId);
+  });
 });
