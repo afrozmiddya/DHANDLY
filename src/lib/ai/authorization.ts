@@ -5,8 +5,121 @@ export interface AuthorizationCheckResult {
   reason?: string;
 }
 
+const INDIC_DIGIT_MAP: Record<string, string> = {
+  "০": "0", "১": "1", "২": "2", "৩": "3", "৪": "4",
+  "৫": "5", "৬": "6", "৭": "7", "৮": "8", "৯": "9",
+  "०": "0", "१": "1", "२": "2", "३": "3", "४": "4",
+  "५": "5", "६": "6", "७": "7", "८": "8", "९": "9",
+};
+
+export function normalizeIndicDigits(text: string): string {
+  return text.replace(/[০-৯०-९]/g, (ch) => INDIC_DIGIT_MAP[ch] ?? ch);
+}
+
+const INDIC_CHAR_MAP: Record<string, string> = {
+  // Bengali vowels & matras
+  "অ": "o", "আ": "a", "ই": "i", "ঈ": "i", "উ": "u", "ঊ": "u", "ঋ": "ri",
+  "এ": "e", "ঐ": "oi", "ও": "o", "ঔ": "ou",
+  "া": "a", "ি": "i", "ী": "i", "ু": "u", "ূ": "u", "ৃ": "ri",
+  "ে": "e", "ৈ": "oi", "ো": "o", "ৌ": "ou",
+  "ং": "n", "ঃ": "h", "ঁ": "n", "্": "", "ৎ": "t",
+  // Bengali consonants
+  "ক": "k", "খ": "kh", "গ": "g", "ঘ": "gh", "ঙ": "ng",
+  "চ": "ch", "ছ": "ch", "জ": "j", "ঝ": "jh", "ঞ": "n",
+  "ট": "t", "ঠ": "th", "ড": "d", "ঢ": "dh", "ণ": "n",
+  "ত": "t", "থ": "th", "দ": "d", "ধ": "dh", "ন": "n",
+  "প": "p", "ফ": "f", "ব": "b", "ভ": "bh", "ম": "m",
+  "য": "j", "র": "r", "ল": "l", "শ": "sh", "ষ": "sh", "স": "s", "হ": "h",
+  "ড়": "r", "ঢ়": "rh", "য়": "y",
+  // Devanagari vowels & matras
+  "अ": "a", "आ": "a", "इ": "i", "ई": "i", "उ": "u", "ऊ": "u", "ऋ": "ri",
+  "ए": "e", "ऐ": "ai", "ओ": "o", "औ": "au",
+  "ा": "a", "ि": "i", "ी": "i", "ु": "u", "ू": "u", "ृ": "ri",
+  "े": "e", "ै": "ai", "ो": "o", "ौ": "au",
+  "ं": "n", "ः": "h", "ँ": "n", "्": "", "़": "",
+  // Devanagari consonants
+  "क": "k", "ख": "kh", "ग": "g", "घ": "gh", "ङ": "ng",
+  "च": "ch", "छ": "ch", "ज": "j", "झ": "jh", "ञ": "n",
+  "ट": "t", "ठ": "th", "ड": "d", "ढ": "dh", "ण": "n",
+  "त": "t", "थ": "th", "द": "d", "ध": "dh", "न": "n",
+  "प": "p", "फ": "f", "ब": "b", "भ": "bh", "म": "m",
+  "य": "y", "र": "r", "ल": "l", "व": "v", "श": "sh", "ष": "sh", "स": "s", "ह": "h",
+  "क़": "k", "ख़": "kh", "ग़": "g", "ज़": "z", "ड़": "r", "ढ़": "rh", "फ़": "f",
+};
+
+const RETAIL_SYNONYM_MAP: Array<[RegExp, string]> = [
+  [/চাল|चावल/g, " rice "],
+  [/চিনি|चीनी/g, " sugar "],
+  [/আটা|आटा/g, " atta "],
+  [/ময়দা|मैदा/g, " maida "],
+  [/সরিষার\s*তেল|सरसों\s*(?:का\s*)?तेल/g, " mustard oil "],
+  [/তেল|तेल/g, " oil "],
+  [/দুধ|दूध/g, " milk "],
+  [/চা|चाय/g, " tea "],
+  [/ডাল|दाल/g, " dal "],
+  [/লবণ|নুন|नमक/g, " salt "],
+  [/কেজি|কিলো|किलो/g, " kg "],
+  [/গ্রাম|ग्राम/g, " g "],
+  [/লিটার|लीटर/g, " litre "],
+  [/প্যাক|প্যাকেট|पैकेट/g, " pack "],
+];
+
+export function transliterateIndicToLatin(text: string): string {
+  let out = normalizeIndicDigits(text).normalize("NFC");
+  for (const [pattern, replacement] of RETAIL_SYNONYM_MAP) {
+    out = out.replace(pattern, replacement);
+  }
+  let latin = "";
+  for (const ch of out) {
+    latin += INDIC_CHAR_MAP[ch] ?? ch;
+  }
+  return latin;
+}
+
+function phoneticCanonical(token: string): string {
+  return token
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "")
+    .replace(/ph/g, "f")
+    .replace(/bh/g, "v")
+    .replace(/w/g, "v")
+    .replace(/z/g, "j")
+    .replace(/sh/g, "s")
+    .replace(/kh/g, "k")
+    .replace(/gh/g, "g")
+    .replace(/th/g, "t")
+    .replace(/dh/g, "d")
+    .replace(/ch/g, "c")
+    .replace(/([a-z])\1+/g, "$1")
+    .replace(/oo/g, "u")
+    .replace(/ee/g, "i")
+    .replace(/ou/g, "o")
+    .replace(/aa/g, "a");
+}
+
+function buildSearchableTextVariants(text: string): {
+  lower: string;
+  translitLower: string;
+  phoneticTokens: string[];
+} {
+  const normalized = normalizeIndicDigits(text);
+  const lower = normalized.toLowerCase();
+  const translitLower = transliterateIndicToLatin(normalized).toLowerCase();
+  const phoneticTokens = translitLower
+    .split(/[^a-z0-9]+/)
+    .map((t) => phoneticCanonical(t))
+    .filter((t) => t.length >= 2);
+  return { lower, translitLower, phoneticTokens };
+}
+
+function containsTokenUnicode(haystack: string, token: string): boolean {
+  if (!token) return false;
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`, "iu").test(haystack);
+}
+
 function normalizeTokens(text: string): string[] {
-  return text
+  return transliterateIndicToLatin(text)
     .toLowerCase()
     .split(/\s+/)
     .map((t) => t.replace(/[^a-z0-9]/g, ""))
@@ -218,21 +331,28 @@ export function verifyCustomerIdentityInMessage(
   allCustomers: Array<Pick<Customer, "id" | "name" | "phone">> = [],
   priorMessages?: PriorContextMessage[]
 ): AuthorizationCheckResult {
-  const lower = userMessage.toLowerCase();
+  const variants = buildSearchableTextVariants(userMessage);
+  const lower = variants.lower;
 
   // 1. Explicit phone number match (>= 4 digits)
   if (customer.phone && customer.phone.trim().length >= 4) {
     const phoneDigits = customer.phone.replace(/\D/g, "");
-    const msgDigits = userMessage.replace(/\D/g, "");
+    const msgDigits = normalizeIndicDigits(userMessage).replace(/\D/g, "");
     if (phoneDigits.length >= 4 && msgDigits.includes(phoneDigits)) {
       return { ok: true };
     }
   }
 
-  // 2. Full customer name match (word-boundary)
+  // 2. Full customer name match (word-boundary, or phonetic Indic transliteration)
   const fullNameLower = customer.name.trim().toLowerCase();
-  const escapedFull = fullNameLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  if (fullNameLower.length >= 2 && new RegExp(`\\b${escapedFull}\\b`, "i").test(lower)) {
+  const fullNamePhonetic = phoneticCanonical(fullNameLower);
+  const fullMatched =
+    (fullNameLower.length >= 2 &&
+      (containsTokenUnicode(lower, fullNameLower) ||
+        containsTokenUnicode(variants.translitLower, fullNameLower))) ||
+    (fullNamePhonetic.length >= 3 && variants.phoneticTokens.includes(fullNamePhonetic));
+
+  if (fullMatched) {
     const sameFullName = allCustomers.filter(
       (c) => c.name.trim().toLowerCase() === fullNameLower
     );
@@ -247,9 +367,14 @@ export function verifyCustomerIdentityInMessage(
 
   // 3. Partial token match — only allowed if a meaningful token uniquely identifies this customer
   const custTokens = normalizeTokens(customer.name).filter((t) => t.length >= 3);
-  const matchedTokens = custTokens.filter((token) =>
-    new RegExp(`\\b${token}\\b`, "i").test(lower)
-  );
+  const matchedTokens = custTokens.filter((token) => {
+    const canon = phoneticCanonical(token);
+    return (
+      containsTokenUnicode(lower, token) ||
+      containsTokenUnicode(variants.translitLower, token) ||
+      (canon.length >= 3 && variants.phoneticTokens.includes(canon))
+    );
+  });
 
   if (matchedTokens.length > 0) {
     const othersWithSameToken = allCustomers.filter((other) => {
@@ -303,7 +428,7 @@ export function verifyCustomerIdentityInMessage(
  * cannot be mistaken for payment amounts.
  */
 function hasExplicitPaymentAmount(userMessage: string, amount: number): boolean {
-  const cleaned = userMessage
+  const cleaned = normalizeIndicDigits(userMessage)
     // Strip ISO & slash dates
     .replace(/\b\d{4}-\d{2}-\d{2}\b/g, " ")
     .replace(/\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/g, " ")
@@ -311,23 +436,23 @@ function hasExplicitPaymentAmount(userMessage: string, amount: number): boolean 
     .replace(/\b(?:INV|ORD|RET|PUR)-[A-Z0-9-]+\b/gi, " ")
     // Strip 7+ digit phone numbers
     .replace(/\b\d{7,}\b/g, " ")
-    // Strip quantities with units (e.g. "5 kg", "10L", "2 cartons")
+    // Strip quantities with units (e.g. "5 kg", "10L", "2 cartons", Bengali/Hindi units)
     .replace(
-      /\b\d+(?:\.\d+)?\s*(?:kg|g|gm|gms|litre|litres|liter|liters|l|ml|unit|units|pcs|pc|box|boxes|carton|cartons|pack|packs|dozen)\b/gi,
+      /(?<!\p{L})\d+(?:\.\d+)?\s*(?:kg|g|gm|gms|litre|litres|liter|liters|l|ml|unit|units|pcs|pc|box|boxes|carton|cartons|pack|packs|dozen|কেজি|কিলো|গ্রাম|লিটার|প্যাক|বস্তা|পিস|किलो|ग्राम|लीटर|पैकेट|पीस)(?!\p{L})/giu,
       " "
     )
     // Strip thousands separators inside numbers without losing comma clause boundaries
     .replace(/(?<=\d),(?=\d)/g, "");
 
-  // Split into clauses (including `,` and `and`) so owed/invoice/due amounts cannot masquerade as received payment amounts
-  const clauses = cleaned.split(/[,;.\n]+|\b(?:and|but|while|although|however)\b/i);
+  // Split into clauses (including `,`, `and`, Bengali/Hindi `।`, `আর`, `এবং`, `और`)
+  const clauses = cleaned.split(/[,;.\n।]+|\b(?:and|but|while|although|however)\b|আর|এবং|কিন্তু|और|लेकिन/i);
   const receivedAmounts: number[] = [];
 
   for (const rawClause of clauses) {
     const clause = rawClause.trim();
     if (!clause) continue;
     // Skip clauses describing dues, invoices, or refunds rather than received payments
-    if (/\b(owes|owed|due|outstanding|pending|remaining|invoice|bill|total|refund|refunded|returned)\b/i.test(clause)) {
+    if (/\b(owes|owed|due|outstanding|pending|remaining|invoice|bill|total|refund|refunded|returned)\b|বাকি|পাওনা|মোট|বকেয়া|बकाया|बाकी|कुल/i.test(clause)) {
       continue;
     }
     const afterVerb = [
@@ -347,7 +472,7 @@ function hasExplicitPaymentAmount(userMessage: string, amount: number): boolean 
       receivedAmounts.push(Number(m[1]));
     }
     const numBeforePaid = [
-      ...clause.matchAll(/(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(?:₹|rs\.?|inr)?\s*(?:cash\s+|upi\s+|card\s+|bank\s+)?(?:payment|paid|received|collected)\b/gi),
+      ...clause.matchAll(/(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d+)?)\s*(?:₹|rs\.?|inr|টাকা|रुपये|रु\.?)?\s*(?:cash\s+|upi\s+|card\s+|bank\s+|নগদ\s+|नकद\s+)?(?:payment|paid|received|collected|দিয়েছে|দিয়েছেন|দিল|দিলাম|জমা|পরিশোধ|শোধ|दिया|दिए|दी|भुगतान|जमा|चुकाया)/giu),
     ];
     for (const m of numBeforePaid) {
       receivedAmounts.push(Number(m[1]));
@@ -358,7 +483,7 @@ function hasExplicitPaymentAmount(userMessage: string, amount: number): boolean 
 }
 
 function hasExplicitNumberInMessage(userMessage: string, target: number): boolean {
-  const cleaned = userMessage
+  const cleaned = normalizeIndicDigits(userMessage)
     .replace(/\b\d{4}-\d{2}-\d{2}\b/g, " ")
     .replace(/\b(?:INV|ORD|RET|PUR)-[A-Z0-9-]+\b/gi, " ")
     .replace(/\b\d{7,}\b/g, " ")
@@ -369,9 +494,16 @@ function hasExplicitNumberInMessage(userMessage: string, target: number): boolea
 }
 
 function productMentionedInMessage(userMessage: string, productName: string): boolean {
-  const lower = userMessage.toLowerCase();
+  const variants = buildSearchableTextVariants(userMessage);
   const tokens = normalizeTokens(productName).filter((t) => t.length >= 3);
-  return tokens.some((t) => new RegExp(`\\b${t}\\b`, "i").test(lower));
+  return tokens.some((t) => {
+    const canon = phoneticCanonical(t);
+    return (
+      containsTokenUnicode(variants.lower, t) ||
+      containsTokenUnicode(variants.translitLower, t) ||
+      (canon.length >= 3 && variants.phoneticTokens.includes(canon))
+    );
+  });
 }
 
 export function validatePaymentAuthorization(params: {
@@ -478,7 +610,10 @@ export function validateOrderAuthorization(params: {
   }
 
   const hasOrderIntent =
-    /\b(order|ordered|orders|buy|bought|purchase|purchased|wants|wanted|take|took|send|book|booked|create\b.*\border|add\b.*\border|bill)\b/i.test(
+    /\b(order|ordered|orders|buy|bought|purchase|purchased|wants|wanted|take|took|send|book|booked|create\b.*\border|add\b.*\border|bill|dao|din|niche|lagbe|chai|chahiye|dena|diya|liya)\b/i.test(
+      msg
+    ) ||
+    /(?:অর্ডার|দিন|দাও|দেন|দেবেন|নিয়েছে|নিয়েছেন|নেবে|নেবেন|চাই|লাগবে|পাঠান|পাঠাও|কিনেছে|কিনল|বিল|লিখুন|হিসাব|ऑर्डर|दो|दीजिए|दें|लिया|लिए|लेंगे|चाहिए|भेजो|भेजें|खरीदा|लिखो|लिखें)/u.test(
       msg
     );
   if (!hasOrderIntent) {
@@ -537,6 +672,9 @@ export function validateOrderCorrectionAuthorization(params: {
 
   const hasCorrectionIntent =
     /\b(correct|correction|mistake|instead|change|changed|update|updated|fix|edit|wrong|only ordered|only wanted|actually|remove|removed|delete|deleted|drop|dropped)\b/i.test(
+      msg
+    ) ||
+    /(?:সঠিক|সংশোধন|ভুল|বদলান|পরিবর্তন|ঠিক করুন|বাদ দিন|কমিয়ে|বাড়িয়ে|सुधार|सही|गलती|बदलें|बदलो|हटाएं|हटाओ)/u.test(
       msg
     );
   if (!hasCorrectionIntent) {
@@ -598,7 +736,8 @@ export function validateReturnAuthorization(params: {
   }
 
   const hasReturnIntent =
-    /\b(return|returned|returning|send back|sent back|refund)\b/i.test(msg);
+    /\b(return|returned|returning|send back|sent back|refund)\b/i.test(msg) ||
+    /(?:রিটার্ন|ফেরত|ফিরিয়ে|রিস্টার্ট|रिफंड|रिटर्न|वापस|लौटाया)/u.test(msg);
   if (!hasReturnIntent) {
     return {
       ok: false,
@@ -698,7 +837,8 @@ export function validateCustomerUpdateAuthorization(params: {
   const hasUpdateIntent =
     /\b(update|change|rename|edit|set|correct|fix|save|add|modify|phone|number|mobile|address|email|gstin|business|note|notes|lives?|not\s+\w+)\b/i.test(
       msg
-    );
+    ) ||
+    /(?:আপডেট|পরিবর্তন|নাম|ফোন|নম্বর|ঠিকানা|ইমেইল|নোট|सेव|अपडेट|बदलें|फ़ोन|नंबर|पता)/u.test(msg);
   if (!hasUpdateIntent) {
     return {
       ok: false,
@@ -735,7 +875,9 @@ export function validateCancelAuthorization(params: {
     };
   }
 
-  const hasCancelIntent = /\b(cancel|cancelled|canceled|void|delete|mistake|wrong)\b/i.test(msg);
+  const hasCancelIntent =
+    /\b(cancel|cancelled|canceled|void|delete|mistake|wrong)\b/i.test(msg) ||
+    /(?:বাতিল|ক্যানসেল|মুছে|रद्द|कैंसल)/u.test(msg);
   if (!hasCancelIntent) {
     return {
       ok: false,
@@ -796,7 +938,9 @@ export function validateOrderAddItemAuthorization(params: {
     };
   }
 
-  const hasAddIntent = /\b(add|include|also|more|extra|plus|put|append)\b/i.test(msg);
+  const hasAddIntent =
+    /\b(add|include|also|more|extra|plus|put|append)\b/i.test(msg) ||
+    /(?:যোগ|আরও|সাথে|এবং|দিয়ে|जोड़ें|जोड़ो|और|साथ में)/u.test(msg);
   if (!hasAddIntent) {
     return {
       ok: false,
@@ -861,7 +1005,8 @@ export function validatePaymentCorrectionAuthorization(params: {
   const hasIntent =
     /\b(correct|correction|mistake|instead|change|changed|update|updated|fix|edit|wrong|reverse|reversal|actually)\b/i.test(
       msg
-    );
+    ) ||
+    /(?:সঠিক|সংশোধন|ভুল|বদলান|ঠিক করুন|আসলে|सुधार|सही|गलती|बदलें|असल में)/u.test(msg);
   if (!hasIntent) {
     return {
       ok: false,

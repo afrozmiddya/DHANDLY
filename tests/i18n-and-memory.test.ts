@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { getTranslation, TRANSLATIONS, type SupportedLanguage } from "@/lib/i18n/translations";
 import { formatCurrency, formatDate, formatNumber } from "@/lib/i18n/format";
 import { filterScopedMemories, retrieveScopedMemory } from "@/lib/geniffy/memory";
+import { validateOrderAuthorization, validatePaymentAuthorization } from "@/lib/ai/authorization";
 
 describe("Phase 2: Local Language Support (en, bn, hi)", () => {
   const langs: SupportedLanguage[] = ["en", "bn", "hi"];
@@ -124,5 +125,36 @@ describe("Phase 3: Customer Memory Hardening (Mocked)", () => {
       mockFactory
     );
     expect(recallShopB.briefingText).toBe("");
+  });
+
+  it("authorizes Bengali and Hindi orders and payments with Indic digits and transliterated names", () => {
+    const customers = [
+      { id: "c-afroz", name: "Afroz", phone: "9876543210" },
+      { id: "c-rahul", name: "Rahul", phone: "9000000001" },
+    ];
+
+    const bnOrder = validateOrderAuthorization({
+      userMessage: "আফরোজ: আমাকে ১ কেজি আটা দিন, আর এটি গত সপ্তাহের দ্বিতীয় অর্ডার।",
+      customer: customers[0],
+      allCustomers: customers,
+      items: [{ productName: "Whole Wheat Atta", quantity: 1 }],
+    });
+    expect(bnOrder).toEqual({ ok: true });
+
+    const hiOrder = validateOrderAuthorization({
+      userMessage: "राहुल को २ किलो चावल दो",
+      customer: customers[1],
+      allCustomers: customers,
+      items: [{ productName: "Basmati Rice", quantity: 2 }],
+    });
+    expect(hiOrder).toEqual({ ok: true });
+
+    const bnPay = validatePaymentAuthorization({
+      userMessage: "আফরোজ ৫০০ টাকা নগদ দিয়েছে",
+      customer: customers[0],
+      allCustomers: customers,
+      amount: 500,
+    });
+    expect(bnPay).toEqual({ ok: true });
   });
 });
