@@ -1469,9 +1469,10 @@ export async function execInvoicePdfLink(
   const args = z
     .object({ invoiceNumberOrCustomer: z.string().optional().default("") })
     .parse(rawArgs ?? {});
-  const [invoicesRaw, orders] = await Promise.all([
+  const [invoicesRaw, orders, customers] = await Promise.all([
     listInvoices(ctx.shop.id),
     listOrders(ctx.shop.id),
+    listCustomers(ctx.shop.id),
   ]);
   const invoices = [...invoicesRaw].sort(
     (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
@@ -1552,6 +1553,7 @@ export async function execInvoicePdfLink(
         : "No invoice found yet for this shop.",
     };
   }
+  const customer = customers.find((c) => c.id === match!.customer_id);
   return {
     tool: "invoice.pdf",
     status: "success",
@@ -1560,9 +1562,12 @@ export async function execInvoicePdfLink(
       invoiceId: match.id,
       invoiceNumber: match.invoice_number,
       orderId: match.order_id,
-      customerName: match.customer_name || "Customer",
+      customerId: match.customer_id,
+      customerName: match.customer_name || customer?.name || "Customer",
+      customerPhone: customer?.phone || "",
       totalAmount: match.total_amount,
       status: match.status,
+      shopName: ctx.shop.name,
       pdfUrl: `/api/invoices/${match.id}/pdf`,
     },
   };

@@ -8,7 +8,7 @@ export const runtime = "nodejs";
 export const maxDuration = 30;
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
   try {
@@ -17,12 +17,13 @@ export async function GET(
     const detail = await getInvoiceDetail(ctx.shop.id, id);
     const pdfBytes = await generateInvoicePdfBytes(detail);
     const safeFilename = detail.invoice.invoice_number.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const isInline = req.nextUrl.searchParams.get("inline") === "1";
 
     return new NextResponse(Buffer.from(pdfBytes), {
       status: 200,
       headers: {
         "Content-Type": "application/pdf",
-        "Content-Disposition": `attachment; filename="${safeFilename}.pdf"`,
+        "Content-Disposition": `${isInline ? "inline" : "attachment"}; filename="${safeFilename}.pdf"`,
         "Cache-Control": "no-store",
       },
     });

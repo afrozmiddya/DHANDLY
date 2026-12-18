@@ -219,9 +219,9 @@ function DhandlyWorkspaceInner() {
           <div>
             <div className="font-medium text-slate-700 truncate">{shop.name}</div>
             <div>
-              Mode:{" "}
+              {t.dashboard.modeLabel}:{" "}
               <span className={mode === "supabase" ? "text-emerald-700 font-medium" : "text-amber-700 font-medium"}>
-                {mode === "supabase" ? "Supabase Live" : "Local Synthetic Demo"}
+                {mode === "supabase" ? t.dashboard.modeSupabase : t.dashboard.modeDemo}
               </span>
             </div>
           </div>
@@ -308,7 +308,7 @@ function DhandlyWorkspaceInner() {
               <Store className="h-4 w-4 text-teal-700" />
               <span className="font-semibold text-slate-900">{shop.name}</span>
               <span className="hidden sm:inline text-slate-400">|</span>
-              <span className="hidden sm:inline text-slate-500">Tell it what happened. It handles the business.</span>
+              <span className="hidden sm:inline text-slate-500">{t.dashboard.tagline}</span>
             </div>
           </div>
 
@@ -320,7 +320,7 @@ function DhandlyWorkspaceInner() {
                   : "bg-amber-50 text-amber-700 border border-amber-200"
               }`}
             >
-              Geniffy: {integrations.geniffyConfigured ? "Active" : "No Key"}
+              Geniffy: {integrations.geniffyConfigured ? t.dashboard.active : t.dashboard.noKey}
             </span>
             <span
               className={`hidden sm:inline-block rounded-full px-2.5 py-0.5 font-medium ${
@@ -329,7 +329,7 @@ function DhandlyWorkspaceInner() {
                   : "bg-amber-50 text-amber-700 border border-amber-200"
               }`}
             >
-              AI: {integrations.aiConfigured ? integrations.aiProvider : "No Key"}
+              AI: {integrations.aiConfigured ? integrations.aiProvider : t.dashboard.noKey}
             </span>
           </div>
         </header>
@@ -348,36 +348,36 @@ function DhandlyWorkspaceInner() {
               {/* KPI Strip */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
                 <div className="rounded-xl border border-slate-200 bg-white p-4">
-                  <div className="text-xs text-slate-500">Today&apos;s Sales</div>
+                  <div className="text-xs text-slate-500">{t.dashboard.todaysSales}</div>
                   <div className="mt-1 text-xl font-bold tabular-nums text-slate-900">
                     {formatInr(summary.kpis.todaysSales)}
                   </div>
                   <div className="text-[11px] text-slate-400 mt-0.5">
-                    {summary.kpis.todaysOrderCount} order(s) today
+                    {summary.kpis.todaysOrderCount} {t.dashboard.ordersTodaySuffix}
                   </div>
                 </div>
                 <div className="rounded-xl border border-slate-200 bg-white p-4">
-                  <div className="text-xs text-slate-500">Outstanding Dues</div>
+                  <div className="text-xs text-slate-500">{t.dashboard.totalOutstanding}</div>
                   <div className="mt-1 text-xl font-bold tabular-nums text-amber-700">
                     {formatInr(summary.kpis.totalOutstanding)}
                   </div>
                   <div className="text-[11px] text-slate-400 mt-0.5">
-                    {summary.kpis.customersWithDuesCount} customer(s) pending
+                    {summary.kpis.customersWithDuesCount} {t.dashboard.customersPendingSuffix}
                   </div>
                 </div>
                 <div className="rounded-xl border border-slate-200 bg-white p-4">
-                  <div className="text-xs text-slate-500">Today&apos;s Deliveries</div>
+                  <div className="text-xs text-slate-500">{t.dashboard.pendingDeliveries}</div>
                   <div className="mt-1 text-xl font-bold tabular-nums text-slate-900">
                     {summary.kpis.pendingDeliveriesCount}
                   </div>
-                  <div className="text-[11px] text-slate-400 mt-0.5">Scheduled dispatches</div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">{t.dashboard.scheduledDispatches}</div>
                 </div>
                 <div className="rounded-xl border border-slate-200 bg-white p-4">
-                  <div className="text-xs text-slate-500">Low-Stock Alerts</div>
+                  <div className="text-xs text-slate-500">{t.dashboard.lowStock}</div>
                   <div className="mt-1 text-xl font-bold tabular-nums text-red-700">
                     {summary.kpis.lowStockCount}
                   </div>
-                  <div className="text-[11px] text-slate-400 mt-0.5">Needs restocking</div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">{t.dashboard.needsRestocking}</div>
                 </div>
               </div>
 
@@ -391,17 +391,17 @@ function DhandlyWorkspaceInner() {
                   {/* Pending Collections */}
                   <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
                     <div className="flex items-center justify-between">
-                      <h3 className="text-sm font-semibold text-slate-900">Payments to Collect</h3>
+                      <h3 className="text-sm font-semibold text-slate-900">{t.dashboard.paymentsToCollect}</h3>
                       <button
                         type="button"
                         onClick={() => setSection("daily")}
                         className="text-[11px] font-medium text-teal-700 hover:underline"
                       >
-                        View all
+                        {t.dashboard.viewAll}
                       </button>
                     </div>
                     {summary.todaysCollections.length === 0 ? (
-                      <p className="text-xs text-slate-400">No pending collections.</p>
+                      <p className="text-xs text-slate-400">{t.dashboard.noPendingCollections}</p>
                     ) : (
                       <div className="space-y-2">
                         {summary.todaysCollections.slice(0, 4).map((c) => (
@@ -423,10 +423,10 @@ function DhandlyWorkspaceInner() {
                   <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5">
                     <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
                       <AlertTriangle className="h-4 w-4 text-amber-600" />
-                      Low-Stock Alerts
+                      {t.dashboard.lowStockAlerts}
                     </h3>
                     {summary.lowStockProducts.length === 0 ? (
-                      <p className="text-xs text-slate-400">All products well stocked.</p>
+                      <p className="text-xs text-slate-400">{t.dashboard.allWellStocked}</p>
                     ) : (
                       summary.lowStockProducts.map((p) => (
                         <div key={p.id} className="flex items-center justify-between text-xs py-1">
@@ -441,7 +441,7 @@ function DhandlyWorkspaceInner() {
 
                   {/* Recent Activity */}
                   <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5">
-                    <h3 className="text-sm font-semibold text-slate-900">Recent Activity</h3>
+                    <h3 className="text-sm font-semibold text-slate-900">{t.dashboard.recentActivity}</h3>
                     <div className="space-y-2 max-h-48 overflow-y-auto">
                       {summary.recentActivity.slice(0, 6).map((a) => (
                         <div key={a.id} className="text-xs border-l-2 border-teal-600 pl-2.5 py-0.5">

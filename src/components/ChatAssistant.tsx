@@ -10,6 +10,7 @@ import {
   ExternalLink,
   FileText,
   Loader2,
+  MessageCircle,
   Send,
   Sparkles,
   User,
@@ -55,6 +56,13 @@ export function ChatAssistant({
   const [loading, setLoading] = useState(false);
   const [confirmingToken, setConfirmingToken] = useState<string | null>(null);
   const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
+  const [previewBlobUrls, setPreviewBlobUrls] = useState<Record<string, string>>({});
+  const [previewLoadingUrl, setPreviewLoadingUrl] = useState<string | null>(null);
+  const [previewErrorUrl, setPreviewErrorUrl] = useState<string | null>(null);
+  const [whatsappPhones, setWhatsappPhones] = useState<Record<string, string>>({});
+  const [whatsappInputOpen, setWhatsappInputOpen] = useState<Record<string, boolean>>({});
+  const [whatsappDrafts, setWhatsappDrafts] = useState<Record<string, string>>({});
+  const [whatsappSavingKey, setWhatsappSavingKey] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   function hydrateMessages(
@@ -274,6 +282,110 @@ export function ChatAssistant({
     }
   }
 
+  async function togglePdfPreview(pdfUrl: string) {
+    if (previewPdfUrl === pdfUrl) {
+      setPreviewPdfUrl(null);
+      return;
+    }
+    setPreviewPdfUrl(pdfUrl);
+    if (previewBlobUrls[pdfUrl]) return;
+
+    setPreviewLoadingUrl(pdfUrl);
+    setPreviewErrorUrl(null);
+    try {
+      const res = await fetch(`${pdfUrl}?inline=1`, { cache: "no-store" });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error((errBody as { error?: string }).error || `Failed to load PDF (${res.status})`);
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      setPreviewBlobUrls((prev) => ({ ...prev, [pdfUrl]: blobUrl }));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to load PDF preview";
+      setPreviewErrorUrl(pdfUrl);
+      onNotify(message, "error");
+    } finally {
+      setPreviewLoadingUrl(null);
+    }
+  }
+
+  function normalizeWhatsAppPhone(raw: string): string | null {
+    const digits = raw.replace(/\D/g, "");
+    if (digits.length < 10) return null;
+    if (digits.length === 10) return `91${digits}`;
+    return digits;
+  }
+
+  function openWhatsAppInvoice(params: {
+    phone: string;
+    invoiceNum: string;
+    customerName: string;
+    totalAmount?: number | string;
+    shopName?: string;
+    pdfUrl: string;
+  }) {
+    const normalized = normalizeWhatsAppPhone(params.phone);
+    if (!normalized) {
+      onNotify("Enter a valid 10+ digit WhatsApp number.", "error");
+      return false;
+    }
+    const origin = typeof window !== "undefined" ? window.location.origin : "";
+    const fullUrl = `${origin}${params.pdfUrl}?inline=1`;
+    const amountPart = params.totalAmount !== undefined ? ` for ₹${params.totalAmount}` : "";
+    const shopPart = params.shopName ? ` from ${params.shopName}` : "";
+    const text = `Hello ${params.customerName}, here is your invoice ${params.invoiceNum}${amountPart}${shopPart}: ${fullUrl}`;
+    window.open(`https://wa.me/${normalized}?text=${encodeURIComponent(text)}`, "_blank", "noopener,noreferrer");
+    return true;
+  }
+
+  async function handleSaveAndSendWhatsApp(params: {
+    key: string;
+    customerId?: string;
+    invoiceNum: string;
+    customerName: string;
+    totalAmount?: number | string;
+    shopName?: string;
+    pdfUrl: string;
+  }) {
+    const draft = (whatsappDrafts[params.key] || "").trim();
+    const normalized = normalizeWhatsAppPhone(draft);
+    if (!normalized) {
+      onNotify("Please enter a valid 10+ digit WhatsApp number.", "error");
+      return;
+    }
+    setWhatsappSavingKey(params.key);
+    try {
+      if (params.customerId) {
+        const res = await fetch(`/api/customers/${params.customerId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ phone: draft }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error((data as { error?: string }).error || "Failed to save WhatsApp number");
+        }
+        onDataChanged();
+      }
+      setWhatsappPhones((prev) => ({ ...prev, [params.key]: draft }));
+      setWhatsappInputOpen((prev) => ({ ...prev, [params.key]: false }));
+      openWhatsAppInvoice({
+        phone: draft,
+        invoiceNum: params.invoiceNum,
+        customerName: params.customerName,
+        totalAmount: params.totalAmount,
+        shopName: params.shopName,
+        pdfUrl: params.pdfUrl,
+      });
+      onNotify(`WhatsApp opened for ${params.customerName}.`, "success");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to save WhatsApp number", "error");
+    } finally {
+      setWhatsappSavingKey(null);
+    }
+  }
+
   return (
     <div className="flex flex-col rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden h-[560px]">
       {/* Header */}
@@ -283,9 +395,9 @@ export function ChatAssistant({
             <Sparkles className="h-4 w-4" />
           </div>
           <div>
-            <h2 className="text-sm font-semibold text-slate-900">DHANDLY AI Business Assistant</h2>
+            <h2 className="text-sm font-semibold text-slate-900">{t.assistant.title}</h2>
             <p className="text-xs text-slate-500">
-              Tell it what happened. It executes orders, invoices, khata &amp; stock.
+              {t.assistant.subtitle}
             </p>
           </div>
         </div>
@@ -300,7 +412,7 @@ export function ChatAssistant({
               }}
               className="max-w-[160px] rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-600 focus:border-teal-600 focus:outline-none"
             >
-              {!conversationId && <option value="">New Session</option>}
+              {!conversationId && <option value="">{t.assistant.newSession}</option>}
               {conversations.map((c, idx) => (
                 <option key={c.id} value={c.id}>
                   {c.title || "Session"} #{conversations.length - idx}
@@ -316,7 +428,7 @@ export function ChatAssistant({
             }}
             className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
           >
-            New Session
+            {t.assistant.newSession}
           </button>
         </div>
       </div>
@@ -329,11 +441,10 @@ export function ChatAssistant({
               <Bot className="h-5 w-5" />
             </div>
             <p className="text-sm font-medium text-slate-800">
-              Ready to run your shop through conversation
+              {t.assistant.emptyTitle}
             </p>
             <p className="text-xs text-slate-500 mt-1 max-w-md">
-              Try recording an order, logging a payment, checking pending dues, or repeating a
-              customer&apos;s last order.
+              {t.assistant.emptyDesc}
             </p>
             <div className="mt-4 flex flex-wrap justify-center gap-2 max-w-xl">
               {QUICK_PROMPTS.map((prompt) => (
@@ -445,52 +556,157 @@ export function ChatAssistant({
                           </div>
                         </div>
 
-                        {pdfUrl && (
-                          <div className="rounded-lg border border-teal-200 bg-white p-2.5 space-y-2">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex items-center gap-1.5 text-xs font-medium text-slate-800">
-                                <FileText className="h-4 w-4 text-teal-700" />
-                                <span>{invoiceNum} PDF</span>
+                        {pdfUrl && (() => {
+                          const actData = (act.data || {}) as {
+                            invoiceId?: string;
+                            invoiceNumber?: string;
+                            customerId?: string;
+                            customerName?: string;
+                            customerPhone?: string;
+                            totalAmount?: number;
+                            shopName?: string;
+                          };
+                          const cardKey = actData.invoiceId || pdfUrl;
+                          const effectivePhone =
+                            whatsappPhones[cardKey] ?? actData.customerPhone ?? "";
+                          const hasValidPhone = Boolean(normalizeWhatsAppPhone(effectivePhone));
+                          const showPhoneInput = Boolean(whatsappInputOpen[cardKey]);
+
+                          return (
+                            <div className="rounded-lg border border-teal-200 bg-white p-2.5 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 text-xs font-medium text-slate-800">
+                                  <FileText className="h-4 w-4 text-teal-700" />
+                                  <span>{invoiceNum} PDF</span>
+                                  {hasValidPhone && (
+                                    <span className="text-[11px] font-normal text-slate-500">
+                                      ({effectivePhone})
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => togglePdfPreview(pdfUrl)}
+                                    className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                                  >
+                                    <FileText className="h-3.5 w-3.5" />
+                                    {previewPdfUrl === pdfUrl ? t.assistant.hidePreview : t.assistant.previewPdf}
+                                  </button>
+                                  <a
+                                    href={`${pdfUrl}?inline=1`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 rounded-md border border-teal-600 bg-white px-2.5 py-1 text-xs font-medium text-teal-700 hover:bg-teal-50"
+                                  >
+                                    <ExternalLink className="h-3.5 w-3.5" />
+                                    {t.assistant.openPdf}
+                                  </a>
+                                  <a
+                                    href={pdfUrl}
+                                    download={`${invoiceNum}.pdf`}
+                                    className="inline-flex items-center gap-1 rounded-md bg-teal-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-teal-800"
+                                  >
+                                    <Download className="h-3.5 w-3.5" />
+                                    {t.assistant.downloadPdf}
+                                  </a>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (hasValidPhone && !showPhoneInput) {
+                                        openWhatsAppInvoice({
+                                          phone: effectivePhone,
+                                          invoiceNum,
+                                          customerName: actData.customerName || "Customer",
+                                          totalAmount: actData.totalAmount,
+                                          shopName: actData.shopName,
+                                          pdfUrl,
+                                        });
+                                      } else {
+                                        setWhatsappDrafts((prev) => ({
+                                          ...prev,
+                                          [cardKey]: prev[cardKey] ?? effectivePhone,
+                                        }));
+                                        setWhatsappInputOpen((prev) => ({
+                                          ...prev,
+                                          [cardKey]: !prev[cardKey],
+                                        }));
+                                      }
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-700"
+                                  >
+                                    <MessageCircle className="h-3.5 w-3.5" />
+                                    {t.assistant.sendWhatsapp}
+                                  </button>
+                                </div>
                               </div>
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setPreviewPdfUrl((cur) => (cur === pdfUrl ? null : pdfUrl))
-                                  }
-                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+
+                              {showPhoneInput && (
+                                <form
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    handleSaveAndSendWhatsApp({
+                                      key: cardKey,
+                                      customerId: actData.customerId,
+                                      invoiceNum,
+                                      customerName: actData.customerName || "Customer",
+                                      totalAmount: actData.totalAmount,
+                                      shopName: actData.shopName,
+                                      pdfUrl,
+                                    });
+                                  }}
+                                  className="flex flex-wrap items-center gap-2 rounded-md border border-emerald-200 bg-emerald-50/50 p-2"
                                 >
-                                  <FileText className="h-3.5 w-3.5" />
-                                  {previewPdfUrl === pdfUrl ? "Hide Preview" : "Preview PDF"}
-                                </button>
-                                <a
-                                  href={pdfUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 rounded-md border border-teal-600 bg-white px-2.5 py-1 text-xs font-medium text-teal-700 hover:bg-teal-50"
-                                >
-                                  <ExternalLink className="h-3.5 w-3.5" />
-                                  Open PDF
-                                </a>
-                                <a
-                                  href={pdfUrl}
-                                  download={`${invoiceNum}.pdf`}
-                                  className="inline-flex items-center gap-1 rounded-md bg-teal-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-teal-800"
-                                >
-                                  <Download className="h-3.5 w-3.5" />
-                                  Download PDF
-                                </a>
-                              </div>
+                                  <input
+                                    type="tel"
+                                    value={whatsappDrafts[cardKey] ?? ""}
+                                    onChange={(e) =>
+                                      setWhatsappDrafts((prev) => ({
+                                        ...prev,
+                                        [cardKey]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder={t.assistant.whatsappPlaceholder}
+                                    className="flex-1 min-w-[180px] rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-800 focus:border-emerald-600 focus:outline-none"
+                                  />
+                                  <button
+                                    type="submit"
+                                    disabled={whatsappSavingKey === cardKey}
+                                    className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                                  >
+                                    {whatsappSavingKey === cardKey ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    ) : (
+                                      <MessageCircle className="h-3.5 w-3.5" />
+                                    )}
+                                    {t.assistant.saveAndSend}
+                                  </button>
+                                </form>
+                              )}
+
+                              {previewPdfUrl === pdfUrl && (
+                                <div className="rounded border border-slate-200 bg-slate-100 overflow-hidden">
+                                  {previewLoadingUrl === pdfUrl ? (
+                                    <div className="flex h-48 items-center justify-center gap-2 text-xs text-slate-500">
+                                      <Loader2 className="h-4 w-4 animate-spin" />
+                                      {t.assistant.loadingPreview}
+                                    </div>
+                                  ) : previewErrorUrl === pdfUrl ? (
+                                    <div className="flex h-32 items-center justify-center px-3 text-xs text-red-600">
+                                      {t.assistant.previewError}
+                                    </div>
+                                  ) : previewBlobUrls[pdfUrl] ? (
+                                    <iframe
+                                      src={previewBlobUrls[pdfUrl]}
+                                      title={`${invoiceNum} PDF Preview`}
+                                      className="h-96 w-full bg-white"
+                                    />
+                                  ) : null}
+                                </div>
+                              )}
                             </div>
-                            {previewPdfUrl === pdfUrl && (
-                              <iframe
-                                src={pdfUrl}
-                                title={`${invoiceNum} PDF Preview`}
-                                className="h-96 w-full rounded border border-slate-200 bg-slate-100"
-                              />
-                            )}
-                          </div>
-                        )}
+                          );
+                        })()}
                       </div>
                     );
                   })}
@@ -511,7 +727,7 @@ export function ChatAssistant({
                     ) : (
                       <CheckCircle2 className="h-3.5 w-3.5" />
                     )}
-                    Confirm Action
+                    {t.assistant.confirmAction}
                   </button>
                   <button
                     type="button"
@@ -554,7 +770,7 @@ export function ChatAssistant({
           type="text"
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder='e.g. "Rahul ordered 5 kg rice and 2 kg sugar. He paid ₹500."'
+          placeholder={t.assistant.placeholder}
           className="flex-1 rounded-lg border border-slate-300 px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none"
         />
         <button
@@ -563,7 +779,7 @@ export function ChatAssistant({
           className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800 disabled:opacity-50"
         >
           <Send className="h-4 w-4" />
-          Send
+          {t.assistant.send}
         </button>
       </form>
     </div>
