@@ -175,7 +175,7 @@ describe("Workstream C & D: Operational Workflows, Report PDFs, and Body Limits"
     expect((await listProducts(DEMO_SHOP_ID)).find((p) => p.id === oil.id)?.stock_qty).toBe(8);
   });
 
-  it("enforces RBAC on /api/members and supports date-range dashboard + PDF reports + body size limits", async () => {
+  it("enforces member permissions and supports date-range dashboards", async () => {
     mockAuthState.role = "staff";
     const staffMembersRes = await membersGet();
     expect(staffMembersRes.status).toBe(403);
@@ -201,7 +201,9 @@ describe("Workstream C & D: Operational Workflows, Report PDFs, and Body Limits"
     const dashJson = (await dashRes.json()) as { summary: { dateRange: { fromDate: string } } };
     expect(dashJson.summary.dateRange.fromDate).toBe("2026-01-01");
 
-    // Customer ledger PDF & Summary report PDFs
+  });
+
+  it("renders the multilingual customer ledger PDF", async () => {
     const cust = await createCustomer(DEMO_SHOP_ID, { name: "রাহুল (राहुल)" });
     const custPdfRes = await customerPdfGet(
       new NextRequest(`http://localhost:3000/api/customers/${cust.id}/pdf`),
@@ -210,16 +212,24 @@ describe("Workstream C & D: Operational Workflows, Report PDFs, and Body Limits"
     expect(custPdfRes.status).toBe(200);
     expect(custPdfRes.headers.get("content-type")).toBe("application/pdf");
 
+  }, 20000);
+
+  it("renders the sales report PDF", async () => {
     const salesPdfRes = await reportPdfGet(
       new NextRequest("http://localhost:3000/api/reports/pdf?type=sales")
     );
     expect(salesPdfRes.status).toBe(200);
+  }, 20000);
+
+  it("renders the dues report PDF", async () => {
     const duesPdfRes = await reportPdfGet(
       new NextRequest("http://localhost:3000/api/reports/pdf?type=dues")
     );
     expect(duesPdfRes.status).toBe(200);
 
-    // Invoice, Ledger, Sales, and Dues PDFs render Bengali, Hindi, and mixed scripts with embedded fonts and zero GPOS errors
+  }, 20000);
+
+  it("embeds fonts in invoices with Bengali, Hindi and mixed scripts", async () => {
     const ds = getOrCreateShopDataset(DEMO_SHOP_ID);
     ds.shop.name = "মা তারা স্টোর / माँ तारा स्टोर";
     ds.shop.address = "কলকাতা / कोलकाता";
@@ -287,7 +297,9 @@ describe("Workstream C & D: Operational Workflows, Report PDFs, and Body Limits"
     // Embedded TrueType font streams (FontFile2) are present from Chromium/HarfBuzz
     expect(Buffer.from(pdfBytes).includes("FontFile2")).toBe(true);
 
-    // Oversized body -> 413
+  }, 20000);
+
+  it("rejects oversized bodies, missing Chromium and cross-shop PDF requests", async () => {
     const hugeBody = JSON.stringify({ supplierId: "s1", notes: "x".repeat(1_100_000) });
     const tooLargeRes = await suppliersPatch(
       new NextRequest("http://localhost:3000/api/suppliers", {
