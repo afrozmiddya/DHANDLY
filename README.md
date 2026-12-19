@@ -1,134 +1,189 @@
-# DHANDLY
+<p align="center">
+  <img src="https://www.buildathon.studio1hq.com/brand-kit/readme-banner.jpg" alt="Buildathon 2026 by Studio1" width="100%" />
+</p>
 
-**Tell it what happened. It handles the business.**
+<h1 align="center">DHANDLY</h1>
 
-DHANDLY is an AI-powered, chat-first Business Operating System and Digital Khata built for neighbourhood retailers, wholesalers, and distributors (**Buildathon 2026 — Problem Statement 02: Digital Khata for Neighbourhood Retail**).
+<p align="center">AI-powered Digital Khata and Business Operating System for neighbourhood retailers, wholesalers, and distributors.</p>
 
-- **Live Application:** https://dhandly.vercel.app/
-- **GitHub Repository:** https://github.com/afrozmiddya/DHANDLY.git
-- **Presentation Deck:** [docs/slides.pdf](docs/slides.pdf)
-- **Architecture Diagram:** [docs/architecture.png](docs/architecture.png)
-- **Demo Recording Package:** [docs/DEMO_RECORDING_PACKAGE.md](docs/DEMO_RECORDING_PACKAGE.md)
+<p align="center"><strong>Tell it what happened. It handles the business.</strong></p>
 
----
+<p align="center">
+  <img src="https://img.shields.io/badge/Buildathon-2026-2f8cff?style=flat-square" alt="Buildathon 2026" />
+  <img src="https://img.shields.io/badge/Problem%20statement-PS--02-f26a1b?style=flat-square" alt="Problem statement PS-02" />
+  <img src="https://img.shields.io/badge/Memory-Geniffy-17b26a?style=flat-square" alt="Built with Geniffy" />
+</p>
 
-## 1. Product Overview
-
-Instead of navigating endless ERP forms, shop owners operate their daily business through natural-language chat:
-
-- *"Rahul ordered 5 kg rice and 2 kg sugar. He paid ₹500."*
-- *"Rahul wants the same order as last time, plus 2 kg atta."*
-- *"Show all customers with pending payments."*
-- *"Show today's deliveries and collections."*
-
-**Core Principle:** Chat is the primary control centre. Structured modules (Customers, Products, Orders, Invoices, Digital Khata, Inventory, Expenses, Daily Ops, Reports, Settings) provide full visibility, filtering, and control over the underlying PostgreSQL records.
-
----
-
-## 2. Architecture & Data Integrity
-
-- **PostgreSQL (Supabase) is the authoritative ledger.** All prices, stock levels, invoices, payments, and customer outstanding balances are computed from PostgreSQL (`customer_balances_v` view and transactional `create_order_tx` RPC), never from LLM output or memory alone.
-- **Geniffy is the persistent contextual memory layer.** Geniffy remembers customer order history, preferences, and payment context across separate sessions, and updates/corrects memories when payments arrive.
-- **Controlled AI Action Engine:** The LLM never executes arbitrary SQL. Every business operation runs through Zod-validated server-side tools (`customer.search`, `customer.create`, `product.search`, `product.create`, `product.update`, `order.create`, `order.repeat`, `payment.record`, `expense.create`, `inventory.get`, `report.dues`, `report.sales`, `report.daily_deliveries`, `report.daily_collections`, `reminder.draft`) with idempotency keys and audit logging (`activity_logs`).
-- **Multi-Tenant Shop Isolation:** Every tenant-owned table includes `shop_id` with Supabase Row Level Security (`public.is_shop_member(shop_id)`) and server-side `requireShopContext()` enforcement.
+<p align="center">
+  <a href="#demo">Demo</a> ·
+  <a href="#the-problem">Problem</a> ·
+  <a href="#how-geniffy-is-used">Geniffy</a> ·
+  <a href="#run-it-locally">Run it</a> ·
+  <a href="#team">Team</a>
+</p>
 
 ---
 
-## 3. Geniffy Integration & Memory Isolation
+## Demo
 
-1. **One Memory Space per Shop:** Each shop has a dedicated Geniffy space (`shop_<shop_id>`).
-2. **Customer-Level Scoping:**
-   - Every customer memory written via `space.memories.add(...)` carries `labels: { project: "customer_<customerId>", shop_id, customer_id, entity_type }` and a `[customer:<customerId>]` tag.
-   - Before drafting repeat orders or answering customer-specific queries, `retrieveScopedMemory()` calls `space.briefing({ project: "customer_<customerId>", cue })` and applies `filterScopedMemories()` on the server so another customer's memories are never injected into the prompt.
-3. **Memory Correction:** When payments are recorded, `correctCustomerPaymentMemory()` locates outdated balance/payment memories via `space.memories.list()` and calls `space.memories.correct(memoryId, updatedStatement)` so stale dues do not persist.
+| | |
+| --- | --- |
+| Video (3 minutes) | [Watch the DHANDLY demo](https://drive.google.com/file/d/1NBEEhfQcQmL_y5DmHxlrT1WGc4WOMa3e/view?usp=sharing) |
+| Live app | [dhandly.vercel.app](https://dhandly.vercel.app/) |
+| Slides (PDF) | [Presentation deck](docs/slides.pdf) |
+| Problem statement | PS-02 · Digital Khata for Neighbourhood Retail ([all statements](https://www.buildathon.studio1hq.com/problem-statements)) |
 
----
+## The problem
 
-## 4. Technology Stack
+Neighbourhood shopkeepers frequently manage orders, stock, customer credit and collections using paper khatas, scattered messages and manual calculations. This makes it difficult to track outstanding dues accurately, remember repeat orders and keep business records in sync.
 
-- **Framework:** Next.js 15 App Router, React 19, TypeScript
-- **Styling:** Tailwind CSS v4
-- **Database & Auth:** Supabase PostgreSQL, Supabase Auth, Row Level Security
-- **Persistent Memory:** Official `geniffy` TypeScript SDK (`geniffy`)
-- **AI Layer:** Vercel AI SDK (`ai`) with `@ai-sdk/google` (Gemini) / `@ai-sdk/openai` + Zod validation
-- **Testing:** Vitest
+## What we built
 
----
+DHANDLY turns natural-language business instructions into controlled, structured operations while keeping PostgreSQL as the authoritative financial ledger.
 
-## 5. Database Structure
+- **Conversational Digital Khata:** Create orders and invoices, record payments, check dues, and draft reminders through an AI assistant in English, Bengali or Hindi.
+- **Persistent customer context:** Retrieve customer-specific Geniffy memories across conversations to help reconstruct repeat orders and update remembered payment context.
+- **Business workspace:** Manage customers, products, stock, purchases, expenses, deliveries, collections and reports from a structured dashboard, with role-based access and server-validated transactions.
 
-Defined in [0001_dhandly_schema.sql](supabase/migrations/0001_dhandly_schema.sql) and seeded with synthetic demo data in [seed.sql](supabase/seed.sql):
+## How Geniffy is used
 
-- `shops`, `shop_members`, `business_settings`
-- `customers`, `categories`, `products`
-- `orders`, `order_items`, `invoices`, `invoice_items`, `payments`
-- `stock_movements` (immutable inventory ledger), `expenses`, `reminders`
-- `conversations`, `chat_messages`, `activity_logs`, `idempotency_keys`, `geniffy_memory_refs`
-- `customer_balances_v` (authoritative outstanding balance view)
-- `create_order_tx` (atomic PostgreSQL RPC for order + invoice + stock deduction + payment)
+Geniffy is part of the core order and payment workflow, not a separate chatbot feature. PostgreSQL remains the source of truth for prices, stock, purchase history, balances and payment records.
 
----
+| Step | What happens | Code |
+| --- | --- | --- |
+| Save | After a successful order, customer-scoped context is saved using `space.memories.add()`. | [Memory engine](src/lib/geniffy/memory.ts) · [Business tools](src/lib/ai/tools.ts) |
+| Return | A customer asks for a repeat order in a new conversation, without needing to re-enter the previous order details. | [Chat API](src/app/api/chat/route.ts) · [AI engine](src/lib/ai/engine.ts) |
+| Retrieve | `retrieveScopedMemory()` calls `space.briefing()` with the customer project label and filters the result before passing context to the AI. | [Scoped retrieval](src/lib/geniffy/memory.ts) |
+| Continue | The assistant uses the context and current database records to prepare a repeat-order draft for confirmation. After a payment, `correctCustomerPaymentMemory()` updates stale payment context via `space.memories.correct()` when matching memories exist. | [Order and payment tools](src/lib/ai/tools.ts) · [Memory correction](src/lib/geniffy/memory.ts) |
 
-## 6. Local Setup
+- **Spaces:** One Geniffy space per shop, with customer-level project labels, tags and server-side filtering to separate customer contexts.
+- **Data:** Use synthetic or consented demo data only. The database is authoritative; memories must never determine the ledger balance or stock quantity.
+- **Privacy limitation:** A dedicated end-user "Forget me" workflow has not been verified and is not claimed as complete.
 
-1. Install dependencies:
-   ```bash
-   npm install
-   ```
-2. Copy `.env.example` to `.env.local` and configure:
-   - `NEXT_PUBLIC_SUPABASE_URL`
-   - `NEXT_PUBLIC_SUPABASE_ANON_KEY`
-   - `SUPABASE_SERVICE_ROLE_KEY`
-   - `GENIFFY_API_KEY`
-   - `GEMINI_API_KEY` (or `OPENAI_API_KEY` with `AI_PROVIDER=openai`)
-   - *(Optional for offline UI evaluation without external credentials)* `DHANDLY_ALLOW_LOCAL_DEMO=true`
-3. Apply `supabase/migrations/0001_dhandly_schema.sql` and `supabase/seed.sql` to your Supabase project.
-4. Start the development server:
-   ```bash
-   npm run dev
-   ```
+**Example:** A customer previously ordered 5 kg rice, 1 kg sugar and 2 kg atta. In a separate conversation, the shopkeeper asks for the same order plus 2 kg atta. DHANDLY retrieves context, reconstructs the order using current database prices and stock, and requests confirmation before executing it.
 
----
+## Impact
 
-## 7. Testing & Verification
+- A repeat customer can request an order in one conversation rather than re-entering every product from the last order.
+- Shop owners can view deliveries, outstanding dues and collections from the same authoritative database.
+- Transaction validation, confirmations, idempotency and audit records protect business operations from unintended or duplicated AI mutations.
+
+In the synthetic demo, a seeded invoice of ₹540 with a ₹90 payment leaves ₹450 outstanding. This is computed from the ledger, not generated by the AI. The [demo recording package](docs/DEMO_RECORDING_PACKAGE.md) explains the reproducible scenario. Real-world time savings have not yet been measured.
+
+## How it works
+
+![DHANDLY architecture](docs/architecture.png)
+
+The Next.js workspace sends requests to the chat API. The AI engine retrieves scoped Geniffy context, interprets the message and selects a Zod-validated business tool. Server-side authorization and confirmation gates protect mutations; Supabase PostgreSQL transactions enforce stock, order, payment and ledger rules. Geniffy context is saved or corrected after successful business actions.
+
+## Project structure
+
+```
+.
+├── README.md                   # Project overview and submission
+├── PRD.md                      # Detailed product requirements
+├── .env.example                # Environment variable template
+├── .github/workflows/          # PostgreSQL integration and CI checks
+├── docs/
+│   ├── slides.pdf              # Buildathon presentation
+│   ├── architecture.png        # Architecture diagram
+│   └── ...                     # Demo, requirements and release evidence
+├── public/
+│   ├── brand/                  # Application logo assets
+│   └── fonts/                  # PDF fonts (English, Bengali, Hindi)
+├── src/
+│   ├── app/                    # Pages and server-side API routes
+│   ├── components/             # UI and business workspace
+│   └── lib/
+│       ├── ai/                 # AI engine and validated tools
+│       ├── geniffy/            # Scoped Geniffy integration
+│       ├── db/                 # Database repositories
+│       ├── auth/               # Authentication and shop context
+│       └── pdf/                # Invoice and report generation
+├── supabase/
+│   ├── migrations/             # Schema and transaction migrations
+│   └── seed.sql                # Synthetic demo seed
+├── scripts/                    # Demo provisioning and CI verification
+└── tests/                      # Unit, integration and concurrency tests
+```
+
+## Run it locally
+
+Requirements: Node.js 22 (the CI version), npm, and a disposable Supabase project for database-backed development.
+
+```bash
+git clone https://github.com/afrozmiddya/DHANDLY.git
+cd DHANDLY
+npm ci
+cp .env.example .env.local
+```
+
+1. Configure the Supabase, Geniffy and AI provider variables in `.env.local` using [the environment template](.env.example). Production also requires distributed rate limiting via Upstash Redis.
+2. For a fresh, disposable development database, apply all [Supabase migrations](supabase/migrations/) in numeric order (0001–0017). Provision a demo account and use [the synthetic seed](supabase/seed.sql) only in a demo/test environment, never in production.
+3. Start the application:
+
+```bash
+npm run dev
+```
+
+Open [http://localhost:3000](http://localhost:3000).
+
+Never commit `.env.local` or real credentials. Keep `GENIFFY_API_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, AI provider keys and Redis credentials server-side.
+
+### Verify the project
 
 ```bash
 npm run typecheck
-npm test
 npm run lint
+npm test
 npm run build
 ```
 
+PostgreSQL multi-connection tests require a disposable database and `TEST_DATABASE_URL`. Live AI and Geniffy tests require configured test credentials and `LIVE_VERIFY=true`. See the [CI workflow](.github/workflows/postgres-integration.yml) and [release acceptance report](docs/FINAL_RELEASE_ACCEPTANCE_REPORT.md) for scope and evidence.
+
+## Tech stack
+
+| Layer | Choice |
+| --- | --- |
+| Frontend | Next.js 15 · React 19 · TypeScript · Tailwind CSS 4 |
+| Backend | Next.js App Router API routes · Zod |
+| Database & auth | Supabase PostgreSQL · Supabase Auth · Row Level Security |
+| AI model | Google Gemini (default) · OpenAI-compatible alternative · Vercel AI SDK |
+| Memory | Geniffy TypeScript SDK |
+| Rate limiting | Upstash Redis |
+| PDF generation | Chromium · Puppeteer · Unicode fonts |
+| Testing & deployment | Vitest · GitHub Actions · Vercel |
+
+## Team
+
+| Name | Role | GitHub |
+| --- | --- | --- |
+| Afroz Middya | Developer / repository owner | [@afrozmiddya](https://github.com/afrozmiddya) |
+
+## Submission checklist
+
+- [ ] Verify the public demo video demonstrates save, return, retrieve and continue.
+- [x] Geniffy is used in the core flow, with links to the files above.
+- [x] Demo video URL and slides (PDF) are linked.
+- [x] `.env.example` is included and local environment files are ignored.
+- [ ] Verify credentials are not exposed, including historical commits.
+- [ ] Developer feedback form is submitted.
+
+### Pre-existing work disclosure
+
+DHANDLY's initial Next.js application, Supabase schema and core ERP modules existed prior to the Buildathon 2026 event period. During the event period the project hardened financial RPCs, idempotency, RBAC and Geniffy shop-scoped, customer-separated memory integration.
+
+### Further documentation
+
+- [Detailed product requirements](PRD.md)
+- [Demo recording package](docs/DEMO_RECORDING_PACKAGE.md)
+- [Known limitations](docs/KNOWN_LIMITATIONS.md)
+- [Release checklist](docs/RELEASE_CHECKLIST.md)
+- [Production verification runbook](docs/PRODUCTION_VERIFICATION_RUNBOOK.md)
+- [Backup and recovery runbook](docs/BACKUP_AND_RECOVERY_RUNBOOK.md)
+
+Historical phase reports, handovers, reference notes, brand exports and original template assets remain recoverable from the pre-cleanup commit `ad6118d45fc6defd347b66976be36452631ea875` in Git history. Repository cleanup is not a production verification or deployment.
+
 ---
 
-## 8. Demo Workflow (Synthetic Data)
-
-1. **Initial Seed State:** Priya Sen has a synthetic order of 5 kg Basmati Rice (₹400) + 1 kg Sugar (₹50) + 2 kg Atta (₹90) = ₹540 billed, ₹90 paid → **₹450 outstanding** (computed dynamically from PostgreSQL).
-2. **First Interaction:** *"Rahul ordered 5 kg rice and 2 kg sugar. He paid ₹500."* → Creates/resolves Rahul, checks stock, creates order & invoice, records ₹500 payment, deducts stock via `stock_movements`, and saves scoped memory to Geniffy.
-3. **Separate Session:** *"Rahul wants the same order as last time, plus 2 kg atta."* → Retrieves Rahul's scoped Geniffy context + last PostgreSQL order, reconstructs the draft at current prices, requests confirmation, and places the repeat order.
-4. **Daily Ops:** View today's pending deliveries, collection list, and draft payment reminders.
-
----
-
-## 9. Known Limitations
-
-- Requires valid `SUPABASE_*`, `GENIFFY_API_KEY`, and `GEMINI_API_KEY` (or `OPENAI_API_KEY`) environment variables for live cloud persistence, memory, and LLM tool calling.
-- Voice input, WhatsApp Business API webhooks, and multi-branch management are planned for the post-Buildathon SaaS expansion phase.
-
----
-
-## 9. Key Geniffy & AI Source Files
-
-- **Geniffy Scoped Memory Engine:** [`src/lib/geniffy/memory.ts`](src/lib/geniffy/memory.ts) (`retrieveScopedMemory`, `saveCustomerMemory`, `correctCustomerPaymentMemory`, `filterScopedMemories`)
-- **AI Orchestration & Pre-Action Retrieval:** [`src/lib/ai/engine.ts`](src/lib/ai/engine.ts)
-- **Zod-Validated Business Tools:** [`src/lib/ai/tools.ts`](src/lib/ai/tools.ts) (`order.repeat`, `reminder.draft`, `report.daily_deliveries`, `report.daily_collections`)
-
----
-
-## 10. Pre-Existing Work Disclosure & Known Limitations
-
-- **Pre-Existing Work:** DHANDLY's initial Next.js application, Supabase schema, and core ERP modules existed prior to the Buildathon 2026 event period. During the event period, the team hardened financial RPCs, idempotency, RBAC, and Geniffy shop-scoped / customer-separated memory integration.
-- **Known Limitations / Unverified Production Checks:**
-  - Live `https://dhandly.vercel.app/` health, production Supabase migrations (`0013`–`0015`), and live Geniffy/Gemini/Upstash connectivity require live credentials and network access.
-  - Multi-connection PostgreSQL concurrency tests (`tests/postgres-concurrency.test.ts`, 17 tests) require `TEST_DATABASE_URL` and are skipped locally without a live PostgreSQL instance.
-  - Live AI + Geniffy end-to-end tests (`tests/live-ai-geniffy.test.ts`, 2 tests) require `LIVE_VERIFY=true`.
+<p align="center">Built at <a href="https://www.buildathon.studio1hq.com">Buildathon 2026</a> by Studio1 · Memory by <a href="https://geniffy.com">Geniffy</a></p>
