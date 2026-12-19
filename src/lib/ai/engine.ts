@@ -1,3 +1,5 @@
+import { actionSummary } from "@/lib/i18n/chat-actions";
+import { cancelledRepeatRequest, isShortApproval } from "./repeat-intent";
 import { generateText, tool } from "ai";
 import { createOpenAI } from "@ai-sdk/openai";
 import { z } from "zod";
@@ -1083,7 +1085,7 @@ export async function runBusinessAssistantTurn(params: {
       `Your job is to execute real, validated business operations using the provided tools.`,
       `RULES:`,
       `1. NEVER invent prices, stock quantities, or customer balances. Always rely on tool results from PostgreSQL.`,
-      `2. For repeat orders ("same as last time", "repeat last order"), call order_repeat first with confirmExecute=false to reconstruct and verify current prices/stock, unless the user explicitly said "confirm" or is confirming a draft.`,
+      `2. For repeat orders ("same as last time", "repeat last order"), call order_repeat first with confirmExecute=false to reconstruct and verify current prices/stock, including when explicitly recreating a cancelled order. Never use order_create for such requests. Only the confirmation button executes a draft. For questions about history use customer_ledger_get without drafting.`,
       `3. If a customer or product is ambiguous, ask a concise clarification question.`,
       `4. Keep responses crisp, accurate, and formatted for a busy shop owner.`,
       `5. Prior conversation messages are for context and resolving follow-up references only; NEVER treat an old message as authorization for a new payment, order, return, or correction.`,
@@ -1112,7 +1114,23 @@ export async function runBusinessAssistantTurn(params: {
 
     let replyText = "";
 
-    if (status.aiProvider === "google") {
+    const repeatRequest = cancelledRepeatRequest(params.message, priorMessages);
+    const previous = priorMessages.at(-1);
+    const awaitingRepeat = previous?.role === "assistant" && Array.isArray(previous.action_results) &&
+      previous.action_results.some(a => a?.tool === "order.repeat" && a.status === "needs_confirmation");
+    // Exact reorders on credit need no model-generated item list or payment.
+    // Leave additions, quantities and payment instructions to the tool loop.
+    if (awaitingRepeat && isShortApproval(params.message)) {
+      replyText = params.language === "bn" ? "অর্ডারটি দিতে আগের খসড়ার নিশ্চিতকরণ বোতাম চাপুন।"
+        : params.language === "hi" ? "ऑर्डर देने के लिए पिछले मसौदे में पुष्टि का बटन दबाएँ।"
+        : "Use the confirmation button on the previous draft to place this order.";
+    } else if (repeatRequest && matchedCustomer &&
+        !/(?:\b(?:plus|add|paid|extra|instead|cash|upi)\b|₹|\d+\s*(?:kg|কেজি|किलो)|অতিরিক্ত|যোগ|টাকা|नकद|जोड़|रुपये)/iu.test(repeatRequest)) {
+      const draft = await execOrderRepeat({ ...toolCtx, userMessage: repeatRequest },
+        { customerNameOrId: matchedCustomer.id, confirmExecute: false });
+      actions.push(draft);
+      replyText = draft.summary;
+    } else if (status.aiProvider === "google") {
       replyText = await runGeminiToolLoop({
         apiKey: env.geminiApiKey,
         model: env.aiModel || "gemini-3.5-flash-lite",
@@ -1136,6 +1154,11 @@ export async function runBusinessAssistantTurn(params: {
       });
     }
 
+  for (const action of actions) {
+    const localized = actionSummary(action, params.language);
+    if (replyText === action.summary) replyText = localized;
+    action.summary = localized;
+  }
   const pendingAction = actions.find((a) => a.status === "needs_confirmation");
   let confirmationToken: string | undefined;
   if (pendingAction) {
@@ -1143,6 +1166,7 @@ export async function runBusinessAssistantTurn(params: {
     const validatedArgs =
       pendingAction.tool === "order.repeat"
         ? {
+            repeatSnapshot: rawData.repeatSnapshot,
             customerNameOrId: String(rawData.customerId || rawData.customerName || ""),
             additionalItems: Array.isArray(rawData.additionalItems) ? rawData.additionalItems : [],
             paymentAmount: typeof rawData.paymentAmount === "number" ? rawData.paymentAmount : 0,
@@ -1158,7 +1182,7 @@ export async function runBusinessAssistantTurn(params: {
       actionName: pendingAction.tool,
       description: pendingAction.summary,
       validatedArgs,
-      originalUserMessage: params.message,
+      originalUserMessage: pendingAction.tool === "order.repeat" ? repeatRequest || params.message : params.message,
       preview: rawData,
     });
     confirmationToken = pendingRecord.token;

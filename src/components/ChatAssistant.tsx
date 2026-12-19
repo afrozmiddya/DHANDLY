@@ -28,12 +28,25 @@ interface UiMessage {
   retrySubmission?: { message: string; messageId: string };
 }
 
-const QUICK_PROMPTS = [
+const QUICK_PROMPTS = { en: [
   "Rahul ordered 5 kg rice and 2 kg sugar. He paid ₹500.",
   "Rahul wants the same order as last time, plus 2 kg atta.",
   "Show all customers with pending payments.",
   "Show today's deliveries and collections.",
-];
+],
+  bn: [
+    "রাহুল ৫ কেজি চাল আর ২ কেজি চিনি নিয়েছে। ₹৫০০ দিয়েছে।",
+    "রাহুলের আগের অর্ডারের সঙ্গে ২ কেজি আটা যোগ করো।",
+    "কাদের টাকা বাকি আছে দেখাও।",
+    "আজকের ডেলিভারি আর আদায় দেখাও।",
+  ],
+  hi: [
+    "राहुल ने 5 किलो चावल और 2 किलो चीनी ली। उसने ₹500 दिए।",
+    "राहुल का पिछला ऑर्डर दोहराओ और 2 किलो आटा जोड़ो।",
+    "किन ग्राहकों का भुगतान बाकी है?",
+    "आज की डिलीवरी और वसूली दिखाओ।",
+  ],
+};
 
 interface ConversationSummary {
   id: string;
@@ -48,7 +61,9 @@ export function ChatAssistant({
   onDataChanged: () => void;
   onNotify: (msg: string, type?: "success" | "error") => void;
 }) {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
+  const historyVersion = useRef(0);
+  const [historyState, setHistoryState] = useState<"loading" | "ready" | "error">("loading");
   const [messages, setMessages] = useState<UiMessage[]>([]);
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [conversationId, setConversationId] = useState<string | undefined>(undefined);
@@ -102,12 +117,17 @@ export function ChatAssistant({
   }
 
   function loadConversation(targetConversationId?: string) {
+    const version = ++historyVersion.current;
+    setHistoryState("loading");
     const url = targetConversationId
       ? `/api/chat?conversationId=${encodeURIComponent(targetConversationId)}`
       : "/api/chat";
     fetch(url)
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
+        if (version !== historyVersion.current) return;
+        if (!data) return setHistoryState("error");
+        setHistoryState("ready");
         if (Array.isArray(data?.conversations)) {
           setConversations(data.conversations);
         }
@@ -119,7 +139,7 @@ export function ChatAssistant({
           hydrateMessages(data.messages);
         }
       })
-      .catch(() => {});
+      .catch(() => { if (version === historyVersion.current) setHistoryState("error"); });
   }
 
   useEffect(() => {
@@ -133,7 +153,7 @@ export function ChatAssistant({
 
   async function sendMessage(text: string, existingMessageId?: string) {
     const trimmed = text.trim();
-    if (!trimmed || loading) return;
+    if (!trimmed || loading || confirmingToken || historyState !== "ready") return;
 
     const messageId = existingMessageId || crypto.randomUUID();
     if (!existingMessageId) {
@@ -151,7 +171,7 @@ export function ChatAssistant({
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: trimmed, conversationId, messageId }),
+        body: JSON.stringify({ message: trimmed, conversationId, messageId, language }),
       });
       const data = (await res.json()) as ChatTurnResponse & { error?: string; code?: string };
 
@@ -235,6 +255,7 @@ export function ChatAssistant({
         body: JSON.stringify({
           message: decision === "confirm" ? `Confirm ${pending.actionName}` : `Cancel ${pending.actionName}`,
           conversationId,
+          language,
           confirmAction: {
             confirmationToken: pending.token,
             decision,
@@ -404,7 +425,8 @@ export function ChatAssistant({
         <div className="flex items-center gap-2">
           {conversations.length > 0 && (
             <select
-              aria-label="Switch conversation"
+              aria-label={t.modules.switchConversation}
+              disabled={loading || !!confirmingToken}
               value={conversationId || ""}
               onChange={(e) => {
                 const nextId = e.target.value;
@@ -415,14 +437,18 @@ export function ChatAssistant({
               {!conversationId && <option value="">{t.assistant.newSession}</option>}
               {conversations.map((c, idx) => (
                 <option key={c.id} value={c.id}>
-                  {c.title || "Session"} #{conversations.length - idx}
+                  {c.title || t.modules.session} #{conversations.length - idx}
                 </option>
               ))}
             </select>
           )}
           <button
             type="button"
+            disabled={loading || !!confirmingToken}
             onClick={() => {
+              historyVersion.current++;
+              setHistoryState("ready");
+              setInput("");
               setConversationId(undefined);
               setMessages([]);
             }}
@@ -435,7 +461,8 @@ export function ChatAssistant({
 
       {/* Messages */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4">
-        {messages.length === 0 && (
+        {historyState !== "ready" && <p role="status">{historyState === "loading" ? t.common.loading : t.common.errorGeneric}</p>}
+        {historyState === "ready" && messages.length === 0 && (
           <div className="flex flex-col items-center justify-center h-full text-center px-4">
             <div className="h-10 w-10 rounded-full bg-teal-50 text-teal-700 flex items-center justify-center mb-3">
               <Bot className="h-5 w-5" />
@@ -447,7 +474,7 @@ export function ChatAssistant({
               {t.assistant.emptyDesc}
             </p>
             <div className="mt-4 flex flex-wrap justify-center gap-2 max-w-xl">
-              {QUICK_PROMPTS.map((prompt) => (
+              {QUICK_PROMPTS[language].map((prompt) => (
                 <button
                   key={prompt}
                   type="button"
@@ -461,7 +488,7 @@ export function ChatAssistant({
           </div>
         )}
 
-        {messages.map((msg) => (
+        {historyState === "ready" && messages.map((msg) => (
           <div
             key={msg.id}
             className={`flex gap-3 ${msg.role === "user" ? "justify-end" : "justify-start"}`}
@@ -490,7 +517,7 @@ export function ChatAssistant({
                   }
                   className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
                 >
-                  Retry with same ID
+                  {t.modules.retryWithSameId}
                 </button>
               )}
 
@@ -501,17 +528,17 @@ export function ChatAssistant({
                     <Brain className="h-3 w-3 text-teal-700" />
                     Geniffy:{" "}
                     {msg.memoryContext.used
-                      ? `Scoped (${msg.memoryContext.customerName || "Shop"})`
-                      : msg.memoryContext.error || "Unavailable"}
+                      ? `${t.modules.scoped} (${msg.memoryContext.customerName || t.modules.shop})`
+                      : msg.memoryContext.error || t.modules.unavailable}
                   </span>
                   {msg.memoryContext.savedCount > 0 && (
                     <span className="rounded bg-emerald-50 border border-emerald-200 text-emerald-700 px-2 py-0.5">
-                      +{msg.memoryContext.savedCount} memory saved
+                      +{msg.memoryContext.savedCount} {t.modules.memorySaved}
                     </span>
                   )}
                   {msg.memoryContext.correctedCount > 0 && (
                     <span className="rounded bg-amber-50 border border-amber-200 text-amber-700 px-2 py-0.5">
-                      {msg.memoryContext.correctedCount} memory corrected
+                      {msg.memoryContext.correctedCount} {t.modules.memoryCorrected}
                     </span>
                   )}
                 </div>
@@ -718,7 +745,7 @@ export function ChatAssistant({
                 <div className="pt-1 flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={confirmingToken === msg.pendingConfirmation.token}
+                    disabled={!!confirmingToken || loading}
                     onClick={() => handleConfirmDecision(msg.pendingConfirmation!, "confirm")}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-800 disabled:opacity-50"
                   >
@@ -731,7 +758,7 @@ export function ChatAssistant({
                   </button>
                   <button
                     type="button"
-                    disabled={confirmingToken === msg.pendingConfirmation.token}
+                    disabled={!!confirmingToken || loading}
                     onClick={() => handleConfirmDecision(msg.pendingConfirmation!, "cancel")}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                   >
@@ -775,7 +802,7 @@ export function ChatAssistant({
         />
         <button
           type="submit"
-          disabled={loading || !input.trim()}
+          disabled={historyState !== "ready" || loading || !!confirmingToken || !input.trim()}
           className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800 disabled:opacity-50"
         >
           <Send className="h-4 w-4" />

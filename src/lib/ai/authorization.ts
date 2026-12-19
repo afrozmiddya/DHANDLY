@@ -1,3 +1,4 @@
+import { requestsCancelledRepeat } from "./repeat-intent";
 import type { Customer } from "@/lib/types";
 
 export interface AuthorizationCheckResult {
@@ -875,9 +876,13 @@ export function validateCancelAuthorization(params: {
     };
   }
 
+  if (requestsCancelledRepeat(msg) ||
+      /\b(?:do not|don't|never|mat)\b|मत\s|नहीं|করো না|করবেন না|কোরো না|করিস না|করবে না|শুধু বল|सिर्फ बत/iu.test(msg)) {
+    return { ok: false, reason: "Please clarify whether you want to cancel this invoice." };
+  }
   const hasCancelIntent =
-    /\b(cancel|cancelled|canceled|void|delete|mistake|wrong)\b/i.test(msg) ||
-    /(?:বাতিল|ক্যানসেল|মুছে|रद्द|कैंसल)/u.test(msg);
+    /\b(cancel|void|delete)\b/i.test(msg) ||
+    /(?:বাতিল|ক্যানসেল|ক্যান্সেল|মুছে|रद्द|क[ैे]ं?सि?ल)/u.test(msg);
   if (!hasCancelIntent) {
     return {
       ok: false,
