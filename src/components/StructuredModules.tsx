@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -47,6 +47,31 @@ function formatInr(val: number) {
   return `₹${val.toLocaleString("en-IN", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
 }
 
+function useModuleList<T>(resource: "customers" | "products" | "orders") {
+  const [rows, setRows] = useState<T[]>([]);
+  const [listState, setListState] = useState<"loading" | "ready" | "error">("loading");
+  const latest = useRef(0);
+  const load = useCallback(async (query = "") => {
+    const version = ++latest.current;
+    setListState("loading");
+    try {
+      const url = `/api/${resource}${query ? `?q=${encodeURIComponent(query)}` : ""}`;
+      const res = await fetch(url);
+      if (!res.ok) throw new Error("Failed to load " + resource);
+      const data = await res.json();
+      if (version !== latest.current) return;
+      setRows(data[resource] || []);
+      setListState("ready");
+    } catch {
+      if (version === latest.current) setListState("error");
+    }
+  }, [resource]);
+  useEffect(() => {
+    void load();
+  }, [load]);
+  return { rows, listState, load };
+}
+
 export function CustomersModule({
   onNotify,
   onRefresh,
@@ -55,7 +80,6 @@ export function CustomersModule({
   onRefresh: () => void;
 }) {
   const { t } = useLanguage();
-  const [customers, setCustomers] = useState<CustomerWithBalance[]>([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [name, setName] = useState("");
@@ -63,17 +87,7 @@ export function CustomersModule({
   const [address, setAddress] = useState("");
   const [saving, setSaving] = useState(false);
 
-  async function load(q = "") {
-    const res = await fetch(`/api/customers${q ? `?q=${encodeURIComponent(q)}` : ""}`);
-    if (res.ok) {
-      const data = await res.json();
-      setCustomers(data.customers || []);
-    }
-  }
-
-  useEffect(() => {
-    load();
-  }, []);
+  const { rows: customers, listState, load } = useModuleList<CustomerWithBalance>("customers");
 
   async function handleAdd(e: React.FormEvent) {
     e.preventDefault();
@@ -156,7 +170,7 @@ export function CustomersModule({
         <div>
           <h2 className="text-lg font-semibold text-slate-900">{t.modules.customersTitle}</h2>
           <p className="text-xs text-slate-500">
-            Authoritative balances, advances &amp; opening balances from PostgreSQL.
+            {t.modules.customersDescription}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -176,7 +190,7 @@ export function CustomersModule({
                 setQuery(e.target.value);
                 load(e.target.value);
               }}
-              placeholder="Search customers..."
+              placeholder={t.modules.searchCustomers}
               className="rounded-lg border border-slate-200 bg-white pl-8 pr-3 py-1.5 text-xs focus:border-teal-600 focus:outline-none"
             />
           </div>
@@ -199,14 +213,14 @@ export function CustomersModule({
           type="text"
           value={phone}
           onChange={(e) => setPhone(e.target.value)}
-          placeholder="Phone (optional)"
+          placeholder={t.modules.phone}
           className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs focus:border-teal-600 focus:outline-none"
         />
         <input
           type="text"
           value={address}
           onChange={(e) => setAddress(e.target.value)}
-          placeholder="Address (optional)"
+          placeholder={t.modules.address}
           className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs focus:border-teal-600 focus:outline-none"
         />
         <button
@@ -223,17 +237,22 @@ export function CustomersModule({
         <table className="w-full text-left text-xs">
           <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
             <tr>
-              <th className="px-4 py-2.5 font-medium">Customer</th>
-              <th className="px-4 py-2.5 font-medium">Phone</th>
-              <th className="px-4 py-2.5 font-medium text-right">Billed</th>
-              <th className="px-4 py-2.5 font-medium text-right">Paid</th>
-              <th className="px-4 py-2.5 font-medium text-right">Outstanding</th>
-              <th className="px-4 py-2.5 font-medium text-right">Advance</th>
-              <th className="px-4 py-2.5 font-medium text-right">Action</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.customer}</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.phone}</th>
+              <th className="px-4 py-2.5 font-medium text-right">{t.modules.billed}</th>
+              <th className="px-4 py-2.5 font-medium text-right">{t.modules.paid}</th>
+              <th className="px-4 py-2.5 font-medium text-right">{t.modules.outstanding}</th>
+              <th className="px-4 py-2.5 font-medium text-right">{t.modules.advance}</th>
+              <th className="px-4 py-2.5 font-medium text-right">{t.modules.action}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
-            {customers.map((c) => (
+            {listState !== "ready" && (
+              <tr><td colSpan={7} role="status" className="p-4 text-center">
+                {listState === "loading" ? t.common.loading : t.common.errorGeneric}
+              </td></tr>
+            )}
+            {listState === "ready" && customers.map((c) => (
               <tr key={c.id} className="hover:bg-slate-50/60">
                 <td className="px-4 py-2.5 font-medium text-slate-900">
                   <div>{c.name}</div>
@@ -259,7 +278,7 @@ export function CustomersModule({
                     className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-100"
                   >
                     <Eye className="h-3 w-3" />
-                    Profile
+                    {t.modules.profile}
                   </button>
                   {c.outstanding_balance > 0 && (
                     <button
@@ -268,13 +287,13 @@ export function CustomersModule({
                       className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-100"
                     >
                       <Send className="h-3 w-3" />
-                      Remind
+                      {t.modules.remind}
                     </button>
                   )}
                 </td>
               </tr>
             ))}
-            {customers.length === 0 && (
+            {listState === "ready" && customers.length === 0 && (
               <tr>
                 <td colSpan={7} className="px-4 py-8 text-center text-slate-400">
                   {t.common.noData}
@@ -296,23 +315,12 @@ export function ProductsModule({
   onRefresh: () => void;
 }) {
   const { t } = useLanguage();
-  const [products, setProducts] = useState<Product[]>([]);
   const [name, setName] = useState("");
   const [unit, setUnit] = useState("kg");
   const [price, setPrice] = useState("");
   const [stockQty, setStockQty] = useState("");
 
-  async function load() {
-    const res = await fetch("/api/products");
-    if (res.ok) {
-      const data = await res.json();
-      setProducts(data.products || []);
-    }
-  }
-
-  useEffect(() => {
-    load();
-  }, []);
+  const { rows: products, listState, load } = useModuleList<Product>("products");
 
   async function handleAdd(e: React.FormEvent) {
     e.preventDefault();
@@ -356,7 +364,7 @@ export function ProductsModule({
     <div className="space-y-4">
       <div>
         <h2 className="text-lg font-semibold text-slate-900">{t.modules.productsTitle}</h2>
-        <p className="text-xs text-slate-500">Authoritative prices and real-time stock levels.</p>
+        <p className="text-xs text-slate-500">{t.modules.productsDescription}</p>
       </div>
 
       <form
@@ -375,7 +383,7 @@ export function ProductsModule({
           type="text"
           value={unit}
           onChange={(e) => setUnit(e.target.value)}
-          placeholder="Unit (kg, litre, pack)"
+          placeholder={t.modules.unit}
           className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
         />
         <input
@@ -383,7 +391,7 @@ export function ProductsModule({
           step="0.01"
           value={price}
           onChange={(e) => setPrice(e.target.value)}
-          placeholder="Price ₹ *"
+          placeholder={`${t.modules.price} ₹ *`}
           required
           className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
         />
@@ -392,7 +400,7 @@ export function ProductsModule({
           step="0.01"
           value={stockQty}
           onChange={(e) => setStockQty(e.target.value)}
-          placeholder="Opening stock"
+          placeholder={t.modules.openingStock}
           className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
         />
         <button
@@ -408,16 +416,21 @@ export function ProductsModule({
         <table className="w-full text-left text-xs">
           <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
             <tr>
-              <th className="px-4 py-2.5 font-medium">Product</th>
-              <th className="px-4 py-2.5 font-medium">Unit</th>
-              <th className="px-4 py-2.5 font-medium text-right">Price</th>
-              <th className="px-4 py-2.5 font-medium text-right">Stock</th>
-              <th className="px-4 py-2.5 font-medium text-right">Status</th>
-              <th className="px-4 py-2.5 font-medium text-right">Restock</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.product}</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.unit}</th>
+              <th className="px-4 py-2.5 font-medium text-right">{t.modules.price}</th>
+              <th className="px-4 py-2.5 font-medium text-right">{t.modules.stock}</th>
+              <th className="px-4 py-2.5 font-medium text-right">{t.modules.status}</th>
+              <th className="px-4 py-2.5 font-medium text-right">{t.modules.restock}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
-            {products.map((p) => {
+            {listState !== "ready" && (
+              <tr><td colSpan={6} role="status" className="p-4 text-center">
+                {listState === "loading" ? t.common.loading : t.common.errorGeneric}
+              </td></tr>
+            )}
+            {listState === "ready" && products.map((p) => {
               const isLow = p.stock_qty <= p.low_stock_threshold;
               return (
                 <tr key={p.id} className="hover:bg-slate-50/60">
@@ -433,7 +446,7 @@ export function ProductsModule({
                         isLow ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800"
                       }`}
                     >
-                      {isLow ? "Low Stock" : "In Stock"}
+                      {isLow ? t.modules.lowStock : t.modules.inStock}
                     </span>
                   </td>
                   <td className="px-4 py-2.5 text-right">
@@ -457,47 +470,47 @@ export function ProductsModule({
 
 export function OrdersModule() {
   const { t } = useLanguage();
-  const [orders, setOrders] = useState<Order[]>([]);
-  useEffect(() => {
-    fetch("/api/orders")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => d && setOrders(d.orders || []));
-  }, []);
+  const { rows: orders, listState } = useModuleList<Order>("orders");
 
   return (
     <div className="space-y-4">
       <div>
         <h2 className="text-lg font-semibold text-slate-900">{t.modules.ordersTitle}</h2>
-        <p className="text-xs text-slate-500">All confirmed orders created via chat or manual entry.</p>
+        <p className="text-xs text-slate-500">{t.modules.ordersDescription}</p>
       </div>
       <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
         <table className="w-full text-left text-xs">
           <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
             <tr>
-              <th className="px-4 py-2.5 font-medium">Order #</th>
-              <th className="px-4 py-2.5 font-medium">Customer</th>
-              <th className="px-4 py-2.5 font-medium">Items</th>
-              <th className="px-4 py-2.5 font-medium">Source</th>
-              <th className="px-4 py-2.5 font-medium">Delivery</th>
-              <th className="px-4 py-2.5 font-medium text-right">Total</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.order}</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.customer}</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.items}</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.source}</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.delivery}</th>
+              <th className="px-4 py-2.5 font-medium text-right">{t.modules.total}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
-            {orders.map((o) => (
+            {listState !== "ready" && (
+              <tr><td colSpan={6} role="status" className="p-4 text-center">
+                {listState === "loading" ? t.common.loading : t.common.errorGeneric}
+              </td></tr>
+            )}
+            {listState === "ready" && orders.map((o) => (
               <tr key={o.id} className="hover:bg-slate-50/60">
                 <td className="px-4 py-2.5 font-mono text-[11px] text-slate-700">{o.order_number}</td>
-                <td className="px-4 py-2.5 font-medium text-slate-900">{o.customer_name || "Customer"}</td>
+                <td className="px-4 py-2.5 font-medium text-slate-900">{o.customer_name || t.modules.customer}</td>
                 <td className="px-4 py-2.5 text-slate-600">
                   {o.items?.map((i) => `${i.quantity} ${i.unit} ${i.product_name}`).join(", ") || "—"}
                 </td>
-                <td className="px-4 py-2.5 uppercase text-[10px] text-slate-500">{o.source}</td>
+                <td className="px-4 py-2.5 uppercase text-[10px] text-slate-500">{t.modules[o.source] || o.source}</td>
                 <td className="px-4 py-2.5">
                   <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-700">
-                    {o.delivery_status}
+                    {o.status === "cancelled" ? t.modules.cancelled : t.modules[o.delivery_status]}
                   </span>
                 </td>
                 <td className="px-4 py-2.5 text-right tabular-nums font-semibold">
-                  {formatInr(o.total_amount)}
+                  <span className={o.status === "cancelled" ? "text-slate-400 line-through" : undefined}>{formatInr(o.total_amount)}</span>
                 </td>
               </tr>
             ))}
@@ -527,12 +540,12 @@ export function InvoicesModule() {
         <table className="w-full text-left text-xs">
           <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
             <tr>
-              <th className="px-4 py-2.5 font-medium">Invoice #</th>
-              <th className="px-4 py-2.5 font-medium">Customer</th>
-              <th className="px-4 py-2.5 font-medium">Status</th>
-              <th className="px-4 py-2.5 font-medium text-right">Total</th>
-              <th className="px-4 py-2.5 font-medium text-right">Paid</th>
-              <th className="px-4 py-2.5 font-medium text-right">Balance</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.invoice}</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.customer}</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.status}</th>
+              <th className="px-4 py-2.5 font-medium text-right">{t.modules.total}</th>
+              <th className="px-4 py-2.5 font-medium text-right">{t.modules.paid}</th>
+              <th className="px-4 py-2.5 font-medium text-right">{t.modules.balance}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
@@ -671,10 +684,10 @@ export function PaymentsModule({
           onChange={(e) => setMethod(e.target.value as typeof method)}
           className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
         >
-          <option value="cash">Cash</option>
+          <option value="cash">{t.modules.cash}</option>
           <option value="upi">UPI</option>
-          <option value="bank_transfer">Bank Transfer</option>
-          <option value="card">Card</option>
+          <option value="bank_transfer">{t.modules.bankTransfer}</option>
+          <option value="card">{t.modules.card}</option>
         </select>
         <button
           type="submit"
@@ -689,10 +702,10 @@ export function PaymentsModule({
         <table className="w-full text-left text-xs">
           <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
             <tr>
-              <th className="px-4 py-2.5 font-medium">Customer</th>
-              <th className="px-4 py-2.5 font-medium">Method</th>
-              <th className="px-4 py-2.5 font-medium">Notes</th>
-              <th className="px-4 py-2.5 font-medium text-right">Amount</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.customer}</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.method}</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.notes}</th>
+              <th className="px-4 py-2.5 font-medium text-right">{t.modules.amount}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
@@ -732,11 +745,11 @@ export function InventoryModule() {
         <table className="w-full text-left text-xs">
           <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
             <tr>
-              <th className="px-4 py-2.5 font-medium">Product</th>
-              <th className="px-4 py-2.5 font-medium">Type</th>
-              <th className="px-4 py-2.5 font-medium text-right">Delta</th>
-              <th className="px-4 py-2.5 font-medium text-right">Balance After</th>
-              <th className="px-4 py-2.5 font-medium">Notes</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.product}</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.type}</th>
+              <th className="px-4 py-2.5 font-medium text-right">{t.modules.delta}</th>
+              <th className="px-4 py-2.5 font-medium text-right">{t.modules.balanceAfter}</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.notes}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
@@ -818,7 +831,7 @@ export function ExpensesModule({
           type="text"
           value={category}
           onChange={(e) => setCategory(e.target.value)}
-          placeholder="Category"
+          placeholder={t.modules.category}
           className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
         />
         <input
@@ -850,10 +863,10 @@ export function ExpensesModule({
         <table className="w-full text-left text-xs">
           <thead className="border-b border-slate-200 bg-slate-50 text-slate-600">
             <tr>
-              <th className="px-4 py-2.5 font-medium">Date</th>
-              <th className="px-4 py-2.5 font-medium">Category</th>
-              <th className="px-4 py-2.5 font-medium">Description</th>
-              <th className="px-4 py-2.5 font-medium text-right">Amount</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.date}</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.category}</th>
+              <th className="px-4 py-2.5 font-medium">{t.modules.description}</th>
+              <th className="px-4 py-2.5 font-medium text-right">{t.modules.amount}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
@@ -915,17 +928,17 @@ export function DailyOpsModule({
       <div>
         <h2 className="text-lg font-semibold text-slate-900">{t.modules.dailyOpsTitle}</h2>
         <p className="text-xs text-slate-500">
-          Actionable daily dispatch queue and outstanding khata collection list.
+          {t.modules.dailyDescription}
         </p>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
           <h3 className="text-sm font-semibold text-slate-900">
-            Today&apos;s Pending Deliveries ({deliveries.length})
+            {t.modules.dailyDeliveries} ({deliveries.length})
           </h3>
           {deliveries.length === 0 ? (
-            <p className="text-xs text-slate-400">No pending deliveries for today.</p>
+            <p className="text-xs text-slate-400">{t.modules.noDeliveries}</p>
           ) : (
             <div className="space-y-2">
               {deliveries.map((d) => (
@@ -945,10 +958,10 @@ export function DailyOpsModule({
 
         <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
           <h3 className="text-sm font-semibold text-slate-900">
-            Today&apos;s Payment Collection List ({collections.length})
+            {t.modules.dailyCollections} ({collections.length})
           </h3>
           {collections.length === 0 ? (
-            <p className="text-xs text-slate-400">All customer accounts are settled.</p>
+            <p className="text-xs text-slate-400">{t.modules.accountsSettled}</p>
           ) : (
             <div className="space-y-2">
               {collections.map((c) => (
@@ -958,7 +971,7 @@ export function DailyOpsModule({
                 >
                   <div>
                     <div className="font-medium text-slate-900">{c.customerName}</div>
-                    <div className="text-slate-500">{c.phone || "No phone on file"}</div>
+                    <div className="text-slate-500">{c.phone || t.modules.noPhoneOnFile}</div>
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="tabular-nums font-semibold text-amber-800">
@@ -969,7 +982,7 @@ export function DailyOpsModule({
                       onClick={() => draftReminder(c.customerId)}
                       className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] hover:bg-slate-50"
                     >
-                      Remind
+                      {t.modules.remind}
                     </button>
                   </div>
                 </div>
@@ -981,7 +994,7 @@ export function DailyOpsModule({
 
       {reminders.length > 0 && (
         <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-2">
-          <h3 className="text-sm font-semibold text-slate-900">Drafted Payment Reminders</h3>
+          <h3 className="text-sm font-semibold text-slate-900">{t.modules.draftedPaymentReminders}</h3>
           {reminders.map((r) => (
             <div key={r.id} className="rounded-lg border border-slate-100 bg-slate-50 p-3 text-xs">
               <div className="font-medium text-slate-900">

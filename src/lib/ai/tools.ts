@@ -1,3 +1,4 @@
+import { cancelledRepeatRequest } from "./repeat-intent";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
@@ -60,6 +61,8 @@ export interface ToolExecutionContext {
   priorMessages?: PriorContextMessage[];
   operationCounters?: Record<string, number>;
   requireConfirmation?: boolean;
+  // Only set by the server after it claims the stored confirmation.
+  repeatSnapshot?: { orderId: string; fingerprint: string };
   onMemorySaved?: () => void;
   onMemoryCorrected?: () => void;
 }
@@ -667,6 +670,7 @@ export async function execOrderCreate(
       return {
         tool: "order.create",
         status: "error",
+        data: { insufficientStock: true, productName: insufficient.name, unit: insufficient.unit, available: insufficient.stockQty, requested: insufficient.quantity },
         summary: `Insufficient stock for ${insufficient.name}: available ${insufficient.stockQty} ${insufficient.unit}, requested ${insufficient.quantity}.`,
       };
     }
@@ -806,13 +810,27 @@ export async function execOrderRepeat(
 
   // 2. Retrieve authoritative last order from PostgreSQL
   const pastOrders = await listOrders(ctx.shop.id, customer.id);
-  const lastOrder = pastOrders.find((o) => o.status !== "cancelled" && o.items && o.items.length > 0);
-  if (!lastOrder || !lastOrder.items) {
+  const request = cancelledRepeatRequest(ctx.userMessage || "", ctx.priorMessages);
+  const reference = request?.match(/\bORD-[\w-]+/i)?.[0];
+  const candidates = pastOrders.filter(o =>
+    o.status !== "draft" && (o.status === "cancelled") === Boolean(request) &&
+    (!reference || o.order_number.toLowerCase() === reference.toLowerCase())
+  );
+  if (request && candidates.length > 1 && !ctx.repeatSnapshot) {
+    return { tool: "order.repeat", status: "needs_clarification",
+      data: { customerId: customer.id, cancelledOrders: candidates.map(o => o.order_number) },
+      summary: `Which cancelled order should I repeat? ${candidates.map(o => o.order_number).join(", ")}` };
+  }
+  const lastOrder = ctx.repeatSnapshot
+    ? candidates.find(o => o.id === ctx.repeatSnapshot?.orderId)
+    : candidates[0];
+  if (!lastOrder?.items?.length) {
     return {
       tool: "order.repeat",
       status: "error",
-      summary: `No previous order found for ${customer.name} to repeat.`,
-      data: { memoryBriefing: memory.briefingText },
+      summary: request ? `No matching cancelled order found for ${customer.name}.`
+        : `No previous order found for ${customer.name} to repeat.`,
+      data: { memoryBriefing: memory.briefingText, noCancelledOrder: Boolean(request) },
     };
   }
 
@@ -848,7 +866,13 @@ export async function execOrderRepeat(
 
   for (const [productId, quantity] of itemQtyMap.entries()) {
     const prod = prodMap.get(productId);
-    if (!prod) continue;
+    if (!prod?.is_active || prod.stock_qty < quantity) {
+      return { tool: "order.repeat", status: "error",
+        data: prod?.is_active ? { insufficientStock: true, productName: prod.name, unit: prod.unit, available: prod.stock_qty, requested: quantity } : {},
+        summary: prod?.is_active
+        ? `Insufficient stock for ${prod.name}: available ${prod.stock_qty} ${prod.unit}, requested ${quantity}.`
+        : "An original product is no longer available. Please review the order." };
+    }
     draftItems.push({
       productId: prod.id,
       productName: prod.name,
@@ -862,15 +886,25 @@ export async function execOrderRepeat(
 
   const draftTotal = Number(draftItems.reduce((s, i) => s + i.lineTotal, 0).toFixed(2));
 
-  if (!args.confirmExecute) {
+  const fingerprint = createHash("sha256").update(JSON.stringify(
+    draftItems.map(i => [i.productId, i.productName, i.unit, i.quantity, i.unitPrice])
+      .sort(([a], [b]) => String(a).localeCompare(String(b)))
+  )).digest("hex");
+  if (ctx.repeatSnapshot && ctx.repeatSnapshot.fingerprint !== fingerprint) {
+    return { tool: "order.repeat", status: "needs_clarification",
+      data: { changed: true },
+      summary: "Order details or prices changed. Please request a fresh preview." };
+  }
+  if (!args.confirmExecute || ctx.requireConfirmation) {
     return {
       tool: "order.repeat",
       status: "needs_confirmation",
-      summary: `Reconstructed repeat order for ${customer.name} (based on ${lastOrder.order_number}): ${draftItems.map((i) => `${i.quantity} ${i.unit} ${i.productName}`).join(", ")}. Total ₹${draftTotal}. Current outstanding: ₹${customer.outstanding_balance}.`,
+      summary: `Reconstructed repeat order for ${customer.name} (based on ${lastOrder.order_number}): ${draftItems.map((i) => `${i.quantity} ${i.unit} ${i.productName}`).join(", ")}. Total ₹${draftTotal}. Immediate payment: ₹${args.paymentAmount} (${args.paymentMethod}). Current outstanding: ₹${customer.outstanding_balance}.`,
       data: {
         customerId: customer.id,
         customerName: customer.name,
         previousOrderNumber: lastOrder.order_number,
+        repeatSnapshot: { orderId: lastOrder.id, fingerprint },
         additionalItems: args.additionalItems,
         paymentAmount: args.paymentAmount,
         paymentMethod: args.paymentMethod,
@@ -2113,7 +2147,7 @@ export async function execInvoiceCancel(
       tool: "invoice.cancel",
       status: "success",
       summary: `Cancelled invoice ${cancelled.invoice_number} (₹${cancelled.total_amount}). Stock and customer ledger have been reversed.`,
-      data: { invoice: cancelled, idempotentReplay: Boolean(cancelled.idempotentReplay) },
+      data: { customerId: cancelled.customer_id, invoice: cancelled, idempotentReplay: Boolean(cancelled.idempotentReplay) },
     };
   } catch (err) {
     if (err instanceof DhandlyError) {

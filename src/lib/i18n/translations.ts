@@ -87,6 +87,65 @@ export interface TranslationDictionary {
     savedNotice: string;
   };
   modules: {
+    customer: string;
+    billed: string;
+    paid: string;
+    outstanding: string;
+    advance: string;
+    action: string;
+    profile: string;
+    remind: string;
+    product: string;
+    unit: string;
+    status: string;
+    restock: string;
+    lowStock: string;
+    inStock: string;
+    order: string;
+    items: string;
+    source: string;
+    delivery: string;
+    total: string;
+    cancelled: string;
+    pending: string;
+    scheduled: string;
+    delivered: string;
+    pickup: string;
+    manual: string;
+    chat: string;
+    repeat: string;
+    balance: string;
+    invoice: string;
+    cash: string;
+    bankTransfer: string;
+    card: string;
+    method: string;
+    notes: string;
+    amount: string;
+    type: string;
+    delta: string;
+    balanceAfter: string;
+    date: string;
+    category: string;
+    description: string;
+    noDeliveries: string;
+    accountsSettled: string;
+    draftedPaymentReminders: string;
+    noPhoneOnFile: string;
+    searchCustomers: string;
+    openingStock: string;
+    productsDescription: string;
+    ordersDescription: string;
+    dailyDescription: string;
+    customersDescription: string;
+    switchConversation: string;
+    retryWithSameId: string;
+    session: string;
+    shop: string;
+    unavailable: string;
+    scoped: string;
+    memorySaved: string;
+    memoryCorrected: string;
     addCustomer: string;
     customerName: string;
     phone: string;
@@ -239,6 +298,65 @@ export const TRANSLATIONS: Record<SupportedLanguage, TranslationDictionary> = {
       savedNotice: "Language preference saved.",
     },
     modules: {
+      customer: "Customer",
+      billed: "Billed",
+      paid: "Paid",
+      outstanding: "Outstanding",
+      advance: "Advance",
+      action: "Action",
+      profile: "Profile",
+      remind: "Remind",
+      product: "Product",
+      unit: "Unit",
+      status: "Status",
+      restock: "Restock",
+      lowStock: "Low Stock",
+      inStock: "In Stock",
+      order: "Order #",
+      items: "Items",
+      source: "Source",
+      delivery: "Delivery",
+      total: "Total",
+      cancelled: "Cancelled",
+      pending: "Pending",
+      scheduled: "Scheduled",
+      delivered: "Delivered",
+      pickup: "Pickup",
+      manual: "Manual",
+      chat: "Chat",
+      repeat: "Repeat",
+      balance: "Balance",
+      invoice: "Invoice #",
+      cash: "Cash",
+      bankTransfer: "Bank Transfer",
+      card: "Card",
+      method: "Method",
+      notes: "Notes",
+      amount: "Amount",
+      type: "Type",
+      delta: "Delta",
+      balanceAfter: "Balance After",
+      date: "Date",
+      category: "Category",
+      description: "Description",
+      noDeliveries: "No pending deliveries for today.",
+      accountsSettled: "All customer accounts are settled.",
+      draftedPaymentReminders: "Drafted Payment Reminders",
+      noPhoneOnFile: "No phone on file",
+      searchCustomers: "Search customers...",
+      openingStock: "Opening stock",
+      productsDescription: "Authoritative prices and real-time stock levels.",
+      ordersDescription: "All confirmed orders created via chat or manual entry.",
+      dailyDescription: "Actionable daily dispatch queue and outstanding khata collection list.",
+      customersDescription: "Authoritative balances, advances & opening balances from PostgreSQL.",
+      switchConversation: "Switch conversation",
+      retryWithSameId: "Retry with same ID",
+      session: "Session",
+      shop: "Shop",
+      unavailable: "Unavailable",
+      scoped: "Scoped",
+      memorySaved: "memory saved",
+      memoryCorrected: "memory corrected",
       addCustomer: "Add Customer",
       customerName: "Customer Name",
       phone: "Phone",
@@ -502,6 +620,65 @@ export const TRANSLATIONS: Record<SupportedLanguage, TranslationDictionary> = {
       savedNotice: "ভাষার পছন্দ সংরক্ষিত হয়েছে।",
     },
     modules: {
+      customer: "গ্রাহক",
+      billed: "মোট বিল",
+      paid: "পরিশোধিত",
+      outstanding: "বকেয়া",
+      advance: "অগ্রিম",
+      action: "কাজ",
+      profile: "প্রোফাইল",
+      remind: "মনে করান",
+      product: "পণ্য",
+      unit: "একক",
+      status: "অবস্থা",
+      restock: "স্টক বাড়ান",
+      lowStock: "কম স্টক",
+      inStock: "স্টকে আছে",
+      order: "অর্ডার নম্বর",
+      items: "পণ্যসমূহ",
+      source: "উৎস",
+      delivery: "ডেলিভারি",
+      total: "মোট",
+      cancelled: "বাতিল",
+      pending: "অপেক্ষমাণ",
+      scheduled: "নির্ধারিত",
+      delivered: "পৌঁছে গেছে",
+      pickup: "দোকান থেকে সংগ্রহ",
+      manual: "হাতে লেখা",
+      chat: "চ্যাট",
+      repeat: "পুনরায়",
+      balance: "বাকি",
+      invoice: "ইনভয়েস নম্বর",
+      cash: "নগদ",
+      bankTransfer: "ব্যাংক ট্রান্সফার",
+      card: "কার্ড",
+      method: "পদ্ধতি",
+      notes: "মন্তব্য",
+      amount: "পরিমাণ",
+      type: "ধরন",
+      delta: "পরিবর্তন",
+      balanceAfter: "পরবর্তী পরিমাণ",
+      date: "তারিখ",
+      category: "বিভাগ",
+      description: "বিবরণ",
+      noDeliveries: "আজ কোনো ডেলিভারি বাকি নেই।",
+      accountsSettled: "সবার বকেয়া মিটেছে।",
+      draftedPaymentReminders: "বকেয়া আদায়ের খসড়া বার্তা",
+      noPhoneOnFile: "ফোন নম্বর নেই",
+      searchCustomers: "গ্রাহক খুঁজুন...",
+      openingStock: "শুরুর স্টক",
+      productsDescription: "পণ্যের দাম ও বর্তমান স্টক।",
+      ordersDescription: "চ্যাট ও হাতে তৈরি অর্ডারের ইতিহাস।",
+      dailyDescription: "আজকের ডেলিভারি ও বকেয়া আদায়ের তালিকা।",
+      customersDescription: "গ্রাহকদের বকেয়া ও অগ্রিমের হিসাব।",
+      switchConversation: "চ্যাট বদলান",
+      retryWithSameId: "একই আইডি দিয়ে আবার চেষ্টা করুন",
+      session: "চ্যাট",
+      shop: "দোকান",
+      unavailable: "অনুপলব্ধ",
+      scoped: "নির্দিষ্ট স্মৃতি",
+      memorySaved: "স্মৃতি সংরক্ষিত",
+      memoryCorrected: "স্মৃতি সংশোধিত",
       addCustomer: "গ্রাহক যোগ করুন",
       customerName: "গ্রাহকের নাম",
       phone: "ফোন",
@@ -765,6 +942,65 @@ export const TRANSLATIONS: Record<SupportedLanguage, TranslationDictionary> = {
       savedNotice: "भाषा प्राथमिकता सहेजी गई।",
     },
     modules: {
+      customer: "ग्राहक",
+      billed: "कुल बिल",
+      paid: "भुगतान",
+      outstanding: "बकाया",
+      advance: "अग्रिम",
+      action: "कार्रवाई",
+      profile: "प्रोफ़ाइल",
+      remind: "याद दिलाएँ",
+      product: "उत्पाद",
+      unit: "इकाई",
+      status: "स्थिति",
+      restock: "स्टॉक बढ़ाएँ",
+      lowStock: "कम स्टॉक",
+      inStock: "स्टॉक में है",
+      order: "ऑर्डर नंबर",
+      items: "सामान",
+      source: "स्रोत",
+      delivery: "डिलीवरी",
+      total: "कुल",
+      cancelled: "रद्द",
+      pending: "लंबित",
+      scheduled: "निर्धारित",
+      delivered: "पहुंचाया गया",
+      pickup: "दुकान से लें",
+      manual: "मैन्युअल",
+      chat: "चैट",
+      repeat: "दोबारा",
+      balance: "शेष",
+      invoice: "चालान नंबर",
+      cash: "नकद",
+      bankTransfer: "बैंक ट्रांसफ़र",
+      card: "कार्ड",
+      method: "तरीका",
+      notes: "नोट",
+      amount: "राशि",
+      type: "प्रकार",
+      delta: "बदलाव",
+      balanceAfter: "बाद का शेष",
+      date: "तारीख",
+      category: "श्रेणी",
+      description: "विवरण",
+      noDeliveries: "आज कोई डिलीवरी बाकी नहीं है।",
+      accountsSettled: "सभी का हिसाब चुकता है।",
+      draftedPaymentReminders: "भुगतान के लिए मसौदे",
+      noPhoneOnFile: "फ़ोन नंबर नहीं है",
+      searchCustomers: "ग्राहक खोजें...",
+      openingStock: "शुरुआती स्टॉक",
+      productsDescription: "उत्पादों की कीमत और मौजूदा स्टॉक।",
+      ordersDescription: "चैट और मैन्युअल ऑर्डर का इतिहास।",
+      dailyDescription: "आज की डिलीवरी और बकाया वसूली की सूची।",
+      customersDescription: "ग्राहकों के बकाये और अग्रिम का हिसाब।",
+      switchConversation: "चैट बदलें",
+      retryWithSameId: "उसी आईडी से फिर प्रयास करें",
+      session: "सत्र",
+      shop: "दुकान",
+      unavailable: "उपलब्ध नहीं",
+      scoped: "सीमित स्मृति",
+      memorySaved: "यादें सहेजी गईं",
+      memoryCorrected: "यादें सुधारी गईं",
       addCustomer: "ग्राहक जोड़ें",
       customerName: "ग्राहक का नाम",
       phone: "फ़ोन",

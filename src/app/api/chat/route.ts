@@ -1,3 +1,4 @@
+import { actionSummary } from "@/lib/i18n/chat-actions";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireShopContext } from "@/lib/auth/context";
@@ -26,6 +27,7 @@ import type { ExecutedAction } from "@/lib/types";
 const ChatPostSchema = z
   .object({
     message: z.string().min(1).max(2000),
+    language: z.enum(["en", "hi", "bn"]).optional(),
     conversationId: z.string().optional(),
     messageId: z.string().uuid().optional(),
     confirmAction: z
@@ -71,7 +73,10 @@ async function executeConfirmedPendingAction(
     case "order.create":
       return execOrderCreate(toolCtx, { ...validatedArgs, idempotencyKey });
     case "order.repeat":
-      return execOrderRepeat(toolCtx, {
+      return execOrderRepeat({
+        ...toolCtx,
+        repeatSnapshot: validatedArgs.repeatSnapshot as ToolExecutionContext["repeatSnapshot"],
+      }, {
         ...(validatedArgs as { customerNameOrId: string }),
         idempotencyKey,
         confirmExecute: true,
@@ -112,6 +117,10 @@ export async function POST(req: NextRequest) {
 
     const body = ChatPostSchema.parse(await req.json());
 
+    const langCookie = req.cookies.get("dhandly_lang")?.value;
+    const rawLang = body.language || langCookie;
+    const language = rawLang === "bn" || rawLang === "hi" ? rawLang : "en";
+
     if (body.confirmAction) {
       const token = body.confirmAction.confirmationToken.trim();
       const claimed = await claimPendingConfirmation({
@@ -123,7 +132,9 @@ export async function POST(req: NextRequest) {
 
       if (body.confirmAction.decision === "cancel") {
         await finalizePendingConfirmation({ shopId: ctx.shop.id, token, status: "cancelled" });
-        const cancelMsg = `Cancelled pending action (${claimed.actionName}). No business records were changed.`;
+        const cancelMsg = language === "bn" ? "খসড়া বাতিল হয়েছে। কোনো হিসাব বদলায়নি।"
+          : language === "hi" ? "मसौदा रद्द हुआ। खाते में कोई बदलाव नहीं हुआ।"
+          : `Cancelled pending action (${claimed.actionName}). No business records were changed.`;
         await appendChatMessage(ctx.shop.id, claimed.conversationId, "assistant", cancelMsg);
         return NextResponse.json({
           conversationId: claimed.conversationId,
@@ -180,6 +191,7 @@ export async function POST(req: NextRequest) {
         throw new DhandlyError(action.summary, "FORBIDDEN");
       }
 
+      action.summary = actionSummary(action, language);
       if (!action.data?.idempotentReplay) {
         await appendChatMessage(
           ctx.shop.id,
@@ -253,6 +265,7 @@ export async function POST(req: NextRequest) {
           status: action.status === "success" ? "confirmed" : "failed",
         });
 
+        action.summary = actionSummary(action, language);
         if (!action.data?.idempotentReplay) {
           await appendChatMessage(
             ctx.shop.id,
@@ -359,6 +372,7 @@ export async function POST(req: NextRequest) {
         }
       );
 
+      action.summary = actionSummary(action, language);
       if (!action.data?.idempotentReplay) {
         await appendChatMessage(ctx.shop.id, body.conversationId, "assistant", action.summary, [action]);
       }
@@ -376,10 +390,6 @@ export async function POST(req: NextRequest) {
         },
       });
     }
-
-    const langCookie = req.cookies.get("dhandly_lang")?.value;
-    const rawLang = (body as { language?: string }).language || langCookie;
-    const language = rawLang === "bn" || rawLang === "hi" ? rawLang : "en";
 
     const response = await runBusinessAssistantTurn({
       shop: ctx.shop,
