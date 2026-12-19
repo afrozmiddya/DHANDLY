@@ -31,7 +31,7 @@
 | Resource | Open |
 | --- | --- |
 | Live application | [DHANDLY](https://dhandly.vercel.app/) · [Shop workspace](https://dhandly.vercel.app/app) |
-| Video | [Anatomy of an AI Transaction — DHANDLY architecture overview](https://drive.google.com/file/d/1NBEEhfQcQmL_y5DmHxlrT1WGc4WOMa3e/view?usp=sharing) |
+| Video overview (7:34) | [Anatomy of an AI Transaction — DHANDLY architecture overview](https://drive.google.com/file/d/1NBEEhfQcQmL_y5DmHxlrT1WGc4WOMa3e/view?usp=sharing) |
 | Presentation | [Techy High’s seven-slide deck (PDF)](https://github.com/afrozmiddya/DHANDLY/blob/main/docs/slides.pdf) |
 | Buildathon 2026 | [PS-02 · Digital Khata for Neighbourhood Retail](https://www.buildathon.studio1hq.com/problem-statements) |
 
@@ -391,7 +391,7 @@ The [CI workflow](https://github.com/afrozmiddya/DHANDLY/blob/main/.github/workf
 - [x] Link the live application, video overview and presentation.
 - [x] Document how Geniffy saves, retrieves and updates customer context.
 - [x] Include the environment template and local setup instructions.
-- [ ] Confirm the submitted video shows the complete save, return, retrieve and continue workflow within three minutes.
+- [ ] Add a separate three-minute demo showing save, return, retrieve and continue. The linked 7:34 video is an architecture overview.
 - [ ] Confirm submission of the developer feedback form.
 
 ### Pre-existing work disclosure
