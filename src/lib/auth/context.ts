@@ -74,11 +74,12 @@ export async function requireAdminContext(): Promise<AdminContext> {
   if (appRole !== "admin") {
     const admin = createSupabaseAdminClient();
     if (admin) {
-      const { data: adminRow } = await admin
+      const { data: adminRow, error: lookupError } = await admin
         .from("platform_admins")
         .select("user_id")
         .eq("user_id", user.id)
         .maybeSingle();
+      if (lookupError) throw new DhandlyError("Cannot verify platform role.", "SERVICE_UNAVAILABLE");
       if (adminRow) {
         return {
           userId: user.id,
@@ -88,6 +89,7 @@ export async function requireAdminContext(): Promise<AdminContext> {
         };
       }
     }
+    if (!admin) throw new DhandlyError("Cannot verify platform role.", "SERVICE_UNAVAILABLE");
     throw new DhandlyError("Forbidden: Admin privileges required.", "FORBIDDEN");
   }
 

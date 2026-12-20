@@ -59,7 +59,7 @@ export async function GET() {
 
   return NextResponse.json({
     product: "DHANDLY",
-    status: "ok",
+    status: [dbConnected, schemaReady, redisReady].includes(false) ? "degraded" : "ok",
     integrations: {
       ...status,
       redisConfigured: Boolean(redisUrl && redisToken),

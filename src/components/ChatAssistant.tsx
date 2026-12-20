@@ -16,6 +16,7 @@ import {
   User,
 } from "lucide-react";
 import type { ChatTurnResponse, ExecutedAction } from "@/lib/types";
+import { rejectsDraft } from "@/lib/ai/repeat-intent";
 import { useLanguage } from "@/lib/i18n/context";
 
 interface UiMessage {
@@ -81,18 +82,13 @@ export function ChatAssistant({
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   function hydrateMessages(
-    raw: Array<{ id: string; role: string; content: string; action_results?: ExecutedAction[] }>
+    raw: Array<{ id: string; role: string; content: string; action_results?: ExecutedAction[] }>, activeToken: string | null
   ) {
     const rawMsgs = raw.filter(
       (m) => m.role === "user" || m.role === "assistant"
     ) as Array<{ id: string; role: "user" | "assistant"; content: string; action_results?: ExecutedAction[] }>;
-    const confirmedIdx = rawMsgs.findLastIndex(
-      (m) =>
-        Array.isArray(m.action_results) &&
-        m.action_results.some((a) => a.status === "success")
-    );
     setMessages(
-      rawMsgs.map((m, idx) => {
+      rawMsgs.map((m) => {
         const actions = Array.isArray(m.action_results) ? m.action_results : undefined;
         const pendingAct = actions?.find((a) => a.status === "needs_confirmation");
         const pendingToken = (pendingAct?.data as { confirmationToken?: string } | undefined)
@@ -103,7 +99,7 @@ export function ChatAssistant({
           content: m.content,
           actions,
           pendingConfirmation:
-            pendingAct && pendingToken && idx > confirmedIdx
+            pendingAct && pendingToken && pendingToken === activeToken
               ? {
                   token: pendingToken,
                   actionName: pendingAct.tool,
@@ -136,7 +132,7 @@ export function ChatAssistant({
           setConversationId(activeId);
         }
         if (Array.isArray(data?.messages)) {
-          hydrateMessages(data.messages);
+          hydrateMessages(data.messages, data.activeToken);
         }
       })
       .catch(() => { if (version === historyVersion.current) setHistoryState("error"); });
@@ -182,7 +178,8 @@ export function ChatAssistant({
           Boolean(data.error?.includes("already recorded a financial mutation"));
         if (isConflictOrAlreadyMutated) {
           setMessages((prev) => [
-            ...prev.filter((m) => m.retrySubmission?.messageId !== messageId),
+            ...prev.filter((m) => m.retrySubmission?.messageId !== messageId)
+          .map(m => data.pendingConfirmation || rejectsDraft(trimmed) ? { ...m, pendingConfirmation: undefined } : m),
             {
               id: `err-${messageId}`,
               role: "assistant",
@@ -506,7 +503,7 @@ export function ChatAssistant({
                   : "rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2.5 text-sm text-slate-800"
               }`}
             >
-              <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
+              <p className="whitespace-pre-wrap leading-relaxed">{msg.role === "assistant" ? msg.content.replace(/\*\*([^*]+)\*\*/g, "$1") : msg.content}</p>
 
               {msg.retrySubmission && (
                 <button
@@ -548,6 +545,7 @@ export function ChatAssistant({
               {msg.actions && msg.actions.length > 0 && (
                 <div className="space-y-1.5 pt-1">
                   {msg.actions.map((act, idx) => {
+                    if (act.status === "needs_confirmation" && act.summary === msg.content) return null;
                     const pdfUrl =
                       act.status === "success" &&
                       act.data &&

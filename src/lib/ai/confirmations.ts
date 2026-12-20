@@ -7,6 +7,7 @@ import { computePayloadHash, DhandlyError } from "@/lib/db/repository";
 export const CONFIRMATION_TTL_MS = 15 * 60 * 1000;
 
 export const CONFIRMATION_GATED_ACTIONS = new Set([
+  "product.update",
   "order.create",
   "order.repeat",
   "order.correct",

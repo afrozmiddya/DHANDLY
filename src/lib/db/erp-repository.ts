@@ -1,3 +1,4 @@
+import { businessDate } from "@/lib/business-date";
 import { randomUUID } from "node:crypto";
 import { getIntegrationStatus } from "@/lib/env";
 import { createSupabaseAdminClient } from "@/lib/supabase/server";
@@ -482,7 +483,7 @@ export async function createStandaloneInvoice(input: CreateStandaloneInvoiceInpu
 
   const settings = await getBusinessSettings(input.shopId);
   const now = new Date().toISOString();
-  const invDate = input.invoiceDate || now.slice(0, 10);
+  const invDate = input.invoiceDate || businessDate(now);
   const dueDate = input.dueDate || invDate;
 
   if (shouldUseLocal()) {
@@ -1041,7 +1042,7 @@ export async function createProductReturn(input: {
   const status = input.status ?? "accepted";
   const restoreStock = input.restoreStock !== false;
   const settlementType = input.settlementType ?? "advance";
-  const returnNumber = `RET-${now.slice(0, 10).replace(/-/g, "")}-${randomUUID().slice(0, 5).toUpperCase()}`;
+  const returnNumber = `RET-${businessDate(now).replace(/-/g, "")}-${randomUUID().slice(0, 5).toUpperCase()}`;
 
   if (shouldUseLocal()) {
     const ds = getOrCreateShopDataset(input.shopId);
@@ -1452,7 +1453,7 @@ export async function createPurchase(
 ): Promise<Purchase & { idempotentReplay?: boolean }> {
   if (input.items.length === 0) throw new DhandlyError("Purchase must contain at least one item.", "VALIDATION");
   const now = new Date().toISOString();
-  const purDate = input.purchaseDate || now.slice(0, 10);
+  const purDate = input.purchaseDate || businessDate(now);
   const purchaseNumber = `PUR-${purDate.replace(/-/g, "")}-${randomUUID().slice(0, 5).toUpperCase()}`;
 
   let subtotalPaise = 0;
@@ -2020,7 +2021,7 @@ export async function returnPurchaseItems(
       debit: returnAmount,
       credit: 0,
       description: `Purchase return on ${pur.purchase_number}${input.reason ? `: ${input.reason}` : ""}`,
-      entry_date: now.slice(0, 10),
+      entry_date: businessDate(now),
       created_at: now,
     });
 
@@ -2125,7 +2126,7 @@ export async function returnPurchaseItems(
     debit_amount: returnAmount,
     credit_amount: 0,
     description: `Purchase return on ${pur.purchase_number}${input.reason ? `: ${input.reason}` : ""}`,
-    entry_date: now.slice(0, 10),
+    entry_date: businessDate(now),
   });
 
   await logActivity(shopId, {

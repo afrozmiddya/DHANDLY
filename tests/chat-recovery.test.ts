@@ -5,7 +5,10 @@ import { getOrCreateConversation, appendChatMessage, createCustomer, createProdu
 import { execInvoiceCancel, execOrderRepeat } from "@/lib/ai/tools";
 import { cancelledRepeatRequest, requestsCancelledRepeat } from "@/lib/ai/repeat-intent";
 import { validateCancelAuthorization } from "@/lib/ai/authorization";
-import { POST } from "@/app/api/chat/route";
+import { createPendingConfirmation } from "@/lib/ai/confirmations";
+import { execOrderCreate, execProductUpdate } from "@/lib/ai/tools";
+import { updateProduct } from "@/lib/db/repository";
+import { GET, POST } from "@/app/api/chat/route";
 
 vi.mock("@/lib/auth/context", () => ({
   requireShopContext: async () => ({ shop: getOrCreateShopDataset(shopId).shop, userId, role: "owner" }),
@@ -40,6 +43,34 @@ describe("Cancelled order recovery", () => {
     vi.stubGlobal("fetch", vi.fn(() => { throw new Error("Unexpected network call"); }));
   });
   afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+  it("cannot change the catalogue for a sale or charge a changed price", async () => {
+    const {ctx, rice, customer, stock, due} = await seed();
+    const conv = await getOrCreateConversation(shopId,userId);
+    const userMessage = name + " ordered 3 kg QA Audit Rice on credit";
+    const context = {...ctx, conversationId:conv.id, userMessage, requireConfirmation:true};
+    const product = {productNameOrId:rice.id, price:1};
+    const sale = await execProductUpdate({...context,userMessage:"Ratan ko 2 kg rice de do rate ₹1/kg"}, product);
+    expect(sale.status).toBe("needs_clarification");
+    expect((await execProductUpdate({...context,userMessage:"Change catalogue price of QA Audit Rice to ₹1"},product)).status).toBe("needs_confirmation");
+    const draft = await execOrderCreate(context,{customerNameOrId:customer.id,items:[{productNameOrId:rice.id,quantity:3}]});
+    expect(draft.data?.draftTotal).toBe(180);
+    const {token} = await createPendingConfirmation({shopId,userId,conversationId:conv.id,actionName:draft.tool,
+      description:draft.summary,validatedArgs:draft.data!.validatedArgs as Record<string,unknown>,originalUserMessage:userMessage});
+    await appendChatMessage(shopId,conv.id,"assistant",draft.summary,[{...draft,data:{...draft.data,confirmationToken:token}}]);
+    const read = async () => (await GET(new NextRequest("http://localhost/api/chat?conversationId="+conv.id))).json();
+    expect((await read()).activeToken).toBe(token);
+    await updateProduct(shopId,rice.id,{price:75});
+    const result = await post({message:"Confirm",conversationId:conv.id,confirmAction:{confirmationToken:token,decision:"confirm"}});
+    expect((await result.json()).actions[0].data.changed).toBe(true);
+    expect((await read()).activeToken).toBeNull();
+    expect(await stock()).toBe(17);
+    expect(await due()).toBe(180);
+  });
+  it.each(["INV-1 বাতিল না করে রেখে দাও","INV-1 cancel koro na"])("blocks ambiguous cancellation %s",userMessage=>{
+    expect(validateCancelAuthorization({userMessage,invoiceNumber:"INV-1"}).ok).toBe(false);
+  });
+  it.each(["ওই বাতিল অর্ডারটা আবার কোরো না","আগে বাতিল করা অর্ডারটা আবার কত টাকার ছিল","Show my cancelled order again"])("no repeat for %s",msg=>expect(requestsCancelledRepeat(msg)).toBe(false));
+  it.each(["cancel wala order fir se kar do","Repeat my cancelled order please?"])("repeat for %s",msg=>expect(requestsCancelledRepeat(msg)).toBe(true));
   it("cancels in Hindi, drafts without writing, then confirms the exact original once", async () => {
     const { first, cancel, stock, due, customer } = await seed();
     expect((await cancel(first.invoiceNumber,true)).status).toBe("needs_confirmation");

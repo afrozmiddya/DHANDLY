@@ -1,3 +1,4 @@
+import { businessDate } from "@/lib/business-date";
 import { PDFDocument, rgb } from "pdf-lib";
 import {
   buildNotoFontFaceCss,
@@ -74,7 +75,7 @@ export async function generateCustomerLedgerPdfBytes(params: {
       .filter(Boolean)
       .join(" ")
   );
-  if (hasUnicode) {
+  if (hasUnicode || entries.length > 35) {
     return await renderHtmlToPdfBytes(html);
   }
 
@@ -137,6 +138,7 @@ export async function generateCustomerLedgerPdfBytes(params: {
 export async function generateSummaryReportPdfBytes(params: {
   shop: Shop;
   reportType: "sales" | "dues";
+  period?: string;
   kpis: {
     todaysSales: number;
     totalRevenue: number;
@@ -147,7 +149,7 @@ export async function generateSummaryReportPdfBytes(params: {
   customersWithDues: CustomerWithBalance[];
 }): Promise<Uint8Array> {
   const { shop, reportType, kpis, customersWithDues } = params;
-  const heading = reportType === "dues" ? "Customer Dues Report" : "Sales & Collections Report";
+  const heading = reportType === "dues" ? "Customer Dues Report" : "Sales & Collections" + (params.period ? " (" + params.period + ")" : " Report");
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -170,14 +172,14 @@ export async function generateSummaryReportPdfBytes(params: {
 </head>
 <body>
   <h1>${escapeHtml(shop.name)} — ${escapeHtml(heading)}</h1>
-  <div class="sub">Generated: ${escapeHtml(new Date().toISOString().slice(0, 10))}</div>
+  <div class="sub">Generated: ${escapeHtml(businessDate())}</div>
   ${
     reportType === "sales"
       ? `<ul class="kpi-list">
       <li><span>Today's Sales</span><strong>${escapeHtml(fmtRs(kpis.todaysSales))}</strong></li>
       <li><span>Total Revenue</span><strong>${escapeHtml(fmtRs(kpis.totalRevenue))}</strong></li>
       <li><span>Total Payments Received</span><strong>${escapeHtml(fmtRs(kpis.totalPaymentsReceived))}</strong></li>
-      <li><span>Total Outstanding Dues</span><strong>${escapeHtml(fmtRs(kpis.totalOutstanding))}</strong></li>
+      <li><span>Current Outstanding Dues</span><strong>${escapeHtml(fmtRs(kpis.totalOutstanding))}</strong></li>
       <li><span>Total Expenses</span><strong>${escapeHtml(fmtRs(kpis.totalExpenses))}</strong></li>
     </ul>`
       : `<table>
@@ -209,7 +211,7 @@ export async function generateSummaryReportPdfBytes(params: {
       .filter(Boolean)
       .join(" ")
   );
-  if (hasUnicode) {
+  if (hasUnicode || (reportType === "dues" && customersWithDues.length > 35)) {
     return await renderHtmlToPdfBytes(html);
   }
 
@@ -230,7 +232,7 @@ export async function generateSummaryReportPdfBytes(params: {
   });
   y -= 22;
 
-  page.drawText(`Generated: ${new Date().toISOString().slice(0, 10)}`, {
+  page.drawText(`Generated: ${businessDate()}`, {
     x: 42,
     y,
     size: 9,
@@ -244,7 +246,7 @@ export async function generateSummaryReportPdfBytes(params: {
       `Today's Sales: ${fmtRs(kpis.todaysSales)}`,
       `Total Revenue: ${fmtRs(kpis.totalRevenue)}`,
       `Total Payments Received: ${fmtRs(kpis.totalPaymentsReceived)}`,
-      `Total Outstanding Dues: ${fmtRs(kpis.totalOutstanding)}`,
+      `Current Outstanding Dues: ${fmtRs(kpis.totalOutstanding)}`,
       `Total Expenses: ${fmtRs(kpis.totalExpenses)}`,
     ];
     for (const line of lines) {

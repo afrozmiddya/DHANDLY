@@ -1,3 +1,4 @@
+import { businessDate } from "@/lib/business-date";
 import {
   listActivityLogs,
   listExpenses,
@@ -15,7 +16,7 @@ import {
 
 function inDateRange(dateValue: string | null | undefined, fromDate?: string, toDate?: string): boolean {
   if (!fromDate && !toDate) return true;
-  const d = (dateValue || "").slice(0, 10);
+  const d = businessDate(dateValue || "");
   if (!d) return false;
   if (fromDate && d < fromDate) return false;
   if (toDate && d > toDate) return false;
@@ -42,7 +43,7 @@ export async function getDashboardSummary(
       listActivityLogs(shopId, 15),
     ]);
 
-  const today = new Date().toISOString().slice(0, 10);
+  const today = businessDate();
 
   const activeInvoices = invoices.filter(
     (i) =>
@@ -51,10 +52,10 @@ export async function getDashboardSummary(
       i.status !== "draft" &&
       inDateRange(i.invoice_date || i.created_at, fromDate, toDate)
   );
-  const todaysInvoices = activeInvoices.filter((i) => (i.invoice_date || i.created_at).slice(0, 10) === today);
+  const todaysInvoices = activeInvoices.filter((i) => businessDate(i.invoice_date || i.created_at) === today);
   const todaysOrders = orders.filter(
     (o) =>
-      o.created_at.slice(0, 10) === today &&
+      businessDate(o.created_at) === today &&
       o.status !== "cancelled" &&
       inDateRange(o.created_at, fromDate, toDate)
   );
@@ -115,10 +116,13 @@ export async function getDashboardSummary(
     (p) => p.is_active && p.stock_qty <= p.low_stock_threshold
   );
 
+  const overdueDeliveries = orders.filter(o => o.status !== "cancelled" &&
+    (o.delivery_status === "pending" || o.delivery_status === "scheduled") &&
+    o.delivery_date && o.delivery_date < today);
   const todaysDeliveries = orders.filter(
     (o) =>
       o.status !== "cancelled" &&
-      o.delivery_status !== "delivered" &&
+      o.delivery_status !== "delivered" && o.delivery_status !== "pickup" &&
       (o.delivery_date === today || !o.delivery_date)
   );
 
@@ -133,7 +137,7 @@ export async function getDashboardSummary(
 
   const todaysPaymentsReceived = Number(
     payments
-      .filter((p) => p.paid_at.slice(0, 10) === today)
+      .filter((p) => businessDate(p.paid_at) === today)
       .reduce((sum, p) => sum + (p.is_reversal ? -Number(p.amount) : Number(p.amount)), 0)
       .toFixed(2)
   );
@@ -169,13 +173,14 @@ export async function getDashboardSummary(
       inventoryValuation,
       customersWithDuesCount: customersWithDues.length,
       lowStockCount: lowStockProducts.length,
-      pendingDeliveriesCount: todaysDeliveries.length,
+      pendingDeliveriesCount: todaysDeliveries.length + overdueDeliveries.length,
       totalExpenses,
-      totalInvoices: invoices.length,
+      totalInvoices: activeInvoices.length,
     },
     customersWithDues,
     topCustomers,
     lowStockProducts,
+    overdueDeliveries,
     todaysDeliveries,
     todaysCollections,
     recentActivity: activityLogs,

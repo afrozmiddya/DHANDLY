@@ -1,11 +1,21 @@
 import type { PriorContextMessage } from "./authorization";
 
-const cancellation = /\bcancell?ed\b|\b(?:cancel|void)\s+(?:kiya|ki|kara|kora)\b|বাতিল|ক্যানসেল|ক্যান্সেল|रद्द|क[ैे]ं?सि?ल/iu;
-const repeat = /\b(?:repeat|recreate|reorder|again|re-create|phir|dobara|dubara|abar)\b|আবার|ফের|পুনরায়|फिर|दोबारा|दुबारा|वापस बन/iu;
-const negative = /\b(?:never|don't|do not|don't want|mat|nahi|only tell|just tell|just asking)\b|করবে না|করো না|দিও না|শুধু বল|मत |नहीं|सिर्फ बत|[?？]/iu;
+const cancellation = /\bcancell?ed\b|\b(?:cancel|void)\s+(?:kiya|ki|kara|kora|wala)\b|বাতিল|ক্যানসেল|ক্যান্সেল|रद्द|क[ैे]ं?सि?ल/iu;
+const repeat = /\b(?:repeat|recreate|reorder|again|re-create|phir|fir|dobara|dubara|abar)\b|আবার|ফের|পুনরায়|फिर|दोबारा|दुबारा|वापस बन/iu;
+const negative = /\b(?:never|don't|do not|don't want|mat|nahi|only tell|just tell|just asking)\b|করবে না|করো না|দিও না|শুধু বল|मत |नहीं|सिर्फ बत|কোরো না|না করে|করিস না|কত|দাম বল|\b(?:show|what|how much|history|view|koro na|karna mat)\b/iu;
+
+export function rejectsDraft(text: string) {
+  return /^cancel[.! ]*$/i.test(text.trim()) || /(?:^\s*(?:no|stop|না|नहीं)(?:[,.!। ]|$)|\b(?:don['’]t|do not|never|mat karo|koro na|cancel (?:this|the) draft)\b|কোরো না|করো না|করবে না|দিও না|না করে|मत (?:कर|बना)|नहीं करना)/iu.test(text);
+}
+
+export function readOnlyOrderRequest(text: string) {
+  return rejectsDraft(text) || (cancellation.test(text) && negative.test(text)) ||
+    /(?:শুধু দাম|सिर्फ दाम|only (?:tell|show)|just (?:tell|show))/iu.test(text);
+}
 
 export function requestsCancelledRepeat(text: string) {
-  return cancellation.test(text) && repeat.test(text) && !negative.test(text);
+  return cancellation.test(text) && repeat.test(text) && !negative.test(text) && !rejectsDraft(text) &&
+    (!/[?？]/.test(text) || /^\s*(?:repeat|reorder|recreate)\b/i.test(text));
 }
 
 export function isShortApproval(text: string) {

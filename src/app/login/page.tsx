@@ -1,5 +1,6 @@
 "use client";
 
+import { notifySessionChange } from "@/lib/auth/session-sync";
 import React, { useState } from "react";
 import Link from "next/link";
 import { DhandlyLogo } from "@/components/DhandlyLogo";
@@ -27,10 +28,12 @@ export default function LoginPage() {
     setMessage(null);
     try {
       if (mode === "signin") {
-        const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+        const { error } = await supabase.auth.signInWithPassword({ email, password });
         if (error) throw error;
-        const role = data.user?.app_metadata?.role;
-        window.location.href = role === "admin" ? "/admin" : "/app";
+        notifySessionChange();
+        const route = await fetch("/api/auth/destination", { cache: "no-store" });
+        if (!route.ok) throw new Error("Cannot verify your account role. Please retry.");
+        window.location.replace((await route.json()).destination === "/admin" ? "/admin" : "/app");
       } else {
         const { error } = await supabase.auth.signUp({
           email,

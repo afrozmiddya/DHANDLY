@@ -1,4 +1,4 @@
-import { cancelledRepeatRequest } from "./repeat-intent";
+import { cancelledRepeatRequest, readOnlyOrderRequest } from "./repeat-intent";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
@@ -62,6 +62,8 @@ export interface ToolExecutionContext {
   operationCounters?: Record<string, number>;
   requireConfirmation?: boolean;
   // Only set by the server after it claims the stored confirmation.
+  approvedOrder?: string;
+  approvedProduct?: string;
   repeatSnapshot?: { orderId: string; fingerprint: string };
   onMemorySaved?: () => void;
   onMemoryCorrected?: () => void;
@@ -72,6 +74,10 @@ function checkToolRole(
   toolName: string,
   allowedRoles: Array<"owner" | "manager" | "staff">
 ): ExecutedAction | null {
+  if (ctx.requireConfirmation && readOnlyOrderRequest(ctx.userMessage || "") &&
+      ["order.create", "order.repeat", "order.add_item", "order.correct", "product.update", "invoice.cancel"].includes(toolName)) {
+    return { tool: toolName, status: "needs_clarification", summary: "No changes made. Please ask for a quote or specify the order to view." };
+  }
   const role = ctx.role;
   if (!role || !["owner", "manager", "staff"].includes(role)) {
     return {
@@ -506,7 +512,22 @@ export async function execProductUpdate(
     };
   }
 
+  const product = resolved.match;
+  const version = JSON.stringify([product.id, product.name, product.unit, product.price, product.stock_qty]);
+  if (ctx.requireConfirmation) {
+    if (args.price !== undefined && !/(?:catalog(?:ue)?|permanent|selling price|price list|স্থায়ী|ক্যাটালগ|বিক্রয়মূল্য|स्थायी|कैटलॉग|बिक्री मूल्य)/iu.test(ctx.userMessage || "")) {
+      return { tool: "product.update", status: "needs_clarification",
+        summary: "Is this a one-time sale price or a permanent catalogue change? No price was changed." };
+    }
+    return { tool: "product.update", status: "needs_confirmation",
+      summary: `Change the catalogue for all future sales of ${product.name}? Price ₹${product.price} → ₹${args.price ?? product.price}/${product.unit}. Stock ${product.stock_qty} → ${Number(product.stock_qty) + (args.addStock ?? 0)} ${product.unit}.`,
+      data: { validatedArgs: { ...args, productNameOrId: product.id, version } } };
+  }
+  if (ctx.approvedProduct !== undefined && version !== ctx.approvedProduct) {
+    return { tool: "product.update", status: "needs_clarification", summary: "Product changed. Request a new preview." };
+  }
   const updated = await updateProduct(ctx.shop.id, resolved.match.id, {
+    approvedVersion: ctx.approvedProduct,
     price: args.price,
     addStock: args.addStock,
     notes: args.notes,
@@ -664,6 +685,13 @@ export async function execOrderCreate(
     }
   }
 
+  const quote = JSON.stringify([customer?.id ?? null, customer?.name ?? args.customerNameOrId,
+    resolvedItems.map(i => [i.productId, i.name, i.unit, i.quantity, i.unitPrice]),
+    args.paymentAmount, args.paymentMethod]);
+  if (ctx.approvedOrder !== undefined && ctx.approvedOrder !== quote) {
+    return { tool: "order.create", status: "needs_clarification", data: { changed: true },
+      summary: "Order details or prices changed. Please request a fresh preview." };
+  }
   if (ctx.requireConfirmation) {
     const insufficient = resolvedItems.find((i) => i.stockQty < i.quantity);
     if (insufficient) {
@@ -691,12 +719,14 @@ export async function execOrderCreate(
         actionName: "order.create",
         customerId: customer?.id,
         customerName: customerLabel,
+        currentOutstanding: customer?.outstanding_balance ?? 0,
         items: resolvedItems,
         draftTotal,
         paymentAmount: args.paymentAmount,
         paymentMethod: args.paymentMethod,
         validatedArgs: {
           customerNameOrId: customer?.id || args.customerNameOrId.trim(),
+          quote,
           createCustomerIfMissing: !customer,
           items: resolvedItems.map((i) => ({ productNameOrId: i.productId, quantity: i.quantity })),
           paymentAmount: args.paymentAmount,
@@ -722,7 +752,8 @@ export async function execOrderCreate(
       shopId: ctx.shop.id,
       customerId: customer?.id,
       newCustomerName: customer ? undefined : args.customerNameOrId.trim(),
-      items: resolvedItems.map((i) => ({ productId: i.productId, quantity: i.quantity })),
+      items: resolvedItems.map((i) => ({ productId: i.productId, quantity: i.quantity,
+        expected: { price: i.unitPrice, unit: i.unit, name: i.name } })),
       paymentAmount: args.paymentAmount,
       paymentMethod: args.paymentMethod,
       deliveryDate: args.deliveryDate,
@@ -930,7 +961,8 @@ export async function execOrderRepeat(
   const txResult = await createOrderTransaction({
     shopId: ctx.shop.id,
     customerId: customer.id,
-    items: draftItems.map((i) => ({ productId: i.productId, quantity: i.quantity })),
+    items: draftItems.map((i) => ({ productId: i.productId, quantity: i.quantity,
+        expected: { price: i.unitPrice, unit: i.unit, name: i.productName } })),
     paymentAmount: args.paymentAmount,
     paymentMethod: args.paymentMethod,
     source: "repeat",

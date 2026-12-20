@@ -1,4 +1,5 @@
 "use client";
+import { useSessionSync, signOutEveryTab } from "@/lib/auth/session-sync";
 
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
@@ -85,6 +86,7 @@ const ADMIN_NAV: Array<{
 ];
 
 export function AdminConsole() {
+  useSessionSync();
   const [section, setSection] = useState<AdminSection>("overview");
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [shops, setShops] = useState<AdminShop[]>([]);
@@ -111,8 +113,9 @@ export function AdminConsole() {
         fetch("/api/admin/shops"),
         fetch("/api/admin/users"),
       ]);
-      if (sRes.ok) setShops((await sRes.json()).shops || []);
-      if (uRes.ok) setUsers((await uRes.json()).users || []);
+      if (!sRes.ok || !uRes.ok) throw new Error("Unable to load platform shops or users. Please retry.");
+      setShops((await sRes.json()).shops || []);
+      setUsers((await uRes.json()).users || []);
     } catch (err) {
       setError({ status: 500, message: err instanceof Error ? err.message : "Failed to load admin console" });
     }
@@ -136,8 +139,7 @@ export function AdminConsole() {
   }
 
   async function handleLogout() {
-    await fetch("/api/auth/logout", { method: "POST" });
-    window.location.href = "/login";
+    await signOutEveryTab();
   }
 
   if (error) {

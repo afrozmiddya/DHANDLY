@@ -36,7 +36,7 @@ const CreateInvoiceSchema = z.object({
 export async function GET() {
   try {
     const ctx = await requireShopContext();
-    const invoices = await listInvoices(ctx.shop.id);
+    const invoices = await listInvoices(ctx.shop.id, true);
     return NextResponse.json({ invoices });
   } catch (err) {
     return handleApiError(err);

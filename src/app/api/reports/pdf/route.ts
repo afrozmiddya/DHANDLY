@@ -15,10 +15,15 @@ export async function GET(req: NextRequest) {
     const fromDate = req.nextUrl.searchParams.get("from") || undefined;
     const toDate = req.nextUrl.searchParams.get("to") || undefined;
 
+    if ([fromDate,toDate].some(d => d && (!/^\d{4}-\d{2}-\d{2}$/.test(d) || !Number.isFinite(Date.parse(d)) || new Date(d).toISOString().slice(0,10) !== d)) ||
+        (fromDate && toDate && fromDate > toDate)) {
+      return NextResponse.json({error:"Invalid date range"}, {status:400});
+    }
     const summary = await getDashboardSummary(ctx.shop.id, { fromDate, toDate });
     const pdfBytes = await generateSummaryReportPdfBytes({
       shop: ctx.shop,
       reportType,
+      period: fromDate || toDate ? [fromDate || "start",toDate || "now"].join(" to ") : undefined,
       kpis: summary.kpis,
       customersWithDues: summary.customersWithDues,
     });

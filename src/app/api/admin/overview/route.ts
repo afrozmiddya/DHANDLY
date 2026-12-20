@@ -77,6 +77,9 @@ export async function GET() {
               .limit(30),
           ]);
 
+          if ([activeRes,ownersRes,custRes,ordRes,invRes,logsRes].some(r => r.error)) {
+            throw new Error("Incomplete platform statistics");
+          }
           activeShops = activeRes.count ?? totalShops;
           totalShopOwners = ownersRes.count ?? 0;
           totalCustomers = custRes.count ?? 0;
@@ -91,6 +94,9 @@ export async function GET() {
       }
     }
 
+    if (adminCtx.mode !== "local_demo" && (dataSource === "local_demo" || dbError)) {
+      return NextResponse.json({error: "Platform statistics temporarily unavailable."}, {status: 503});
+    }
     if (dataSource === "local_demo") {
       const localShops = listAllLocalShops();
       totalShops = localShops.length;
@@ -122,8 +128,9 @@ export async function GET() {
     // 3. Live Auth Users Count
     let totalAuthUsers = 0;
     if (adminClient) {
-      const { data: uData } = await adminClient.auth.admin.listUsers();
-      totalAuthUsers = uData?.users?.length ?? 0;
+      const { data: uData, error: authError } = await adminClient.auth.admin.listUsers({ page: 1, perPage: 100 });
+      if (authError) return NextResponse.json({error:"Auth statistics unavailable."}, {status:503});
+      totalAuthUsers = uData.total || uData.users.length;
       if (dataSource === "local_demo") {
         totalShopOwners =
           uData?.users?.filter((u) => u.app_metadata?.role !== "admin").length ?? totalShopOwners;

@@ -1,4 +1,4 @@
-import { requestsCancelledRepeat } from "./repeat-intent";
+import { requestsCancelledRepeat, rejectsDraft } from "./repeat-intent";
 import type { Customer } from "@/lib/types";
 
 export interface AuthorizationCheckResult {
@@ -868,7 +868,7 @@ export function validateCancelAuthorization(params: {
 
   if (
     /^(?:should i|can i|would it|what if|suppose|maybe|perhaps|i think|do you think)\b/i.test(msg) ||
-    msg.endsWith("?")
+    msg.endsWith("?") || rejectsDraft(msg)
   ) {
     return {
       ok: false,

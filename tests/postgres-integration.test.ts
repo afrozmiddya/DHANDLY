@@ -638,4 +638,21 @@ describe("Real PostgreSQL Integration Tests (0001 → 0002 → 0003 → 0004)", 
     expect(after16.rows[0].r.ready).toBe(true);
     expect(after16.rows[0].r.missingColumns).toEqual([]);
   });
+
+  it("locks quoted prices and rejects changed or missing prices before any write", async () => {
+    await execMigrationFile("0018_confirmed_order_prices.sql");
+    const readiness = await pg.query<{ready:boolean}>("select (public.check_schema_readiness()->>'ready')::boolean as ready");
+    expect(readiness.rows[0].ready).toBe(true);
+    const id = "d1111111-1111-4111-8111-111111111118";
+    await pg.query("INSERT INTO public.products(id,shop_id,name,price,stock_qty) VALUES ($1,$2,'QA Rice',75,20)", [id, SHOP_A]);
+    const buy = (price?: number) => pg.query(
+      "SELECT public.create_quoted_order_tx($1,NULL,$2,0,'cash',CURRENT_DATE,NULL,'chat','qa-quote','QA New')",
+      [SHOP_A, JSON.stringify([{product_id:id, quantity:3, expected_price:price, expected_unit:"kg", expected_name:"QA Rice"}])]);
+    await expect(buy(60)).rejects.toThrow(/prices changed/);
+    await expect(buy()).rejects.toThrow(/prices changed/);
+    const stock = async () => (await pg.query<{qty:number}>("select stock_qty::int as qty from products where id=$1",[id])).rows[0].qty;
+    expect(await stock()).toBe(20);
+    await buy(75);
+    expect(await stock()).toBe(17);
+  });
 });

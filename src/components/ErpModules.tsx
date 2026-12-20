@@ -1,5 +1,6 @@
 "use client";
 
+import { calculateInvoice } from "@/lib/finance/calculator";
 import React, { useEffect, useRef, useState } from "react";
 import { useLanguage } from "@/lib/i18n/context";
 import {
@@ -395,7 +396,7 @@ export function ProInvoicesModule({
   const [lines, setLines] = useState<Array<{ productId: string; quantity: number; discountPercent: number; taxRate: number }>>([]);
   const [invDiscount, setInvDiscount] = useState("0");
   const [addCharges, setAddCharges] = useState("0");
-  const [useAdvance, setUseAdvance] = useState(true);
+  const [useAdvance, setUseAdvance] = useState(false);
   const [immediatePayment, setImmediatePayment] = useState("0");
   const [submitting, setSubmitting] = useState(false);
   const invoiceIdemKeyRef = useRef<string>(crypto.randomUUID());
@@ -410,20 +411,17 @@ export function ProInvoicesModule({
     if (cRes.ok) {
       const cs = (await cRes.json()).customers || [];
       setCustomers(cs);
-      if (!customerId && cs[0]?.id) setCustomerId(cs[0].id);
+
     }
     if (pRes.ok) {
       const ps = (await pRes.json()).products || [];
       setProducts(ps);
-      if (lines.length === 0 && ps[0]?.id) {
-        setLines([{ productId: ps[0].id, quantity: 1, discountPercent: 0, taxRate: ps[0].tax_rate || 0 }]);
-      }
+
     }
   }
 
   useEffect(() => {
     load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   async function handleCreate(e: React.FormEvent) {
@@ -449,6 +447,12 @@ export function ProInvoicesModule({
       invoiceIdemKeyRef.current = crypto.randomUUID();
       onNotify(`Invoice ${data.invoice.invoice_number} created (₹${data.invoice.total_amount})`, "success");
       setShowCreate(false);
+      setLines([]);
+      setCustomerId("");
+      setImmediatePayment("0");
+      setInvDiscount("0");
+      setAddCharges("0");
+      setUseAdvance(false);
       await load();
       onRefresh();
     } catch (err) {
@@ -477,6 +481,14 @@ export function ProInvoicesModule({
   }
 
   const selectedCustomer = customers.find((c) => c.id === customerId);
+  const preview = calculateInvoice({
+    items: lines.flatMap(line => {
+      const product = products.find(p => p.id === line.productId);
+      return product ? [{...line, productName:product.name, unit:product.unit, unitPrice:product.price}] : [];
+    }),
+    invoiceDiscountAmount:Number(invDiscount), additionalCharges:Number(addCharges),
+    availableAdvance:selectedCustomer?.advance_balance ?? 0, useAdvance, immediatePayment:Number(immediatePayment)
+  });
 
   return (
     <div className="space-y-4">
@@ -503,10 +515,11 @@ export function ProInvoicesModule({
             <label className="space-y-1">
               <span className="text-slate-600 font-medium">Customer</span>
               <select
-                value={customerId}
-                onChange={(e) => setCustomerId(e.target.value)}
+                required value={customerId}
+                onChange={(e) => {setCustomerId(e.target.value); setUseAdvance(false); setImmediatePayment("0");}}
                 className="w-full rounded-lg border border-slate-200 px-3 py-1.5"
               >
+                <option value="">Select customer</option>
                 {customers.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name} (Adv: {fmtInr(c.advance_balance ?? 0)} | Due: {fmtInr(c.outstanding_balance)})
@@ -545,24 +558,29 @@ export function ProInvoicesModule({
                 type="button"
                 onClick={() =>
                   products[0] &&
-                  setLines([...lines, { productId: products[0].id, quantity: 1, discountPercent: 0, taxRate: 0 }])
+                  setLines([...lines, { productId: "", quantity: 1, discountPercent: 0, taxRate: 0 }])
                 }
                 className="rounded border border-slate-200 px-2 py-1 text-[11px] hover:bg-slate-50"
               >
                 + Add Item
               </button>
             </div>
+            {lines.length > 0 && <div className="grid grid-cols-12 gap-2 text-xs">
+              <span className="col-span-5">Product</span><span className="col-span-2">Qty</span>
+              <span className="col-span-2">Disc %</span><span className="col-span-2">Tax %</span></div>}
             {lines.map((line, idx) => (
               <div key={idx} className="grid grid-cols-12 gap-2 items-center">
                 <select
-                  value={line.productId}
+                  required aria-label="Product" value={line.productId}
                   onChange={(e) => {
                     const next = [...lines];
-                    next[idx].productId = e.target.value;
+                    const item = products.find(p => p.id === e.target.value);
+                    next[idx] = {...line,productId:e.target.value,taxRate:item?.tax_rate ?? 0,discountPercent:item?.default_discount ?? 0};
                     setLines(next);
                   }}
                   className="col-span-5 rounded-lg border border-slate-200 px-2 py-1.5"
                 >
+                  <option value="">Select product</option>
                   {products.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.name} ({fmtInr(p.price)}/{p.unit}, stock: {p.stock_qty})
@@ -573,7 +591,7 @@ export function ProInvoicesModule({
                   type="number"
                   min="0.01"
                   step="0.01"
-                  value={line.quantity}
+                  required aria-label="Quantity" value={line.quantity}
                   onChange={(e) => {
                     const next = [...lines];
                     next[idx].quantity = Number(e.target.value);
@@ -587,7 +605,7 @@ export function ProInvoicesModule({
                   min="0"
                   max="100"
                   step="0.1"
-                  value={line.discountPercent}
+                  required aria-label="Discount percent" value={line.discountPercent}
                   onChange={(e) => {
                     const next = [...lines];
                     next[idx].discountPercent = Number(e.target.value);
@@ -601,7 +619,7 @@ export function ProInvoicesModule({
                   min="0"
                   max="100"
                   step="0.1"
-                  value={line.taxRate}
+                  required aria-label="Tax percent" value={line.taxRate}
                   onChange={(e) => {
                     const next = [...lines];
                     next[idx].taxRate = Number(e.target.value);
@@ -612,6 +630,7 @@ export function ProInvoicesModule({
                 />
                 <button
                   type="button"
+                  aria-label="Remove line"
                   onClick={() => setLines(lines.filter((_, i) => i !== idx))}
                   className="col-span-1 text-red-600 hover:text-red-800 flex justify-center"
                 >
@@ -643,9 +662,12 @@ export function ProInvoicesModule({
             </label>
           </div>
 
+          <p aria-live="polite" className="rounded bg-teal-50 p-3 font-medium">
+            Estimated total {fmtInr(preview.grandTotal)} · Advance used {fmtInr(preview.advanceUsed)} · Due {fmtInr(preview.balanceDue)}
+          </p>
           <button
             type="submit"
-            disabled={submitting}
+            disabled={submitting || !customerId || !lines.length || Number(immediatePayment) > preview.grandTotal - preview.advanceUsed}
             className="rounded-lg bg-teal-700 px-4 py-2 font-medium text-white hover:bg-teal-800 disabled:opacity-50"
           >
             {submitting ? "Generating..." : "Create Server-Calculated Invoice"}
@@ -701,10 +723,10 @@ export function ProInvoicesModule({
                     </a>
                     <button
                       type="button"
-                      onClick={() => window.print()}
+                      onClick={() => window.open("/api/invoices/" + inv.id + "/pdf?inline=1", "_blank", "noopener,noreferrer")}
                       className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-1 text-[11px] hover:bg-slate-50"
                     >
-                      <Printer className="h-3 w-3" /> Print
+                      <Printer className="h-3 w-3" /> Print preview
                     </button>
                     {inv.status !== "cancelled" && inv.status !== "void" && (
                       <button
@@ -755,20 +777,28 @@ export function ReturnsModule({
     if (iRes.ok) {
       const invs = ((await iRes.json()).invoices || []).filter((i: Invoice) => i.status !== "cancelled");
       setInvoices(invs);
-      if (!invoiceId && invs[0]?.id) setInvoiceId(invs[0].id);
+
     }
     if (pRes.ok) {
       const ps = (await pRes.json()).products || [];
       setProducts(ps);
-      if (!productId && ps[0]?.id) setProductId(ps[0].id);
+
     }
   }
 
   useEffect(() => {
     load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const remaining = new Map<string, number>();
+  for (const item of invoices.find(i => i.id === invoiceId)?.items ?? []) {
+    if (item.product_id) remaining.set(item.product_id, (remaining.get(item.product_id) ?? 0) + Number(item.quantity));
+  }
+  for (const entry of returns.filter(r => r.invoice_id === invoiceId && r.status === "accepted")) {
+    for (const item of entry.items ?? []) {
+      remaining.set(item.product_id, Number(((remaining.get(item.product_id) ?? 0) - Number(item.quantity)).toFixed(3)));
+    }
+  }
   async function handleReturn(e: React.FormEvent) {
     e.preventDefault();
     const res = await fetch("/api/returns", {
@@ -788,6 +818,7 @@ export function ReturnsModule({
       returnIdemKeyRef.current = crypto.randomUUID();
       onNotify(`Return ${data.returnRecord.return_number} processed (₹${data.returnRecord.total_amount})`, "success");
       setReason("");
+      setProductId(""); setInvoiceId(""); setQuantity("1");
       await load();
       onRefresh();
     } else {
@@ -805,18 +836,20 @@ export function ReturnsModule({
       </div>
 
       <form onSubmit={handleReturn} className="rounded-xl border border-slate-200 bg-white p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-        <select value={invoiceId} onChange={(e) => setInvoiceId(e.target.value)} className="rounded-lg border border-slate-200 px-3 py-1.5">
-          {invoices.map((i) => (
+        <select required aria-label="Original invoice" value={invoiceId} onChange={(e) => {setInvoiceId(e.target.value); setProductId(""); setQuantity("1");}} className="rounded-lg border border-slate-200 px-3 py-1.5">
+          <option value="">Choose original invoice</option>
+          {invoices.filter(i => i.status !== "void" && i.status !== "draft").map((i) => (
             <option key={i.id} value={i.id}>{i.invoice_number} — {i.customer_name} ({fmtInr(i.total_amount)})</option>
           ))}
         </select>
-        <select value={productId} onChange={(e) => setProductId(e.target.value)} className="rounded-lg border border-slate-200 px-3 py-1.5">
-          {products.map((p) => (
-            <option key={p.id} value={p.id}>{p.name}</option>
+        <select required aria-label="Returned product" value={productId} onChange={(e) => setProductId(e.target.value)} className="rounded-lg border border-slate-200 px-3 py-1.5">
+          <option value="">Choose purchased item</option>
+          {products.filter(p => (remaining.get(p.id) ?? 0) > 0).map((p) => (
+            <option key={p.id} value={p.id}>{p.name} · {remaining.get(p.id)} {p.unit} left</option>
           ))}
         </select>
-        <input type="number" min="0.01" step="0.01" value={quantity} onChange={(e) => setQuantity(e.target.value)} placeholder="Return Qty" className="rounded-lg border border-slate-200 px-3 py-1.5" />
-        <select value={settlementType} onChange={(e) => setSettlementType(e.target.value as typeof settlementType)} className="rounded-lg border border-slate-200 px-3 py-1.5">
+        <input type="number" aria-label="Return quantity" required max={remaining.get(productId)} min="0.001" step="0.001" value={quantity} onChange={(e) => setQuantity(e.target.value)} placeholder="Return Qty" className="rounded-lg border border-slate-200 px-3 py-1.5" />
+        <select aria-label="Refund method" value={settlementType} onChange={(e) => setSettlementType(e.target.value as typeof settlementType)} className="rounded-lg border border-slate-200 px-3 py-1.5">
           <option value="advance">Credit to Customer Advance</option>
           <option value="cash">Cash Refund</option>
           <option value="upi">UPI Refund</option>

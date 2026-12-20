@@ -604,13 +604,12 @@ export function PaymentsModule({
     if (cRes.ok) {
       const custs = (await cRes.json()).customers || [];
       setCustomers(custs);
-      if (!customerId && custs[0]?.id) setCustomerId(custs[0].id);
+
     }
   }
 
   useEffect(() => {
     load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   async function handleRecord(e: React.FormEvent) {
@@ -632,6 +631,7 @@ export function PaymentsModule({
       if (res.ok) {
         paymentIdemKeyRef.current = crypto.randomUUID();
         setAmount("");
+        setCustomerId("");
         onNotify(
           `Recorded ₹${data.result.payment.amount}. Remaining due: ₹${data.result.customerOutstanding}`,
           "success"
@@ -660,27 +660,28 @@ export function PaymentsModule({
         className="grid grid-cols-1 sm:grid-cols-4 gap-2 rounded-xl border border-slate-200 bg-white p-3"
       >
         <select
-          value={customerId}
+          required aria-label="Paying customer" value={customerId}
           onChange={(e) => setCustomerId(e.target.value)}
           className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
         >
+          <option value="">Select customer</option>
           {customers.map((c) => (
             <option key={c.id} value={c.id}>
-              {c.name} (Due: {formatInr(c.outstanding_balance)})
+              {c.name} {c.phone} (Due: {formatInr(c.outstanding_balance)})
             </option>
           ))}
         </select>
         <input
           type="number"
           step="0.01"
-          value={amount}
+          aria-label="Payment amount" min="0.01" value={amount}
           onChange={(e) => setAmount(e.target.value)}
           placeholder="Amount ₹ *"
           required
           className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
         />
         <select
-          value={method}
+          aria-label="Payment method" value={method}
           onChange={(e) => setMethod(e.target.value as typeof method)}
           className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
         >
@@ -691,11 +692,16 @@ export function PaymentsModule({
         </select>
         <button
           type="submit"
-          disabled={submitting}
+          disabled={submitting || !customerId}
           className="rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-800 disabled:opacity-50"
         >
           {submitting ? t.common.loading : t.modules.recordPayment}
         </button>
+        {customerId && customers.filter(c => c.id === customerId).map(c => (
+          <p className="sm:col-span-4 text-sm" key={c.id}>
+            {c.name} · Due {formatInr(c.outstanding_balance)} → {formatInr(Math.max(0,c.outstanding_balance - Number(amount)))}
+          </p>
+        ))}
       </form>
 
       <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
@@ -796,24 +802,38 @@ export function ExpensesModule({
     load();
   }, []);
 
+  const inFlight = useRef(false);
+  const [saving, setSaving] = useState(false);
+  const pending = useRef<{body: string; key: string} | null>(null);
   async function handleAdd(e: React.FormEvent) {
     e.preventDefault();
-    const res = await fetch("/api/expenses", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        category,
-        description,
-        amount: Number(amount),
-        idempotencyKey: `exp-ui-${crypto.randomUUID()}`,
-      }),
-    });
-    if (res.ok) {
+    if (inFlight.current) return;
+    const payload = { category, description, amount: Number(amount) };
+    const body = JSON.stringify(payload);
+    if (pending.current?.body !== body) pending.current = {body, key: crypto.randomUUID()};
+    inFlight.current = true;
+    setSaving(true);
+    try {
+      const res = await fetch("/api/expenses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({...payload, idempotencyKey: pending.current.key}),
+      });
+      if (!res.ok) {
+        onNotify((await res.json()).error || "Expense not saved", "error");
+        return;
+      }
+      pending.current = null;
       setDescription("");
       setAmount("");
       onNotify("Expense recorded", "success");
-      await load();
       onRefresh();
+      await load().catch(() => onNotify("Expense saved. Refresh to see it.", "error"));
+    } catch {
+      onNotify("Could not verify saving. Retry without changing the details.", "error");
+    } finally {
+      inFlight.current = false;
+      setSaving(false);
     }
   }
 
@@ -827,14 +847,14 @@ export function ExpensesModule({
         onSubmit={handleAdd}
         className="grid grid-cols-1 sm:grid-cols-4 gap-2 rounded-xl border border-slate-200 bg-white p-3"
       >
-        <input
+        <input disabled={saving}
           type="text"
           value={category}
           onChange={(e) => setCategory(e.target.value)}
           placeholder={t.modules.category}
           className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
         />
-        <input
+        <input disabled={saving}
           type="text"
           value={description}
           onChange={(e) => setDescription(e.target.value)}
@@ -842,8 +862,8 @@ export function ExpensesModule({
           required
           className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
         />
-        <input
-          type="number"
+        <input disabled={saving}
+          type="number" min="0.01"
           step="0.01"
           value={amount}
           onChange={(e) => setAmount(e.target.value)}
@@ -852,10 +872,10 @@ export function ExpensesModule({
           className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
         />
         <button
-          type="submit"
+          type="submit" disabled={saving}
           className="rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-800"
         >
-          Add Expense
+          {saving ? t.common.loading : t.modules.recordExpense}
         </button>
       </form>
 
@@ -888,10 +908,12 @@ export function ExpensesModule({
 }
 
 export function DailyOpsModule({
+  overdue = [],
   deliveries,
   collections,
   onNotify,
 }: {
+  overdue?: Order[];
   deliveries: Order[];
   collections: Array<{
     customerId: string;
@@ -930,6 +952,10 @@ export function DailyOpsModule({
         <p className="text-xs text-slate-500">
           {t.modules.dailyDescription}
         </p>
+        {overdue.length > 0 && <section className="mt-3 rounded-lg bg-amber-50 p-3 text-sm">
+          <h3 className="font-semibold">Overdue deliveries ({overdue.length})</h3>
+          {overdue.map(o => <p key={o.id}>{o.delivery_date} · {o.customer_name} · {o.order_number} · {formatInr(o.total_amount)}</p>)}
+        </section>}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -1024,10 +1050,12 @@ export function ReportsModule({
   };
 }) {
   const { t } = useLanguage();
+  const [from,setFrom] = useState("");
+  const [to,setTo] = useState("");
   const cards = [
-    { label: t.dashboard.todaysSales, value: formatInr(kpis.todaysSales), sub: `${kpis.todaysOrderCount}` },
+    { label: t.dashboard.todaysSales, value: formatInr(kpis.todaysSales), sub: `Orders: ${kpis.todaysOrderCount}` },
     { label: t.dashboard.todaysCollections, value: formatInr(kpis.todaysPaymentsReceived), sub: "Cash & UPI" },
-    { label: t.dashboard.totalOutstanding, value: formatInr(kpis.totalOutstanding), sub: `${kpis.customersWithDuesCount}` },
+    { label: t.dashboard.totalOutstanding, value: formatInr(kpis.totalOutstanding), sub: `Customers: ${kpis.customersWithDuesCount}` },
     { label: t.modules.expensesTitle, value: formatInr(kpis.totalExpenses), sub: "" },
     { label: t.modules.invoicesTitle, value: String(kpis.totalInvoices), sub: "" },
     { label: t.dashboard.lowStock, value: String(kpis.lowStockCount), sub: "" },
@@ -1037,9 +1065,16 @@ export function ReportsModule({
     <div className="space-y-4">
       <div>
         <h2 className="text-lg font-semibold text-slate-900">{t.modules.reportsTitle}</h2>
-        <p className="text-xs text-slate-500">Real-time financial &amp; operational metrics computed from PostgreSQL.</p>
+        <p className="text-xs text-slate-500">Dashboard totals · Select dates below for the sales PDF.</p>
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+        <form action="/api/reports/pdf" className="col-span-full flex flex-wrap gap-3 items-end text-sm">
+          <input type="hidden" name="type" value="sales" />
+          <label>From <input type="date" name="from" value={from} max={to} onChange={e=>setFrom(e.target.value)} /></label>
+          <label>To <input type="date" name="to" value={to} min={from} onChange={e=>setTo(e.target.value)} /></label>
+          <button className="rounded bg-teal-700 px-3 py-2 text-white">Sales PDF</button>
+          <a href="/api/reports/pdf?type=dues" className="rounded border px-3 py-2">Current dues PDF</a>
+        </form>
         {cards.map((c) => (
           <div key={c.label} className="rounded-xl border border-slate-200 bg-white p-4">
             <div className="text-xs text-slate-500">{c.label}</div>
@@ -1102,7 +1137,7 @@ export function SettingsModule({
       </div>
 
       <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5">
-        <h3 className="text-sm font-semibold text-slate-900">Live Integration Status</h3>
+        <h3 className="text-sm font-semibold text-slate-900">Integration configuration</h3>
         {statusRows.map((row) => (
           <div key={row.label} className="flex items-center justify-between text-xs py-1">
             <span className="text-slate-700">{row.label}</span>
@@ -1112,7 +1147,7 @@ export function SettingsModule({
               }`}
             >
               {row.ok ? <CheckCircle2 className="h-3 w-3" /> : <AlertCircle className="h-3 w-3" />}
-              {row.ok ? "Connected" : "Needs .env.local key"}
+              {row.ok ? "Configured" : "Not configured"}
             </span>
           </div>
         ))}
