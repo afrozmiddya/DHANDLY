@@ -15,6 +15,7 @@ import {
   execOrderAddItem,
   execOrderCorrect,
   execOrderCreate,
+  execProductUpdate,
   execOrderRepeat,
   execPaymentCorrect,
   execPaymentRecord,
@@ -70,8 +71,10 @@ async function executeConfirmedPendingAction(
 ): Promise<ExecutedAction> {
   const idempotencyKey = `confirm-exec-${token}`;
   switch (actionName) {
+    case "product.update":
+      return execProductUpdate({ ...toolCtx, approvedProduct: String(validatedArgs.version ?? "") }, validatedArgs);
     case "order.create":
-      return execOrderCreate(toolCtx, { ...validatedArgs, idempotencyKey });
+      return execOrderCreate({ ...toolCtx, approvedOrder: String(validatedArgs.quote ?? "") }, { ...validatedArgs, idempotencyKey });
     case "order.repeat":
       return execOrderRepeat({
         ...toolCtx,
@@ -103,7 +106,14 @@ export async function GET(req: NextRequest) {
     const ctx = await requireShopContext();
     const conversationId = req.nextUrl.searchParams.get("conversationId") || undefined;
     const data = await listChatMessages(ctx.shop.id, conversationId);
-    return NextResponse.json(data);
+    const latest = data.messages.findLast(m => Array.isArray(m.action_results) &&
+      m.action_results.some(a => a.status === "needs_confirmation"));
+    const token = Array.isArray(latest?.action_results) &&
+      latest.action_results.find(a => a.status === "needs_confirmation")?.data?.confirmationToken;
+    const record = typeof token === "string" ? await getPendingConfirmation(ctx.shop.id, token) : null;
+    const activeToken = record?.userId === ctx.userId && record.conversationId === latest?.conversation_id &&
+      record.status === "pending" && Date.parse(record.expiresAt) > Date.now() ? token : null;
+    return NextResponse.json({ ...data, activeToken }, { headers: { "Cache-Control": "no-store" } });
   } catch (err) {
     return handleApiError(err);
   }
@@ -290,105 +300,8 @@ export async function POST(req: NextRequest) {
         });
       }
 
-      const history = await listChatMessages(ctx.shop.id, body.conversationId);
-      let matchedPending: {
-        customerId?: string;
-        customerName?: string;
-        additionalItems?: Array<{ productNameOrId: string; quantity: number }>;
-        paymentAmount?: number;
-        paymentMethod?: "cash" | "upi" | "bank_transfer" | "card" | "other";
-      } | null = null;
-
-      for (const msg of history.messages) {
-        if (!Array.isArray(msg.action_results)) continue;
-        for (const rawAct of msg.action_results) {
-          const act = rawAct as {
-            tool?: string;
-            status?: string;
-            data?: {
-              confirmationToken?: string;
-              customerId?: string;
-              customerName?: string;
-              additionalItems?: Array<{ productNameOrId: string; quantity: number }>;
-              paymentAmount?: number;
-              paymentMethod?: "cash" | "upi" | "bank_transfer" | "card" | "other";
-            };
-          };
-          if (
-            act?.tool === "order.repeat" &&
-            act?.status === "needs_confirmation" &&
-            act?.data?.confirmationToken === token
-          ) {
-            matchedPending = act.data;
-            break;
-          }
-        }
-        if (matchedPending) break;
-      }
-
-      if (!matchedPending) {
-        throw new DhandlyError("Invalid or expired repeat-order confirmation token.", "FORBIDDEN");
-      }
-
-      const reqCust = body.confirmRepeatOrder.customerNameOrId.trim().toLowerCase();
-      const expectedId = (matchedPending.customerId || "").trim().toLowerCase();
-      const expectedName = (matchedPending.customerName || "").trim().toLowerCase();
-      if (reqCust !== expectedId && reqCust !== expectedName) {
-        throw new DhandlyError(
-          "Repeat-order confirmation token does not match the specified customer.",
-          "FORBIDDEN"
-        );
-      }
-
-      const effectiveAdditionalItems =
-        body.confirmRepeatOrder.additionalItems.length > 0
-          ? body.confirmRepeatOrder.additionalItems
-          : Array.isArray(matchedPending.additionalItems)
-            ? matchedPending.additionalItems
-            : [];
-
-      let savedCount = 0;
-      const effectiveKey = `repeat-confirm-${token}`;
-      const action = await execOrderRepeat(
-        {
-          shop: ctx.shop,
-          userId: ctx.userId,
-          role: ctx.role,
-          conversationId: body.conversationId,
-          onMemorySaved: () => {
-            savedCount += 1;
-          },
-        },
-        {
-          ...body.confirmRepeatOrder,
-          additionalItems: effectiveAdditionalItems,
-          paymentAmount:
-            body.confirmRepeatOrder.paymentAmount > 0
-              ? body.confirmRepeatOrder.paymentAmount
-              : matchedPending.paymentAmount ?? 0,
-          paymentMethod: matchedPending.paymentMethod ?? body.confirmRepeatOrder.paymentMethod,
-          idempotencyKey: effectiveKey,
-          confirmExecute: true,
-        }
-      );
-
-      action.summary = actionSummary(action, language);
-      if (!action.data?.idempotentReplay) {
-        await appendChatMessage(ctx.shop.id, body.conversationId, "assistant", action.summary, [action]);
-      }
-
-      return NextResponse.json({
-        conversationId: body.conversationId,
-        reply: action.summary,
-        actions: [action],
-        memoryContext: {
-          used: true,
-          provider: "geniffy",
-          spaceId: ctx.shop.geniffy_space_id,
-          savedCount,
-          correctedCount: 0,
-        },
-      });
+      // A historical chat card is not proof that a confirmation is still valid.
+      throw new DhandlyError("Please request a fresh order preview.", "FORBIDDEN");
     }
 
     const response = await runBusinessAssistantTurn({

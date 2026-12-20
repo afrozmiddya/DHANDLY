@@ -3,7 +3,10 @@ import type { SupportedLanguage } from "./translations";
 
 // Translate verified data directly. Keep product names, order IDs and amounts intact.
 export function actionSummary(action: ExecutedAction, lang: SupportedLanguage = "en") {
-  if (lang === "en") return action.summary;
+  const due = Number((Number(action.data?.currentOutstanding ?? 0) + Number(action.data?.draftTotal ?? 0)
+    - Number(action.data?.paymentAmount ?? 0)).toFixed(2));
+  if (lang === "en") return action.status === "needs_confirmation" && ["order.create","order.repeat"].includes(action.tool)
+    ? action.summary + " Projected balance: ₹" + due + "." : action.summary;
   const bn = lang === "bn";
   const d = action.data || {};
   const invoice = d.invoice as { invoice_number: string; total_amount: number } | undefined;
@@ -25,8 +28,8 @@ export function actionSummary(action: ExecutedAction, lang: SupportedLanguage = 
       const source = d.previousOrderNumber ? ` (${d.previousOrderNumber})` : "";
       const paid = `₹${d.paymentAmount ?? 0}${d.paymentAmount ? " (" + d.paymentMethod + ")" : ""}`;
       return bn
-        ? `${d.customerName} এর নতুন অর্ডার${source}: ${lines}। মোট ₹${d.draftTotal}। এখন পরিশোধ ${paid}। নিশ্চিত করবেন?`
-        : `${d.customerName} का नया ऑर्डर${source}: ${lines}। कुल ₹${d.draftTotal}। अभी भुगतान ${paid}। पुष्टि करें?`;
+        ? `${d.customerName} এর নতুন অর্ডার${source}: ${lines}। মোট ₹${d.draftTotal}। এখন পরিশোধ ${paid}। মোট বাকি হবে ₹${due}। নিশ্চিত করবেন?`
+        : `${d.customerName} का नया ऑर्डर${source}: ${lines}। कुल ₹${d.draftTotal}। अभी भुगतान ${paid}। कुल बकाया ₹${due}। पुष्टि करें?`;
     }
     if (action.status === "success" && d.orderNumber) {
       return bn

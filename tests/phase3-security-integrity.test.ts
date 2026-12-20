@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import { createPendingConfirmation } from "@/lib/ai/confirmations";
 import { randomUUID } from "node:crypto";
 import { NextRequest } from "next/server";
 import { getOrCreateShopDataset, resetLocalDemoStore } from "@/lib/db/local-store";
@@ -260,7 +261,11 @@ describe("Phase 3 Security, Integrity & Adversarial Reliability Suite", () => {
       { customerNameOrId: cust.id, additionalItems: [{ productNameOrId: "Atta", quantity: 2 }], confirmExecute: false }
     );
     expect(draft.status).toBe("needs_confirmation");
-    const token = randomUUID();
+    const {token} = await createPendingConfirmation({
+      shopId, userId, conversationId:conv.id, actionName:"order.repeat", description:draft.summary,
+      validatedArgs: { customerNameOrId:cust.id, additionalItems:draft.data!.additionalItems,
+        repeatSnapshot:draft.data!.repeatSnapshot }
+    });
     draft.data = { ...(draft.data || {}), confirmationToken: token };
     await appendChatMessage(shopId, conv.id, "assistant", draft.summary, [draft]);
 
@@ -299,6 +304,11 @@ describe("Phase 3 Security, Integrity & Adversarial Reliability Suite", () => {
     expect(okJson.actions[0].status).toBe("success");
     expect(okJson.actions[0].data.items).toHaveLength(2);
     expect(atta.stock_qty).toBe(48);
+    const replay = await chatPost(new NextRequest("http://localhost/api/chat", {
+      method:"POST", body:JSON.stringify({conversationId:conv.id,message:"Confirm",
+        confirmRepeatOrder:{customerNameOrId:cust.id, confirmationToken:token}})
+    }));
+    expect(replay.status).toBe(409);
   });
 
   it("P3-010 & P3-011: enforces RBAC on sensitive operations and sliding-window rate limits", async () => {

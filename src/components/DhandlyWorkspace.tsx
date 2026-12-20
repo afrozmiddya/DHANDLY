@@ -1,4 +1,5 @@
 "use client";
+import { useSessionSync, signOutEveryTab } from "@/lib/auth/session-sync";
 
 import React, { useCallback, useEffect, useState } from "react";
 import {
@@ -65,6 +66,7 @@ interface DashboardData {
     };
     customersWithDues: CustomerWithBalance[];
     lowStockProducts: Product[];
+    overdueDeliveries: Order[];
     todaysDeliveries: Order[];
     todaysCollections: Array<{
       customerId: string;
@@ -106,6 +108,7 @@ export function DhandlyWorkspace() {
 }
 
 function DhandlyWorkspaceInner() {
+  useSessionSync();
   const { language, setLanguage, t } = useLanguage();
   const navLabel = (key: SectionKey, fallback: string): string => {
     const map: Record<SectionKey, string> = {
@@ -186,6 +189,33 @@ function DhandlyWorkspaceInner() {
   }
 
   const { shop, summary, integrations, mode } = data;
+  const accountControls = (id: string) => (<>
+          <div className="mb-2">
+            <label htmlFor={id} className="sr-only">
+              {t.common.selectLanguage}
+            </label>
+            <select
+              id={id}
+              value={language}
+              onChange={(e) => setLanguage(e.target.value as SupportedLanguage)}
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
+            >
+              {(Object.keys(LANGUAGE_LABELS) as SupportedLanguage[]).map((code) => (
+                <option key={code} value={code}>
+                  {LANGUAGE_LABELS[code]}
+                </option>
+              ))}
+            </select>
+          </div>
+          <button
+            type="button"
+            onClick={signOutEveryTab}
+            className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            {t.nav.logout}
+          </button>
+  </>);
 
   return (
     <div className="min-h-screen flex bg-slate-50 text-slate-900">
@@ -225,34 +255,7 @@ function DhandlyWorkspaceInner() {
               </span>
             </div>
           </div>
-          <div className="mb-2">
-            <label htmlFor="dhandly-lang-select" className="sr-only">
-              {t.common.selectLanguage}
-            </label>
-            <select
-              id="dhandly-lang-select"
-              value={language}
-              onChange={(e) => setLanguage(e.target.value as SupportedLanguage)}
-              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700"
-            >
-              {(Object.keys(LANGUAGE_LABELS) as SupportedLanguage[]).map((code) => (
-                <option key={code} value={code}>
-                  {LANGUAGE_LABELS[code]}
-                </option>
-              ))}
-            </select>
-          </div>
-          <button
-            type="button"
-            onClick={async () => {
-              await fetch("/api/auth/logout", { method: "POST" });
-              window.location.href = "/login";
-            }}
-            className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-          >
-            <LogOut className="h-3.5 w-3.5" />
-            {t.nav.logout}
-          </button>
+          {accountControls("dhandly-lang-select")}
         </div>
       </aside>
 
@@ -287,6 +290,7 @@ function DhandlyWorkspaceInner() {
                 );
               })}
             </nav>
+            <div className="border-t p-3">{accountControls("mobile-lang")}</div>
           </div>
           <div className="flex-1 bg-slate-900/30" onClick={() => setMobileNavOpen(false)} />
         </div>
@@ -483,6 +487,7 @@ function DhandlyWorkspaceInner() {
           )}
           {section === "daily" && (
             <DailyOpsModule
+              overdue={summary.overdueDeliveries}
               deliveries={summary.todaysDeliveries}
               collections={summary.todaysCollections}
               onNotify={notify}
@@ -490,7 +495,10 @@ function DhandlyWorkspaceInner() {
           )}
           {section === "reports" && <ReportsModule kpis={summary.kpis} />}
           {section === "settings" && (
-            <SettingsModule shop={shop} integrations={integrations} onNotify={notify} />
+            <div className="space-y-3">
+              <p className="break-all text-sm">{data.user.email} · {data.user.role} · {shop.name}</p>
+              <SettingsModule shop={shop} integrations={integrations} onNotify={notify} />
+            </div>
           )}
         </main>
       </div>

@@ -1,3 +1,4 @@
+import { businessDate } from "@/lib/business-date";
 import { createHash, randomUUID } from "node:crypto";
 import { getIntegrationStatus } from "@/lib/env";
 import { calculateInvoice } from "@/lib/finance/calculator";
@@ -50,7 +51,7 @@ export interface CreateOrderInput {
   shopId: string;
   customerId?: string;
   newCustomerName?: string;
-  items: Array<{ productId: string; quantity: number }>;
+  items: Array<{ productId: string; quantity: number; expected?: { price: number; unit: string; name: string } }>;
   paymentAmount?: number;
   paymentMethod?: "cash" | "upi" | "bank_transfer" | "card" | "other";
   deliveryDate?: string;
@@ -411,12 +412,14 @@ export async function updateProduct(
     addStock?: number;
     lowStockThreshold?: number;
     notes?: string;
+    approvedVersion?: string;
   }
 ): Promise<Product> {
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(shopId);
     const product = ds.products.find((p) => p.id === productId);
     if (!product) throw new DhandlyError("Product not found in shop", "NOT_FOUND");
+    if (product.stock_qty + (input.addStock ?? 0) < 0) throw new DhandlyError("Stock cannot drop below zero", "INSUFFICIENT_STOCK");
     if (input.price !== undefined) {
       if (input.price < 0) throw new DhandlyError("Price cannot be negative", "VALIDATION");
       product.price = Number(input.price.toFixed(2));
@@ -455,6 +458,10 @@ export async function updateProduct(
     .maybeSingle();
   if (fetchErr || !existing) throw new DhandlyError("Product not found in shop", "NOT_FOUND");
 
+  if (input.approvedVersion && input.approvedVersion !== JSON.stringify([existing.id, existing.name,
+      existing.unit, Number(existing.price), Number(existing.stock_qty)])) {
+    throw new DhandlyError("Product changed. Request a new preview.", "CONFLICT");
+  }
   const nextPrice = input.price !== undefined ? input.price : Number(existing.price);
   const nextThreshold =
     input.lowStockThreshold !== undefined
@@ -474,9 +481,13 @@ export async function updateProduct(
     })
     .eq("id", productId)
     .eq("shop_id", shopId)
+    .eq("updated_at", existing.updated_at)
+    .eq("stock_qty", existing.stock_qty)
+    .eq("price", existing.price)
     .select("*")
-    .single();
+    .maybeSingle();
   if (updErr) throw new Error(updErr.message);
+  if (!updated) throw new DhandlyError("Product changed. Request a new preview.", "CONFLICT");
 
   if (delta !== 0) {
     await db.from("stock_movements").insert({
@@ -577,6 +588,10 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
       if (!product) {
         throw new DhandlyError(`Product ${item.productId} not found in shop`, "NOT_FOUND");
       }
+      if (item.expected && (!product.is_active || product.price !== item.expected.price ||
+          product.name !== item.expected.name || product.unit !== item.expected.unit)) {
+        throw new DhandlyError("Order details or prices changed. Please request a fresh preview.", "CONFLICT");
+      }
       if (product.stock_qty < item.quantity) {
         throw new DhandlyError(
           `Insufficient stock for ${product.name} (available: ${product.stock_qty} ${product.unit}, requested: ${item.quantity} ${product.unit})`,
@@ -608,7 +623,7 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
         ds.customers.push(created);
         return created;
       })();
-    const today = input.deliveryDate || now.slice(0, 10);
+    const today = input.deliveryDate || businessDate(now);
     const orderId = randomUUID();
     const invoiceId = randomUUID();
     const suffix = orderId.slice(0, 6).toUpperCase();
@@ -806,13 +821,14 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
   }
 
   const db = getAdmin();
-  const { data, error } = await db.rpc("create_order_tx", {
+  const { data, error } = await db.rpc(input.items.some(i => i.expected) ? "create_quoted_order_tx" : "create_order_tx", {
     p_shop_id: input.shopId,
     p_customer_id: input.customerId || null,
-    p_items: input.items.map((i) => ({ product_id: i.productId, quantity: i.quantity })),
+    p_items: input.items.map((i) => ({ product_id: i.productId, quantity: i.quantity,
+      expected_price: i.expected?.price, expected_unit: i.expected?.unit, expected_name: i.expected?.name })),
     p_payment_amount: input.paymentAmount ?? 0,
     p_payment_method: input.paymentMethod ?? "cash",
-    p_delivery_date: input.deliveryDate ?? new Date().toISOString().slice(0, 10),
+    p_delivery_date: input.deliveryDate ?? businessDate(),
     p_notes: input.notes ?? null,
     p_source: input.source ?? "chat",
     p_idempotency_key: input.idempotencyKey ?? null,
@@ -820,6 +836,7 @@ export async function createOrderTransaction(input: CreateOrderInput): Promise<C
   });
 
   if (error) {
+    if (error.message.includes("prices changed")) throw new DhandlyError(error.message, "CONFLICT");
     if (error.message.includes("Insufficient stock")) {
       throw new DhandlyError(error.message, "INSUFFICIENT_STOCK");
     }
@@ -1884,21 +1901,21 @@ export async function listOrders(shopId: string, customerId?: string): Promise<O
   }));
 }
 
-export async function listInvoices(shopId: string): Promise<Invoice[]> {
+export async function listInvoices(shopId: string, withItems = false): Promise<Invoice[]> {
   if (shouldUseLocalStore()) {
     const ds = getOrCreateShopDataset(shopId);
     const custMap = new Map(ds.customers.map((c) => [c.id, c.name]));
     return ds.invoices.map((inv) => ({
       ...inv,
       customer_name: custMap.get(inv.customer_id) || inv.customer_name,
+      ...(withItems ? {items: ds.invoiceItems.filter(i => i.invoice_id === inv.id)} : {}),
     }));
   }
   const db = getAdmin();
-  const { data, error } = await db
-    .from("invoices")
-    .select("*, customers(name)")
-    .eq("shop_id", shopId)
-    .order("created_at", { ascending: false });
+  const query = db.from("invoices");
+  const { data, error } = await (withItems
+    ? query.select("*, customers(name), items:invoice_items(*)")
+    : query.select("*, customers(name)")).eq("shop_id", shopId).order("created_at", {ascending:false});
   if (error) throw new Error(error.message);
   return (data || []).map((inv) => ({
     ...inv,
@@ -1995,7 +2012,7 @@ export async function createExpense(
     throw new DhandlyError("Idempotency key is required for expense creation", "VALIDATION");
   }
 
-  const today = input.expenseDate || new Date().toISOString().slice(0, 10);
+  const today = input.expenseDate || businessDate();
   const category = input.category?.trim() || "general";
   const description = input.description.trim();
   const paymentMethod = input.paymentMethod?.trim() || "cash";
@@ -2118,7 +2135,7 @@ export async function createReminder(
       customer_id: input.customerId,
       customer_name: cust?.name,
       reminder_type: input.reminderType || "payment_due",
-      due_date: input.dueDate || now.slice(0, 10),
+      due_date: input.dueDate || businessDate(now),
       amount_due: Number(input.amountDue.toFixed(2)),
       draft_message: input.draftMessage,
       status: "draft",
@@ -2138,7 +2155,7 @@ export async function createReminder(
       reminder_type: input.reminderType || "payment_due",
       amount_due: input.amountDue,
       draft_message: input.draftMessage,
-      due_date: input.dueDate || new Date().toISOString().slice(0, 10),
+      due_date: input.dueDate || businessDate(),
     })
     .select("*")
     .single();
