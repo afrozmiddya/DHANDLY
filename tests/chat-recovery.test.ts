@@ -69,16 +69,16 @@ describe("Cancelled order recovery", () => {
   it.each(["INV-1 বাতিল না করে রেখে দাও","INV-1 cancel koro na"])("blocks ambiguous cancellation %s",userMessage=>{
     expect(validateCancelAuthorization({userMessage,invoiceNumber:"INV-1"}).ok).toBe(false);
   });
-  it.each(["ওই বাতিল অর্ডারটা আবার কোরো না","আগে বাতিল করা অর্ডারটা আবার কত টাকার ছিল","Show my cancelled order again"])("no repeat for %s",msg=>expect(requestsCancelledRepeat(msg)).toBe(false));
-  it.each(["cancel wala order fir se kar do","Repeat my cancelled order please?"])("repeat for %s",msg=>expect(requestsCancelledRepeat(msg)).toBe(true));
-  it("cancels in Hindi, drafts without writing, then confirms the exact original once", async () => {
+  it.each(["ওই বাতিল অর্ডারটা আবার কোরো না","আগে বাতিল করা অর্ডারটা আবার কত টাকার ছিল","Show my cancelled order again","जो cancel किया था फिर से दिखाओ","cancel করা অর্ডারটা আবার কোরো না"])("no repeat for %s",msg=>expect(requestsCancelledRepeat(msg)).toBe(false));
+  it.each(["cancel wala order fir se kar do","Repeat my cancelled order please?","cancel করা অর্ডারটা আবার দাও"])("repeat for %s",msg=>expect(requestsCancelledRepeat(msg)).toBe(true));
+  it.each([request, `${name} এর যে order cancel किया था, same फिर से দাও।`])("drafts and confirms only once for %s", async (message) => {
     const { first, cancel, stock, due, customer } = await seed();
     expect((await cancel(first.invoiceNumber,true)).status).toBe("needs_confirmation");
     expect(await stock()).toBe(17);
     expect((await cancel(first.invoiceNumber)).status).toBe("success");
     expect(await stock()).toBe(20);
     expect(await due()).toBe(0);
-    const res = await post({message: request, messageId: crypto.randomUUID()});
+    const res = await post({message, messageId: crypto.randomUUID()});
     const draft = await res.json();
     expect(draft.actions?.[0], JSON.stringify(draft)).toMatchObject({tool:"order.repeat",status:"needs_confirmation",data:{draftTotal:180,previousOrderNumber:first.orderNumber}});
     expect(await stock()).toBe(20);

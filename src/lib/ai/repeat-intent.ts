@@ -1,8 +1,8 @@
 import type { PriorContextMessage } from "./authorization";
 
-const cancellation = /\bcancell?ed\b|\b(?:cancel|void)\s+(?:kiya|ki|kara|kora|wala)\b|বাতিল|ক্যানসেল|ক্যান্সেল|रद्द|क[ैे]ं?सि?ल/iu;
+const cancellation = /\bcancell?ed\b|\b(?:cancel|void)\s+(?:kiya|ki|kara|kora|wala)\b|\b(?:cancel|void)\s+(?:किया|की|किए|করা|করেছিলাম|করেছি)(?![\p{L}\p{M}])|বাতিল|ক্যানসেল|ক্যান্সেল|रद्द|क[ैे]ं?सि?ल/iu;
 const repeat = /\b(?:repeat|recreate|reorder|again|re-create|phir|fir|dobara|dubara|abar)\b|আবার|ফের|পুনরায়|फिर|दोबारा|दुबारा|वापस बन/iu;
-const negative = /\b(?:never|don't|do not|don't want|mat|nahi|only tell|just tell|just asking)\b|করবে না|করো না|দিও না|শুধু বল|मत |नहीं|सिर्फ बत|কোরো না|না করে|করিস না|কত|দাম বল|\b(?:show|what|how much|history|view|koro na|karna mat)\b/iu;
+const negative = /\b(?:never|don't|do not|don't want|mat|nahi|only tell|just tell|just asking)\b|করবে না|করো না|দিও না|শুধু বল|मत |नहीं|सिर्फ बत|दिखा|শুধু দেখ|কোরো না|না করে|করিস না|কত|দাম বল|\b(?:show|what|how much|history|view|koro na|karna mat)\b/iu;
 
 export function rejectsDraft(text: string) {
   return /^cancel[.! ]*$/i.test(text.trim()) || /(?:^\s*(?:no|stop|না|नहीं)(?:[,.!। ]|$)|\b(?:don['’]t|do not|never|mat karo|koro na|cancel (?:this|the) draft)\b|কোরো না|করো না|করবে না|দিও না|না করে|मत (?:कर|बना)|नहीं करना)/iu.test(text);
